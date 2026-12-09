@@ -71,6 +71,8 @@ git-py/
 │   │   ├── staged_diff.py          # снимок HEAD → index для ИИ-сообщений
 │   │   ├── worktree_status.py      # статус и версия файла для фонового мониторинга
 │   │   ├── file_edit.py            # текстовые снимки и защищённая запись рабочих файлов
+│   │   ├── file_history.py         # страницы log --follow, пути ревизий, readonly preview
+│   │   ├── blame.py                # структурированный blame зафиксированной версии
 │   │   ├── tracking.py             # снятие отслеживания ignored-файлов, снимок индекса
 │   │   ├── index_repair.py         # исправление ложного статуса без изменения staging
 │   │   └── graph_v2.py             # раскладка графа по ячейкам, линии и цвета
@@ -80,6 +82,7 @@ git-py/
 │   │   ├── graph_viewmodel.py      # история, stash, граф, поиск, подгрузка
 │   │   ├── commit_panel_viewmodel.py # staged/unstaged, файл, diff, сообщение коммита
 │   │   ├── file_editor_viewmodel.py # черновик, Save/Cancel и автосохранение перед переходом
+│   │   ├── file_history_viewmodel.py # SHA-снимок, страницы, preview/blame, stale-result guard
 │   │   ├── ai_settings_viewmodel.py # фоновое получение моделей и тест LLM
 │   │   ├── conflict_editor_viewmodel.py # порядок строк, результат, фоновый AI
 │   │   ├── branch_panel_viewmodel.py # локальные/удалённые ветки, теги, stash
@@ -98,6 +101,7 @@ git-py/
 │   │   │   ├── commit_detail_panel.py # сведения и файлы выбранного коммита
 │   │   │   ├── diff_view_widget.py # отображение diff и действия над строками
 │   │   │   ├── image_view_widget.py # изображения: масштаб, Fit, 100%, перемещение
+│   │   │   ├── blame_widget.py     # виртуальная таблица строк и принадлежности коммитам
 │   │   │   ├── file_list_model.py  # модель списка файлов
 │   │   │   ├── conflict_panel.py   # файлы конфликтов справа, Continue / Abort
 │   │   │   ├── conflict_editor_widget.py # встроенный редактор вместо diff
@@ -110,6 +114,7 @@ git-py/
 │   │   └── dialogs/
 │   │       ├── open_or_clone_dialog.py
 │   │       ├── clone_dialog.py     # клонирование и SshKeyDialog
+│   │       ├── file_history_dialog.py # история, diff/версия/blame и переход в граф
 │   │       ├── ai_conflict_dialog.py # общий промпт и контекст разрешения конфликтов
 │   │       ├── remote_manage_dialog.py
 │   │       ├── ai_prompts_dialog.py # промпт, язык и пресеты сообщения
@@ -140,6 +145,7 @@ git-py/
     ├── IMPLEMENTATION_PLAN.md
     ├── TEST_PLAN.md
     ├── FEATURES.md                 # подробности графа и UI
+    ├── FEATURE_ROADMAP.md          # сравнение 7 Git-клиентов, план F01–F15
     ├── GRAPH_MIGRATION_PLAN.md      # история перехода к графу по ячейкам
     ├── BUG*.md                     # разборы отдельных регрессий
     ├── REVIEW_2026-09-05*.md        # ревью и повторная проверка
@@ -147,6 +153,40 @@ git-py/
 ```
 
 ## Связи слоёв и поток данных
+
+### История файла (F01, 2026-11-26)
+
+`MainViewModel.request_file_history(path, sha)` открывает модельное состояние
+`file_history`; `FileHistoryDialog` отображает его без собственных Git-запросов.
+Из WIP история начинается с HEAD, из деталей коммита — с выбранного SHA.
+Первая страница разрешает revision в SHA; следующие страницы закреплены за ним,
+даже если внешняя операция переместила HEAD. `log --follow` следует одному пути
+и использует обнаружение переименований Git; это не поиск по всем веткам.
+
+Три `LatestWorker` отдельно обслуживают историю, preview и ленивый blame.
+Смена файла/репозитория и закрытие окна инвалидируют результаты. Core открывает
+собственный RepositoryManager на запрос и закрывает его в `finally`; запросы
+не меняют индекс, refs или рабочие файлы. Blame читает `--line-porcelain`,
+история — NUL-разделённый name-status. Удаление и binary имеют явное сообщение;
+symlink/gitlink не поддерживают preview. Для merge показывается diff к первому
+родителю, для root — к пустому дереву. Текст декодируется как UTF-8 с заменой
+некорректных байтов; отдельного выбора кодировки пока нет.
+
+`GraphViewModel.reveal_commit` в фоне увеличивает видимый диапазон до нужного
+коммита и закрепляет его как дополнительный tip до смены репозитория. Переход
+сохраняет существующий guard редактора; checkout не выполняется. Закрытие окна
+истории отменяет применение ожидающего результата навигации.
+
+Настройки JSON: `file_history_page_size` (100, максимум 1000),
+`file_history_max_bytes` (2 MiB), `blame_max_lines` (20 000),
+`file_history_window_size` и `splitter_sizes.file_history`. Размер окна и
+splitter сохраняются при выходе приложения. Пределы preview можно увеличить
+в конфигурации; ошибка чтения оставляет возможность Retry.
+
+Проверки: `tests/core/test_file_history.py`,
+`tests/viewmodels/test_file_history_viewmodel.py`, `tests/ui/test_file_history.py`.
+
+### Основной поток операций
 
 ```text
 Виджет → метод MainViewModel → GitCommand → core.operations → RepositoryManager / Git

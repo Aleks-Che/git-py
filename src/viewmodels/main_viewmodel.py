@@ -71,6 +71,7 @@ from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.commands import CommandProcessor
 from src.viewmodels.commit_panel_viewmodel import CommitPanelViewModel
 from src.viewmodels.conflict_editor_viewmodel import ConflictEditorViewModel
+from src.viewmodels.file_history_viewmodel import FileHistoryViewModel
 from src.viewmodels.graph_viewmodel import GraphViewModel
 
 
@@ -131,6 +132,7 @@ class MainViewModel(QObject):
     # it only drives the status-bar spinner so the user sees that a
     # load is in flight while the UI stays responsive.
     activity_changed = Signal(bool)
+    file_history_requested = Signal()
 
     def __init__(
         self,
@@ -164,6 +166,7 @@ class MainViewModel(QObject):
             None, self, async_enabled=async_enabled, history_limit=config["graph_history_limit"],
         )
         self._graph_view_model.graph_updated.connect(self._on_worktree_graph_updated)
+        self._graph_view_model.commit_revealed.connect(self.set_selected_commit)
         self._commit_panel_view_model = CommitPanelViewModel(
             self, config_path=self._config_path, async_enabled=async_enabled,
             command_processor=self._command_processor,
@@ -171,6 +174,10 @@ class MainViewModel(QObject):
         self.busy_changed.connect(self._commit_panel_view_model.file_editor.set_blocked)
         self.busy_changed.connect(self._commit_panel_view_model.invalidate_generation)
         self._branch_panel_view_model = BranchPanelViewModel(self)
+        self.file_history = FileHistoryViewModel(self, config=config, async_enabled=async_enabled)
+        self.file_history.error_occurred.connect(self.error_occurred)
+        self.file_history.commit_requested.connect(self.reveal_file_history_commit)
+        self.busy_changed.connect(self.file_history.set_navigation_busy)
         # ``None`` means "no conflict in progress". When a dict is
         # present it carries the operation context (see class docstring).
         self._conflict_state: dict | None = None
@@ -457,6 +464,7 @@ class MainViewModel(QObject):
         self._worktree_refresh_error = ""
         self.release_repository_handles()
         self._repo_manager = manager
+        self.file_history.reset()
         self._command_processor.clear()
         self._clear_conflict_state()
         self._update_auto_fetch_timer()
@@ -558,6 +566,7 @@ class MainViewModel(QObject):
         # (otherwise every async refresh silently reverts the graph
         # to the default 500-row page).
         history_limit = self._graph_view_model.history_limit
+        navigation_tip = self._graph_view_model.navigation_tip
 
         # Capture the generation token at dispatch time — if the user
         # swaps repositories while the worker runs, the result will be
@@ -589,6 +598,7 @@ class MainViewModel(QObject):
                 _t1 = _wt.monotonic()
                 rows, err = GraphViewModel._compute_graph(
                     worker_repo, history_limit=history_limit, raw_status=raw_status,
+                    navigation_tip=navigation_tip,
                 )
                 _elapsed = _wt.monotonic() - _t1
                 _nrows = len(rows) if rows else 0
@@ -891,6 +901,17 @@ class MainViewModel(QObject):
         """Return the currently selected commit SHA, ``WIP_SHA``, or ``None``."""
         return self._selected_commit_sha
 
+    def request_file_history(self, path: str, sha: str = "HEAD") -> None:
+        if self._repo_manager is None or not self._repo_manager.is_open:
+            return
+        self.file_history.open_file(self._repo_manager.path, path, sha)
+        self.file_history_requested.emit()
+
+    def reveal_file_history_commit(self, sha: str) -> None:
+        if self._is_busy or not self._commit_panel_view_model.file_editor.finish_editing():
+            return
+        self._graph_view_model.reveal_commit(sha)
+
     def _on_worktree_graph_updated(self, _rows: list[dict]) -> None:
         selected = self._selected_commit_sha
         if selected and selected.startswith("WIP:"):
@@ -990,6 +1011,7 @@ class MainViewModel(QObject):
         previous_worktrees = self._graph_view_model.other_worktrees()
         previous_branch_worktrees = self._graph_view_model.branch_worktrees()
         history_limit = self._graph_view_model.history_limit
+        navigation_tip = self._graph_view_model.navigation_tip
 
         def read():
             worker_manager = RepositoryManager(path)
@@ -1012,6 +1034,7 @@ class MainViewModel(QObject):
                         other_worktrees=other_worktrees,
                         raw_status=snapshot.raw_status,
                         branch_worktrees=branch_worktrees,
+                        navigation_tip=navigation_tip,
                     )
                 return snapshot, changes, staged, rows, error, read_conflict_state(worker_manager)
             finally:

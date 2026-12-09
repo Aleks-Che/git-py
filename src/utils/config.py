@@ -111,6 +111,10 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "command_processor_history_size": 100,
     "discard_file_max_backup_bytes": 1024 * 1024,
     "file_editor_max_bytes": 2 * 1024 * 1024,
+    "file_history_page_size": 100,
+    "file_history_max_bytes": 2 * 1024 * 1024,
+    "blame_max_lines": 20000,
+    "file_history_window_size": [1100, 700],
     # Diff-view mode in the centre pane (``"changes_only"`` or
     # ``"full_document"``). Restored on launch, persisted on close.
     # See :class:`src.ui.widgets.diff_view_widget.DiffViewWidget`.
@@ -135,6 +139,9 @@ _INT_RANGES = {
     "command_processor_history_size": (1, _MAX_QT_INT),
     "discard_file_max_backup_bytes": (0, _MAX_QT_INT),
     "file_editor_max_bytes": (1, _MAX_QT_INT),
+    "file_history_page_size": (1, 1000),
+    "file_history_max_bytes": (1, _MAX_QT_INT),
+    "blame_max_lines": (1, _MAX_QT_INT),
     "graph_history_limit": (1, _MAX_QT_INT),
     "push_timeout_seconds": (1, MAX_PUSH_TIMEOUT_SECONDS),
 }
@@ -219,6 +226,9 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         config["auto_fetch_enabled"] = False
         config["auto_fetch_interval_ms"] = 0
     config["window_size"] = list(load_window_size(config))
+    config["file_history_window_size"] = list(
+        _coerce_window_size(config.get("file_history_window_size")) or (1100, 700),
+    )
     config["splitter_sizes"] = load_splitter_sizes(config)
     config["diff_view_mode"] = load_diff_view_mode(config)
     recent = config.get("recent_repos")

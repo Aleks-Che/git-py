@@ -542,7 +542,9 @@ class CommitPanel(QWidget):
     # ----- context menu handlers --------------------------------------
 
     def _on_unstaged_context_action(self, action: str, path: str) -> None:
-        if action == "repair":
+        if action == "history":
+            self._main_vm.request_file_history(path)
+        elif action == "repair":
             self._main_vm.repair_file_status([path])
         elif action == "stop_tracking":
             self._main_vm.stop_tracking_files([path])
@@ -576,7 +578,9 @@ class CommitPanel(QWidget):
             self._main_vm.delete_file_from_disk(path)
 
     def _on_staged_context_action(self, action: str, path: str) -> None:
-        if action == "stop_tracking":
+        if action == "history":
+            self._main_vm.request_file_history(path)
+        elif action == "stop_tracking":
             self._main_vm.stop_tracking_files([path])
         elif action == "unstage":
             self._main_vm.unstage_file(path)
@@ -915,6 +919,11 @@ class FileListView(QListView):
             )
         else:
             path = selected[0]
+
+            history_action = menu.addAction("File History / Blame")
+            history_action.triggered.connect(
+                lambda checked=False, p=path: _emit("history", p),
+            )
 
             if self._staged:
                 stage_action = menu.addAction("Unstage")

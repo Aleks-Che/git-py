@@ -823,6 +823,7 @@ class DiffViewWidget(QWidget):
     cancel_requested = Signal()
     file_text_changed = Signal(str)
     editor_history_changed = Signal()
+    history_requested = Signal()
     """Emitted with the new :class:`DiffViewMode` when the user toggles
     the toolbar buttons (also fires when the mode is set programmatically
     via :meth:`set_view_mode`, but only when the value actually changes)."""
@@ -937,6 +938,11 @@ class DiffViewWidget(QWidget):
             button.hide()
         self._save_button.setEnabled(False)
 
+        self._history_button = QPushButton("History / Blame", self)
+        self._history_button.setStyleSheet(self._BUTTON_STYLESHEET)
+        self._history_button.setEnabled(False)
+        self._history_button.clicked.connect(self.history_requested)
+
         group_row = QHBoxLayout()
         group_row.setContentsMargins(0, 0, 0, 0)
         group_row.setSpacing(6)
@@ -946,6 +952,7 @@ class DiffViewWidget(QWidget):
         group_row.addWidget(self._edit_button)
         group_row.addWidget(self._save_button)
         group_row.addWidget(self._cancel_button)
+        group_row.addWidget(self._history_button)
         group_row.addStretch(1)
 
         self._mode_group = QButtonGroup(self)
@@ -988,6 +995,9 @@ class DiffViewWidget(QWidget):
 
     def set_edit_available(self, available: bool) -> None:
         self._edit_button.setVisible(available)
+
+    def set_history_available(self, available: bool) -> None:
+        self._history_button.setEnabled(available)
 
     def set_save_shortcut(self, sequence: QKeySequence) -> None:
         self._save_shortcut.setKey(sequence)

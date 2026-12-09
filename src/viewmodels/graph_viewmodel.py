@@ -36,6 +36,7 @@ from src.core.worktree_status import (
 from src.utils.async_worker import AsyncWorker
 from src.utils.config import default_config_path, get_int, load_config
 from src.utils.debug_mode import dump_graph, is_debug_mode
+from src.utils.latest_worker import LatestWorker
 
 WIP_SHA = "WIP"
 WIP_MESSAGE = "WIP: Uncommitted changes"
@@ -130,6 +131,8 @@ class GraphViewModel(QObject):
     (vertically and horizontally) so the user lands on it. Decoupled from
     :attr:`commit_selected` so the view can suppress the visual highlight
     ring (e.g. when the user only navigates from the left panel)."""
+    commit_revealed = Signal(str)
+    """A navigation target is present in the newly rendered graph."""
     recently_created_changed = Signal(object)
     """Proxy for :attr:`MainViewModel.recently_created_changed`. The
     graph widget listens here so it can demote just-created branches
@@ -192,6 +195,11 @@ class GraphViewModel(QObject):
         self._load_more_worker: AsyncWorker | None = None
         self._load_more_in_flight: bool = False
         self._load_more_generation: int = 0
+        self._navigation_tip: str | None = None
+        self._navigation_loading = False
+        self._navigation_loader = LatestWorker(self)
+        self._navigation_loader.finished.connect(self._on_commit_revealed)
+        self._navigation_loader.failed.connect(self._on_reveal_failed)
 
     # ------------------------------------------------------------------
     # repository binding
@@ -208,6 +216,11 @@ class GraphViewModel(QObject):
         Passing ``None`` clears the graph (emits an empty list).
         """
         self._repo = manager
+        self._navigation_loader.invalidate()
+        self._navigation_tip = None
+        if self._navigation_loading:
+            self._navigation_loading = False
+            self.history_loading_changed.emit(False)
         self._other_worktrees = {}
         self._branch_worktrees = {}
         # Reset the infinite-scroll window: a different repository
@@ -295,7 +308,8 @@ class GraphViewModel(QObject):
             self.graph_updated.emit([])
             return
         rows, err = self._compute_graph(
-            self._repo, self.error_occurred.emit, self._history_limit
+            self._repo, self.error_occurred.emit, self._history_limit,
+            navigation_tip=self._navigation_tip,
         )
         if err is not None:
             self.error_occurred.emit(err)
@@ -335,7 +349,7 @@ class GraphViewModel(QObject):
             return
         if self._truncated_count <= 0:
             return
-        if self._load_more_in_flight:
+        if self._load_more_in_flight or self._navigation_loading:
             # An async page load is already running — the scroll
             # trigger re-fires on every scrollbar tick, so without
             # this guard the window would grow unboundedly.
@@ -361,6 +375,7 @@ class GraphViewModel(QObject):
         repo = self._repo
         repo_path = repo.path
         limit = self._history_limit
+        navigation_tip = self._navigation_tip
         generation = self._load_more_generation
         self._load_more_in_flight = True
         self.history_loading_changed.emit(True)
@@ -370,7 +385,7 @@ class GraphViewModel(QObject):
             worker_repo.open(repo_path)
             try:
                 rows, err = GraphViewModel._compute_graph(
-                    worker_repo, history_limit=limit,
+                    worker_repo, history_limit=limit, navigation_tip=navigation_tip,
                 )
                 if err is not None:
                     return {"error": err}
@@ -418,6 +433,78 @@ class GraphViewModel(QObject):
     def _clear_load_more_worker(self) -> None:
         """Drop the strong reference to the finished page-load worker."""
         self._load_more_worker = None
+
+    @property
+    def navigation_tip(self) -> str | None:
+        return self._navigation_tip
+
+    def cancel_reveal(self) -> None:
+        self._navigation_loader.invalidate()
+        if self._navigation_loading:
+            self._navigation_loading = False
+            self.history_loading_changed.emit(False)
+
+    def reveal_commit(self, sha: str) -> None:
+        """Load enough history to display a file/blame target, then select and scroll."""
+        if (self._repo is None or not self._repo.is_open
+                or self._load_more_in_flight or self._navigation_loading):
+            return
+        path, limit = self._repo.path, self._history_limit
+        self._navigation_loading = True
+        self.history_loading_changed.emit(True)
+
+        def read():
+            manager = RepositoryManager(path)
+            try:
+                target = manager.get_commit(sha).sha
+                size = limit
+                # Grow the revwalk first; only lay out the required slice once.
+                while True:
+                    history = manager.get_all_history(max_count=size, extra_tips=[target])
+                    if any(c.sha == target for c in history):
+                        break
+                    if len(history) < size:
+                        raise GitError("Commit is unavailable in this repository's graph.")
+                    size *= 2
+                while True:
+                    rows, error = GraphViewModel._compute_graph(
+                        manager, history_limit=size, navigation_tip=target,
+                    )
+                    if error:
+                        raise GitError(error)
+                    if any(row["sha"] == target for row in rows):
+                        break
+                    if len(rows) < size:
+                        raise GitError("Commit could not be displayed in the graph.")
+                    # Detached sibling-worktree tips may shift the target down.
+                    size *= 2
+                return target, size, rows, max(0, manager.count_all_history() - size)
+            finally:
+                manager.close()
+
+        if self._async_enabled:
+            self._navigation_loader.submit((path, sha), read)
+        else:
+            try:
+                result = read()
+            except Exception as exc:
+                self._on_reveal_failed(None, exc)
+            else:
+                self._on_commit_revealed(None, result)
+
+    def _on_commit_revealed(self, _key, result):
+        target, self._history_limit, rows, self._truncated_count = result
+        self._navigation_tip = target
+        self._navigation_loading = False
+        self.history_loading_changed.emit(False)
+        self.graph_updated.emit(rows)
+        self.commit_revealed.emit(target)
+        self.scroll_to_commit_requested.emit(target)
+
+    def _on_reveal_failed(self, _key, error):
+        self._navigation_loading = False
+        self.history_loading_changed.emit(False)
+        self.error_occurred.emit(str(error))
 
     def _update_branch_priority_cache(self) -> None:
         """Recompute :attr:`branch_priority_cache` from the current repo.
@@ -556,6 +643,7 @@ class GraphViewModel(QObject):
         other_worktrees: list[WorktreeChanges] | None = None,
         raw_status: dict[str, int] | None = None,
         branch_worktrees: dict[str, str] | None = None,
+        navigation_tip: str | None = None,
     ) -> tuple[list[dict], str | None]:
         """Pure data-in/data-out — safe for background threads.
 
@@ -573,6 +661,8 @@ class GraphViewModel(QObject):
             if other_worktrees is None:
                 other_worktrees = read_other_worktree_changes(repo, error_callback)
             extra_tips = [w.head_sha for w in other_worktrees if w.head_sha and w.branch is None]
+            if navigation_tip:
+                extra_tips.append(navigation_tip)
             history = (
                 repo.get_all_history(max_count=history_limit, extra_tips=extra_tips)
                 if extra_tips else repo.get_all_history(max_count=history_limit)

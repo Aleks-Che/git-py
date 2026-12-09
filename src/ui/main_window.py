@@ -69,6 +69,7 @@ from PySide6.QtWidgets import (
 from src.core.exceptions import GitError, RepositoryNotFoundError
 from src.core.repository import RepositoryManager
 from src.ui.dialogs.clone_dialog import CloneDialog
+from src.ui.dialogs.file_history_dialog import FileHistoryDialog
 from src.ui.dialogs.open_or_clone_dialog import OpenOrCloneDialog
 from src.ui.dialogs.remote_manage_dialog import RemoteManageDialog
 from src.ui.dialogs.settings_dialog import SettingsDialog
@@ -670,6 +671,10 @@ class MainWindow(QMainWindow):
         # Diff view shown in place of the graph when the user clicks
         # an unstaged file in the commit panel.
         self._diff_view = DiffViewWidget(self)
+        self._file_history_dialog = None
+        self._main_vm.file_history_requested.connect(self._show_file_history)
+        self._main_vm.graph_view_model().commit_revealed.connect(self._on_history_commit_revealed)
+        self._diff_view.history_requested.connect(self._on_diff_history_requested)
         # Hide diff view by default; shown when a file is selected.
         self._diff_view.setVisible(False)
 
@@ -884,6 +889,7 @@ class MainWindow(QMainWindow):
     # ----- diff view (replaces graph on file selection) ---------------
 
     def _on_commit_file_selected(self, path: str | None) -> None:
+        self._diff_view.set_history_available(path is not None)
         state = self._main_vm.conflict_state()
         if state and path in state["conflicting_paths"]:
             self._on_conflict_resolve(path)
@@ -904,12 +910,40 @@ class MainWindow(QMainWindow):
         self._on_selected_file_changed(path)
 
     def _on_commit_detail_file_selected(self, path: str | None) -> None:
+        self._diff_view.set_history_available(path is not None)
         if path is None and self._graph_stack.currentWidget() is self._conflict_editor:
             return
         self._diff_view.set_edit_available(False)
         self._diff_source = self._right_panel._commit_detail if path is not None else None
         self._diff_view.set_line_action_mode(None)
         self._on_selected_file_changed(path)
+
+    def _show_file_history(self) -> None:
+        if self._file_history_dialog is None:
+            self._file_history_dialog = FileHistoryDialog(
+                self._main_vm.file_history, self._config, self,
+            )
+            self._file_history_dialog.finished.connect(
+                self._main_vm.graph_view_model().cancel_reveal,
+            )
+        self._file_history_dialog.show()
+        self._file_history_dialog.raise_()
+        self._file_history_dialog.activateWindow()
+
+    def _on_diff_history_requested(self) -> None:
+        panel = self._main_vm.commit_panel_view_model()
+        if self._diff_source is panel and panel.selected_file() is not None:
+            self._main_vm.request_file_history(panel.selected_file())
+        elif self._diff_source is self._right_panel._commit_detail:
+            self._right_panel._commit_detail.request_file_history()
+
+    def _on_history_commit_revealed(self, _sha: str) -> None:
+        self._main_vm.commit_panel_view_model().select_file(None)
+        self._right_panel._commit_detail.select_file(None)
+        self._diff_source = None
+        self._on_selected_file_changed(None)
+        if self._file_history_dialog is not None:
+            self._file_history_dialog.close()
 
     def _on_diff_line_action_requested(self, line) -> None:
         cp_vm = self._main_vm.commit_panel_view_model()
@@ -1589,6 +1623,8 @@ class MainWindow(QMainWindow):
                             live[2] += donation
                     splitter_sizes[SPLITTER_KEY_HORIZONTAL] = live
             config["splitter_sizes"] = splitter_sizes
+            if self._file_history_dialog is not None:
+                self._file_history_dialog.save_layout(config)
             # Persist the active diff-view mode so the next launch
             # restores whichever view (Changes only / Full document)
             # the user was last using. See
@@ -1624,6 +1660,8 @@ class MainWindow(QMainWindow):
                     return
         self._diff_source = None
         self._main_vm.commit_panel_view_model().cancel_diff_loading()
+        self._main_vm.file_history.reset()
+        self._main_vm.graph_view_model().cancel_reveal()
         self._main_vm.cancel_commit_file_diff()
         self._diff_view.set_loading(False)
         self._main_vm.set_auto_fetch_enabled(False)
@@ -1857,6 +1895,8 @@ class MainWindow(QMainWindow):
         self._graph_table.set_divider_positions(positions)
 
     def _on_repository_changed(self, path: str | None) -> None:
+        if self._file_history_dialog is not None:
+            self._file_history_dialog.close()
         self._restore_graph_layout(path)
         if path is None:
             self._status.showMessage("No repository")

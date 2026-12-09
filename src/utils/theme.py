@@ -547,6 +547,7 @@ QDialogButtonBox {{
 
 QListWidget,
 QTreeWidget,
+QTableView,
 QTableWidget {{
     background-color: {bg_panel};
     color: {text};
@@ -581,7 +582,7 @@ QHeaderView::section {{
     border-bottom: 1px solid {border};
 }}
 
-QTableWidget {{
+QTableView, QTableWidget {{
     gridline-color: {border};
 }}
 

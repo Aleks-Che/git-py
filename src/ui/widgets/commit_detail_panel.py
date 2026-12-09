@@ -663,6 +663,11 @@ class CommitDetailPanel(QWidget):
                 ),
             )
         else:
+            history_action = menu.addAction("File History / Blame")
+            history_action.triggered.connect(
+                lambda checked=False, p=paths[0], sha=self._current_sha:
+                self._main_vm.request_file_history(p, sha),
+            )
             copy_action = menu.addAction("Copy Diff")
             copy_action.triggered.connect(
                 lambda checked=False, p=paths[0]: self._main_vm.copy_commit_file_diff(
@@ -688,6 +693,10 @@ class CommitDetailPanel(QWidget):
                 )
 
         return menu
+
+    def request_file_history(self) -> None:
+        if self._selected_file is not None and self._current_sha is not None:
+            self._main_vm.request_file_history(self._selected_file, self._current_sha)
 
     def _on_files_item_clicked(self, item: QListWidgetItem) -> None:
         """Update the diff target on plain click; ignore Shift / Ctrl clicks.

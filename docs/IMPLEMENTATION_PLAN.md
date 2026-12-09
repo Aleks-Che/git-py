@@ -848,3 +848,78 @@ LeftPanel получил ту же drag-and-drop + context-menu функцион
   для полного прогона libgit2 использовал временную глобальную конфигурацию
   с safe.directory только для этой рабочей копии. Пользовательская
   Git-конфигурация не менялась.
+
+## Этап R: удалённые репозитории по SSH (R0–R9)
+
+Полный функционал для репозиториев на SSH-серверах (не read-only), транспорт —
+системный `ssh` + git CLI на сервере (pygit2 для remote не используется).
+Асинхронная независимость вкладок: во время операции remote-вкладки работа
+в локальной вкладке не блокируется. Подробный план —
+`docs/REMOTE_REPOSITORIES_PLAN.md`.
+
+- [ ] R0 — SSH-инфраструктура: парсер `~/.ssh/config`, `CommandTransport`
+  (Ssh/Local), таймауты, маппинг ошибок в доменные исключения.
+- [ ] R1 — Диалог клонирования с вкладками Local/Remote (галочка
+  «~/.ssh/config найден» + список серверов), remote-clone через
+  `ssh target "git clone …"`, вкладка со значком глобуса.
+- [ ] R2 — Read-API remote: `RemoteRepositoryManager` (дубль интерфейса
+  `RepositoryManager`), батч-парсеры porcelain/log/for-each-ref, «Open
+  remote…».
+- [ ] R3 — Сессии вкладок: `RepoSessionRegistry` + `QStackedWidget` по
+  сессиям, per-session busy-гард и пулы — независимость local/remote.
+- [ ] R4 — Базовые мутации remote (commit/checkout/ветки/discard/ignore/
+  сохранение файлов), диспетчер local/remote в `GitCommand`.
+- [ ] R5 — Merge/Rebase/Cherry-pick/Revert/Squash/Drop и полный workflow
+  конфликтов на remote.
+- [ ] R6 — Stash-операции и undo/redo сложных remote-команд.
+- [ ] R7 — Push/Pull/Fetch выполняются на сервере; Manage Remots для
+  remote-репозитория.
+- [ ] R8 — UX: busy-спиннер на вкладке, offline/reconnect, персистентность
+  remote-вкладок в конфиге (без секретов).
+- [ ] R9 — Эквивалентность тестов local/remote, производительность батчей,
+  обновление PROJECT_GUIDE/TEST_PLAN.
+
+## План F: возможности по итогам сравнения Git-клиентов (2026-11-22)
+
+Подробное сравнение с текущим кодом, источники на фиксированных SHA, приоритеты,
+зависимости, границы MVP и критерии приёмки:
+[FEATURE_ROADMAP.md](FEATURE_ROADMAP.md).
+Статус — F01 завершён 2026-11-26; F02–F15 остаются предложенным планом.
+Этап 9 остаётся в работе; F14 уточняет его оставшуюся часть.
+Согласованный SSH-план R0–R9 сохраняется отдельно.
+
+- [x] Исследовать семь локальных исходных репозиториев и проверить пробелы
+  по Core/ViewModel/UI и тестам git-py.
+- [x] F01 — История файла и blame (2026-11-26).
+- [ ] F02 — Сравнение ревизий/веток и выбор родителя merge.
+- [ ] F03 — Асинхронный поиск и фильтры истории.
+- [ ] F04 — Split diff, whitespace и подсветка внутри строки.
+- [ ] F05 — Сравнение изображений «до/после».
+- [ ] F06 — Stage/unstage/discard выделения и hunk.
+- [ ] F07 — Amend HEAD со staged-содержимым.
+- [ ] F08 — Менеджер worktrees.
+- [ ] F09 — Reflog и восстановление через новую ветку.
+- [ ] F10 — Интерактивный rebase с восстанавливаемым состоянием.
+- [ ] F11 — Экспорт и применение патчей.
+- [ ] F12 — Пошаговый bisect.
+- [ ] F13 — Submodules.
+- [ ] F14 — Завершение темизации и настроек этапа 9.
+- [ ] F15 — Commit hooks с прогрессом и обработкой ошибок.
+
+F01: добавлены readonly Core, FileHistoryViewModel, окно истории и виртуальная
+таблица blame. Точки входа — меню staged/unstaged/commit files и кнопка diff.
+Страницы закрепляются по SHA, учитываются переименования; переход в граф
+подгружает старый коммит. Async-запросы имеют busy и stale-result guards.
+Размер preview, число строк blame, страницы и геометрия вынесены в конфиг.
+Ограничения: committed UTF-8 text, merge diff к первому родителю;
+binary/deleted/symlink/gitlink не предоставляют текстовый blame текущей ревизии.
+
+Проверка 2026-11-26: Ruff `src/ tests/` — без замечаний; **362 passed**
+в целевом наборе F01, graph VM, file-diff async, main VM async, commit/right
+panels, diff, MainWindow, window persistence, file editor UI и config;
+дополнительно `tests/ui/test_theme.py` — **41 passed**. Qt — offscreen Windows,
+интерпретатор `.venv/Scripts/python.exe`; полный pytest-набор не запускался.
+Окно blame также проверено по рендеру с тёмной темой и Unicode-путём.
+Проверки F01 перечислены в TC-FILE-HISTORY-01 (`TEST_PLAN.md`).
+Поставки A–E и совместимость с R0–R9 описаны в FEATURE_ROADMAP; остальные
+пункты F в этой поставке не реализованы.
