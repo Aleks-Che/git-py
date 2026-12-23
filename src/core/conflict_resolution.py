@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pygit2
 
@@ -63,6 +64,8 @@ class ConflictSnapshot:
 def load_conflict(repo: RepositoryManager, path: str) -> ConflictSnapshot:
     """Read all stages afresh. Never silently replace missing blobs with empty text."""
     try:
+        if repo.cli:
+            return _load_cli_conflict(repo, path)
         r = repo.repo
         r.index.read(force=True)
         entries = next((entries for entries in (r.index.conflicts or [])
@@ -95,6 +98,44 @@ def load_conflict(repo: RepositoryManager, path: str) -> ConflictSnapshot:
         return ConflictSnapshot(path, *data, ours_label, theirs_label, identity, worktree)
     except (pygit2.GitError, KeyError, ValueError, OSError) as exc:
         raise GitError(f"Cannot read conflict {path!r}: {exc}") from exc
+
+
+def _load_cli_conflict(repo: RepositoryManager, path: str) -> ConflictSnapshot:
+    """Read SHA-256 index stages with the same stale-draft checks as libgit2."""
+    target = _conflict_path(repo, path)
+    entries = repo.cli.git("ls-files", "--unmerged", "-z", "--", path)
+    stages = [b"", b"", b""]
+    ids = ["", "", ""]
+    for record in entries.split(b"\0"):
+        if not record:
+            continue
+        meta, _, raw_name = record.partition(b"\t")
+        mode, sha, stage = meta.decode("ascii").split()
+        if raw_name.decode("utf-8", "surrogateescape") != path or stage not in ("1", "2", "3"):
+            raise GitError("Resolve rename conflicts with an external tool.")
+        if mode not in ("100644", "100755"):
+            raise GitError("Resolve symbolic-link and submodule conflicts with an external tool.")
+        pos = int(stage) - 1
+        stages[pos] = repo.cli.git("cat-file", "blob", sha, env={"GIT_NO_LAZY_FETCH": "1"})
+        ids[pos] = f"{sha}:{mode}:{path}"
+    if not any(ids):
+        raise GitError("This file is no longer conflicted. Refresh the repository.")
+    head, branch = repo.head_info()
+    git_dir = Path(repo.cli.path)
+    incoming = ""
+    operation = ""
+    for name in ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"):
+        marker = git_dir / name
+        if marker.is_file():
+            incoming = marker.read_text(encoding="ascii").strip().partition("\n")[0]
+            operation = f"{name}:{incoming}"
+            break
+    identity = (str(git_dir.resolve()), branch or "", head or "", operation, *ids)
+    return ConflictSnapshot(
+        path, *stages, f"{branch or 'HEAD'} · {(head or '')[:12]}",
+        f"Incoming · {incoming[:12]}" if incoming else "Incoming", identity,
+        target.read_bytes() if target.exists() else None,
+    )
 
 
 def _commit_label(r: pygit2.Repository, oid: str, branch: str = "") -> str:
@@ -138,16 +179,26 @@ def write_resolution(repo: RepositoryManager, snapshot: ConflictSnapshot, data: 
             created = True
         else:
             replace_text_file(repo.path, snapshot.path, snapshot.worktree, data)
-        repo.repo.index.read(force=True)
-        repo.repo.index.add(snapshot.path)
-        repo.repo.index.write()
-    except (pygit2.GitError, KeyError, ValueError, OSError) as exc:
+        if repo.cli:
+            # Keep SHA-256 staging under the same editor, filter and hook
+            # policy as the interactive sequencer. Stage only the exact path.
+            from src.core.rebase_plan import _run, rebase_git_options
+
+            with TemporaryDirectory(prefix="git-py-no-hooks-") as hooks:
+                _run(repo, *rebase_git_options(repo), "-c", f"core.hooksPath={hooks}",
+                     "add", "--", snapshot.path)
+        else:
+            repo.repo.index.read(force=True)
+            repo.repo.index.add(snapshot.path)
+            repo.repo.index.write()
+    except (GitError, pygit2.GitError, KeyError, ValueError, OSError) as exc:
         # Keep the unresolved index and return the original working file if staging failed.
         if created and target.read_bytes() == data:
             target.unlink()
         elif snapshot.worktree is not None and target.exists() and target.read_bytes() == data:
             replace_text_file(repo.path, snapshot.path, data, snapshot.worktree)
-        repo.repo.index.read(force=True)
+        if not repo.cli:
+            repo.repo.index.read(force=True)
         raise GitError(f"Cannot save resolution for {snapshot.path!r}: {exc}") from exc
 
 

@@ -14,15 +14,25 @@ holds no Git state.
 from __future__ import annotations
 
 import time
-from abc import ABC, abstractmethod
 from collections import deque
 from pathlib import Path
 
 import pygit2
 from PySide6.QtCore import QObject, Signal
 
+from src.core.bisect import has_bisect
+from src.core.branch_deletion import (
+    BranchDeletion,
+    BranchSettings,
+    delete_remote_branch,
+    local_branch_settings,
+    restore_branch_settings,
+)
+from src.core.branch_publication import PublicationSource, publish_branch
+from src.core.commit_execution import CommitResult, HookRun, restore_commit
 from src.core.conflict_resolution import ConflictSnapshot, write_resolution
 from src.core.diff_parser import ParsedDiffLine
+from src.core.discard import DiscardScope
 from src.core.exceptions import GitError, MergeConflictError
 from src.core.file_edit import TextFileSnapshot, replace_text_file
 from src.core.index_repair import repair_file_status
@@ -78,45 +88,31 @@ from src.core.operations import (
 )
 from src.core.repository import RepositoryManager
 from src.core.tracking import TrackingSnapshot, set_tracking, snapshot_tracking
-
-
-class GitCommand(ABC):
-    """Base class for all mutating Git operations.
-
-    Subclasses must capture every input they need for ``execute()`` and
-    ``undo()`` in ``__init__``; the processor owns no Git state.
-
-    Attributes
-    ----------
-    _timestamp : float | None
-        Set by :class:`CommandProcessor` on successful ``execute()``.
-        Used by the action-history panel for display ordering.
-    """
-
-    _timestamp: float | None = None
-    # Commands that have no effect (or whose undo has no effect) are not
-    # entered into the undo/redo history. Subclasses may set this during
-    # ``execute`` when the outcome is known (for example, an up-to-date
-    # merge).
-    is_noop = False
-
-    @abstractmethod
-    def execute(self) -> None:
-        """Apply the command to the repository."""
-
-    @abstractmethod
-    def undo(self) -> None:
-        """Reverse the command's effect on the repository."""
-
-    @property
-    @abstractmethod
-    def name(self) -> str:
-        """Human-readable name used in the undo history UI."""
-
-    @property
-    def timestamp(self) -> float | None:
-        """Wall-clock time when :class:`CommandProcessor` executed this command, or ``None``."""
-        return self._timestamp
+from src.viewmodels.amend_command import AmendCommitCommand as AmendCommitCommand
+from src.viewmodels.bisect_commands import (
+    BisectCommand,
+    MarkBisectCommand,
+    ResetBisectCommand,
+)
+from src.viewmodels.git_command import GitCommand
+from src.viewmodels.interactive_rebase_command import (
+    InteractiveRebaseCommand as InteractiveRebaseCommand,
+)
+from src.viewmodels.patch_commands import (
+    ApplyPatchCommand as ApplyPatchCommand,
+)
+from src.viewmodels.patch_commands import (
+    PatchSeriesCommand as PatchSeriesCommand,
+)
+from src.viewmodels.selection_commands import (
+    DiscardSelectionCommand as DiscardSelectionCommand,
+)
+from src.viewmodels.selection_commands import (
+    StageSelectionCommand as StageSelectionCommand,
+)
+from src.viewmodels.selection_commands import (
+    UnstageSelectionCommand as UnstageSelectionCommand,
+)
 
 
 class RepairFileStatusCommand(GitCommand):
@@ -170,6 +166,58 @@ class CommandProcessor(QObject):
         self._max_undo = max(1, max_undo)
         self._undo_stack: deque[GitCommand] = deque(maxlen=self._max_undo)
         self._redo_stack: deque[GitCommand] = deque(maxlen=self._max_undo)
+        self._active_sequence = ""
+        self._bisect_active = False
+        self._repository: RepositoryManager | None = None
+
+    def set_repository(self, manager: RepositoryManager | None) -> None:
+        """Bind file-only commands to the checkout whose history they share."""
+        self._repository = manager
+
+    @property
+    def bisect_active(self) -> bool:
+        return self._bisect_active
+
+    def bisect_in_progress(self, repo: RepositoryManager | None) -> bool:
+        """Check disk too, since an external start can precede the next status poll."""
+        return self._bisect_active or (
+            isinstance(repo, RepositoryManager) and repo.is_open and has_bisect(repo)
+        )
+
+    def set_bisect_active(self, active: bool) -> None:
+        """A bisect survives a clean index and is independent of conflict recovery."""
+        if self._bisect_active != active:
+            self._bisect_active = active
+            self.stack_changed.emit()
+
+    @property
+    def interactive_rebase_active(self) -> bool:
+        return self._active_sequence == "rebase"
+
+    @property
+    def sequence_active(self) -> bool:
+        return self._bisect_active or bool(self._active_sequence)
+
+    def set_active_sequence(self, operation: str) -> None:
+        """Preserve both stacks until the active rebase or mail series ends."""
+        if self._active_sequence != operation:
+            self._active_sequence = operation
+            self.stack_changed.emit()
+
+    def check_allowed(self, command: object) -> None:
+        if self.bisect_in_progress(getattr(command, "_repo", self._repository)):
+            if not self._active_sequence and isinstance(
+                command, MarkBisectCommand | ResetBisectCommand,
+            ):
+                return
+            raise GitError("Finish or reset the active bisect first.")
+        if not self.sequence_active or isinstance(command, ResolveConflictCommand):
+            return
+        kind = InteractiveRebaseCommand if self.interactive_rebase_active else PatchSeriesCommand
+        if isinstance(command, kind) and command.resuming:
+            return
+        name = "interactive rebase" if self.interactive_rebase_active else "patch series"
+        raise GitError(f"Finish or abort the {name} first.")
 
     def _rebuild_with_maxlen(self) -> None:
         """Rebuild both history deques, retaining their newest entries."""
@@ -199,6 +247,7 @@ class CommandProcessor(QObject):
 
     def execute(self, command: GitCommand) -> None:
         """Run ``command.execute()`` and push it onto the undo stack."""
+        self.check_allowed(command)
         try:
             command.execute()
         except MergeConflictError as exc:
@@ -218,6 +267,11 @@ class CommandProcessor(QObject):
 
     def record_success(self, command: GitCommand, action: str = "execute") -> None:
         """Apply history bookkeeping after a worker finishes, on the GUI thread."""
+        if isinstance(command, BisectCommand):
+            self._bisect_active = command.result is not None
+        if isinstance(command, InteractiveRebaseCommand | PatchSeriesCommand):
+            operation = "rebase" if isinstance(command, InteractiveRebaseCommand) else "am"
+            self._active_sequence = operation if command.resuming and not command.abort else ""
         if action == "undo":
             if self.peek_undo_command() is not command:
                 raise GitError("Undo history changed while the command was running.")
@@ -232,7 +286,13 @@ class CommandProcessor(QObject):
         command._timestamp = time.time()
         if not command.is_noop:
             self._undo_stack.append(command)
-        if action == "execute":
+        # A pause, a partial resolution or Abort must not consume the Redo
+        # stack that existed before this interactive session.
+        transient = command.is_noop and (
+            self.sequence_active
+            or isinstance(command, InteractiveRebaseCommand | PatchSeriesCommand | BisectCommand)
+        )
+        if action == "execute" and not transient:
             self._redo_stack.clear()
         self.stack_changed.emit()
 
@@ -247,10 +307,11 @@ class CommandProcessor(QObject):
         finding: a failed undo used to be logged as "Undo succeeded"
         because the failure never left the processor).
         """
-        if not self._undo_stack:
+        if not self.can_undo:
             return False
         command = self._undo_stack.pop()
         try:
+            self.check_allowed(command)
             command.undo()
         except Exception as exc:
             # Keep a failed command available for a later retry.  In
@@ -270,10 +331,11 @@ class CommandProcessor(QObject):
         ``False`` on empty stack or failure (the command stays
         redo-able and :attr:`error_occurred` carries the message).
         """
-        if not self._redo_stack:
+        if not self.can_redo:
             return False
         command = self._redo_stack.pop()
         try:
+            self.check_allowed(command)
             command.execute()
         except Exception as exc:
             # A failed redo remains redo-able; do not lose it from both
@@ -290,11 +352,11 @@ class CommandProcessor(QObject):
 
     @property
     def can_undo(self) -> bool:
-        return bool(self._undo_stack)
+        return bool(self._undo_stack) and not self.sequence_active
 
     @property
     def can_redo(self) -> bool:
-        return bool(self._redo_stack)
+        return bool(self._redo_stack) and not self.sequence_active
 
     def undo_stack_snapshot(self) -> list[dict[str, object]]:
         """Return a copy of the undo stack metadata (oldest first).
@@ -433,18 +495,32 @@ class CommitCommand(GitCommand):
         message: str,
         author: pygit2.Signature | None = None,
         committer: pygit2.Signature | None = None,
+        *, hooks: HookRun | None = None,
     ) -> None:
         self._repo = repo
         self._message = message
         self._author = author
         self._committer = committer
         self._previous_head: str | None = None
+        self.hooks = hooks
+        self.hook_result: CommitResult | None = None
 
     def execute(self) -> None:
         if not self._message or not self._message.strip():
             from src.core.exceptions import GitError
 
             raise GitError("Commit message must not be empty.")
+        if self.hooks:
+            if self.hook_result:
+                restore_commit(self._repo, self.hook_result, undo=False)
+                return
+            result = self.hooks.run(
+                self._repo, self._message, author=self._author, committer=self._committer,
+            )
+            self.hook_result = result
+            self._previous_head = result.previous_sha
+            self.is_noop = self._previous_head is None
+            return
         self._previous_head, _ = self._repo.head_info()
         self.is_noop = self._previous_head is None
         commit_changes(
@@ -461,11 +537,16 @@ class CommitCommand(GitCommand):
             # cannot ``reset --soft`` past the unborn point, so undo
             # is a no-op — the user has to clean up manually.
             return
-        reset(self._repo, self._previous_head, mode="soft")
+        if self.hook_result:
+            restore_commit(self._repo, self.hook_result, undo=True)
+        else:
+            reset(self._repo, self._previous_head, mode="soft")
 
     @property
     def name(self) -> str:
         first_line = self._message.splitlines()[0] if self._message else ""
+        if self.hook_result:
+            first_line = self.hook_result.subject
         if len(first_line) > 50:
             first_line = first_line[:49] + "…"
         suffix = f": {first_line}" if first_line else ""
@@ -651,13 +732,7 @@ class CheckoutCommitCommand(GitCommand):
 
 
 class CreateBranchCommand(GitCommand):
-    """Create local branch ``name``; undo by deleting it.
-
-    ``force=True`` is used for the undo because the branch was just
-    created by us — there is no way it could have become the current
-    branch or be checked out elsewhere in the small window between
-    execute and undo.
-    """
+    """Pin the creation point for Redo and protect later commits on Undo."""
 
     def __init__(
         self,
@@ -668,19 +743,28 @@ class CreateBranchCommand(GitCommand):
         self._repo = repo
         self._name = name
         self._target_sha = target_sha
-        self._existed_before = False
+        self._created_sha: str | None = None
+
+    def _resolve_target(self) -> str:
+        return self._repo.get_commit(self._target_sha or "HEAD").sha
+
+    def _create_at(self, target: str) -> None:
+        create_branch(self._repo, self._name, target)
+
+    def _delete_at(self, expected_sha: str) -> None:
+        delete_branch(self._repo, self._name, force=True, expected_sha=expected_sha)
 
     def execute(self) -> None:
-        existing = {b.name for b in self._repo.branches}
-        self._existed_before = self._name in existing
-        create_branch(self._repo, self._name, self._target_sha)
+        target = self._created_sha or self._resolve_target()
+        self._create_at(target)
+        self._created_sha = target
 
     def undo(self) -> None:
-        if self._existed_before:
-            # We didn't create the branch (it pre-existed) — undo is
-            # a no-op, otherwise we'd be destroying user data.
+        if self._created_sha is None:
             return
-        delete_branch(self._repo, self._name, force=True)
+        if local_branch_settings(self._repo, self._name):
+            raise GitError(f"Branch {self._name!r} has local settings. Review before deleting.")
+        self._delete_at(self._created_sha)
 
     @property
     def name(self) -> str:
@@ -688,46 +772,82 @@ class CreateBranchCommand(GitCommand):
 
 
 class DeleteBranchCommand(GitCommand):
-    """Delete local branch ``name``; undo by recreating it on its old target.
+    """Undo restores both the original tip and the local branch configuration."""
 
-    The deleted branch's ``target_sha`` is captured on :meth:`execute`
-    so :meth:`undo` can put the ref back at the same commit. If the
-    target SHA can no longer be resolved (e.g. the repo was rewritten
-    by another command) the undo is a silent no-op — failing loudly
-    here would be more confusing than the original deletion.
-    """
-
-    def __init__(self, repo: RepositoryManager, name: str, force: bool = False) -> None:
+    def __init__(
+        self, repo: RepositoryManager, name: str, force: bool = False,
+        *, expected_sha: str | None = None,
+    ) -> None:
         self._repo = repo
         self._name = name
         self._force = force
-        self._target_sha: str | None = None
-        self._existed_before = False
+        self._target_sha = expected_sha
+        self._settings: BranchSettings | None = None
 
     def execute(self) -> None:
-        existing = {b.name: b.target_sha for b in self._repo.branches if not b.is_remote}
-        self._existed_before = self._name in existing
-        self._target_sha = existing.get(self._name)
-        delete_branch(self._repo, self._name, force=self._force)
+        settings = local_branch_settings(self._repo, self._name)
+        if self._settings is not None and settings != self._settings:
+            raise GitError(f"Branch {self._name!r} settings changed. Review before deleting.")
+        self._target_sha = delete_branch(
+            self._repo, self._name, force=self._force, expected_sha=self._target_sha,
+        )
+        self._settings = settings
 
     def undo(self) -> None:
-        if not self._existed_before or self._target_sha is None:
+        if self._settings is None or self._target_sha is None:
             return
+        if local_branch_settings(self._repo, self._name):
+            raise GitError(f"Branch settings for {self._name!r} already exist. Review before Undo.")
         create_branch(self._repo, self._name, self._target_sha)
+        restore_branch_settings(self._repo, self._name, self._settings)
 
     @property
     def name(self) -> str:
         return f"delete branch {self._name}"
 
 
-class RenameBranchCommand(GitCommand):
-    """Rename ``old_name`` to ``new_name``; undo by swapping the names back.
+class DeleteRemoteBranchCommand(GitCommand):
+    """One irreversible server operation, separate from the undoable local step."""
 
-    Undo uses ``force=True`` so it can clobber any branch the user
-    created at the *old* name between execute and undo — that branch
-    was created on top of the deleted one, and rolling back means we
-    want the original state back regardless.
-    """
+    is_noop = True
+
+    def __init__(
+        self, repo: RepositoryManager, plan: BranchDeletion, *,
+        ssh_key_path: str | None, timeout: float,
+    ) -> None:
+        assert plan.remote is not None
+        self._repo = repo
+        self._target = plan.remote
+        self._local = plan.local
+        self._ssh_key_path = ssh_key_path
+        self._timeout = timeout
+
+    def failure_message(self, reason: str, *, can_undo: bool = True) -> str:
+        result = f"Could not confirm deletion of {self._target.tracking.name!r}. {reason}"
+        if self._local is None:
+            return result
+        restore = "Use Undo or recreate" if can_undo else "Recreate"
+        return (
+            f"Local refs/heads/{self._local.name} was already deleted. "
+            f"{restore} the local branch at {self._local.sha}.\n{result}"
+        )
+
+    def execute(self) -> None:
+        try:
+            delete_remote_branch(self._repo, self._target, self._ssh_key_path, self._timeout)
+        except GitError as exc:
+            raise GitError(self.failure_message(str(exc))) from exc
+
+    def undo(self) -> None:
+        pass
+
+    @property
+    def name(self) -> str:
+        return f"delete remote branch {self._target.tracking.name}"
+
+
+class RenameBranchCommand(GitCommand):
+    """Rename a branch without overwriting a recreated original on Undo."""
 
     def __init__(
         self,
@@ -745,7 +865,7 @@ class RenameBranchCommand(GitCommand):
         rename_branch(self._repo, self._old_name, self._new_name, force=self._force)
 
     def undo(self) -> None:
-        rename_branch(self._repo, self._new_name, self._old_name, force=True)
+        rename_branch(self._repo, self._new_name, self._old_name, force=False)
 
     @property
     def name(self) -> str:
@@ -845,6 +965,7 @@ class MergeCommand(GitCommand):
                 target=self._target,
                 message=self._message,
                 no_ff=self._no_ff,
+                previous_merge_oid=self._merge_oid,
             )
         except MergeConflictError:
             self._had_conflict_in_execute = True
@@ -1311,6 +1432,38 @@ class RevertCommand(GitCommand):
 
 
 # ----- remotes: push / pull / fetch / add / remove -------------------------
+
+
+class PublishBranchCommand(GitCommand):
+    """Create one server branch. Undo cannot safely remove a published ref."""
+
+    is_noop = True
+
+    def __init__(
+        self, repo: RepositoryManager, source: PublicationSource, remote: str, branch: str,
+        *, set_upstream: bool, ssh_key_path: str | None, timeout: float,
+    ) -> None:
+        self._repo = repo
+        self._source = source
+        self._remote = remote
+        self._branch = branch
+        self._track = set_upstream
+        self._ssh_key_path = ssh_key_path
+        self._timeout = timeout
+        self.warning: str | None = None
+
+    def execute(self) -> None:
+        self.warning = publish_branch(
+            self._repo, self._source, self._remote, self._branch, set_upstream=self._track,
+            ssh_key_path=self._ssh_key_path, timeout=self._timeout,
+        )
+
+    def undo(self) -> None:
+        pass
+
+    @property
+    def name(self) -> str:
+        return f"publish {self._source.branch} to {self._remote}/{self._branch}"
 
 
 class PushCommand(GitCommand):
@@ -1818,19 +1971,18 @@ class StashPushStagedCommand(GitCommand):
 
 
 class DiscardFileCommand(GitCommand):
-    """Discard uncommitted changes for a single file, restoring it from HEAD.
-
-    Untracked files are handled specially: the content is read into memory
-    and the file is removed from disk; undo writes it back. Files exceeding
-    the backup limit are left untouched and reported through GitError.
-    """
+    """Restore a bounded selection to HEAD as a single reversible action."""
 
     def __init__(
-        self, repo: RepositoryManager, path: str, *, max_backup_bytes: int | None = None,
+        self, repo: RepositoryManager, path: str | list[str] | tuple[str, ...], *,
+        max_backup_bytes: int | None = None, expected_head: str | None = None,
+        scope: DiscardScope | None = None,
     ) -> None:
         self._repo = repo
-        self._path = path
-        self._untracked_backup: bytes | None = None
+        self._paths = (path,) if isinstance(path, str) else tuple(dict.fromkeys(path))
+        self._expected_head = expected_head
+        self._scope = scope
+        self._snapshot = None
         if max_backup_bytes is None:
             from src.utils.config import default_config_path, load_config
 
@@ -1839,77 +1991,26 @@ class DiscardFileCommand(GitCommand):
             raise ValueError("max_backup_bytes must be a non-negative integer")
         self._max_backup_bytes = max_backup_bytes
 
-    def _is_untracked(self) -> bool:
-        flag = self._repo.repo.status().get(self._path)
-        return bool(flag and flag & pygit2.GIT_STATUS_WT_NEW)
-
     def execute(self) -> None:
-        from src.core.repository import unwrap
-
-        with unwrap(self._repo) as r:
-            if r.is_bare or r.head_is_unborn:
-                return
-        dirty = bool(self._repo.repo.status().get(self._path))
-        if not dirty:
-            discard_file(self._repo, self._path)
+        if self._snapshot is not None:
+            self._snapshot.apply(self._repo, undo=False)
             return
-        if self._is_untracked():
-            self._discard_untracked()
-            return
-        discard_file(self._repo, self._path)
-
-    def _discard_untracked(self) -> None:
-        from src.core.repository import unwrap
-
-        with unwrap(self._repo) as r:
-            workdir = r.workdir
-        if workdir is None:
-            return
-        full_path = Path(workdir) / self._path
-        cap = self._max_backup_bytes
-        try:
-            if not full_path.exists():
-                self.is_noop = True
-                return
-            if full_path.stat().st_size > cap:
-                raise GitError(
-                    f"Cannot discard {self._path!r}: the file exceeds the undo backup "
-                    f"limit ({cap} bytes). The file has been kept."
-                )
-            # Bound the read too: the file may have grown since stat().
-            with full_path.open("rb") as source:
-                backup = source.read(cap + 1)
-            if len(backup) > cap:
-                raise GitError(
-                    f"Cannot discard {self._path!r}: the file grew beyond the undo "
-                    f"backup limit ({cap} bytes). The file has been kept."
-                )
-            full_path.unlink()
-        except OSError as exc:
-            raise GitError(f"Could not discard {self._path!r}: {exc}") from exc
-        self._untracked_backup = backup
+        self._snapshot = discard_file(
+            self._repo, self._paths, max_backup_bytes=self._max_backup_bytes,
+            expected_head=self._expected_head, scope=self._scope,
+        )
+        self.is_noop = self._snapshot is None
 
     def undo(self) -> None:
-        if self._untracked_backup is None:
-            return
-        from src.core.repository import unwrap
-
-        with unwrap(self._repo) as r:
-            workdir = r.workdir
-        if workdir is not None:
-            full_path = Path(workdir) / self._path
-            try:
-                full_path.parent.mkdir(parents=True, exist_ok=True)
-                # Never overwrite a file created after the original discard.
-                with full_path.open("xb") as target:
-                    target.write(self._untracked_backup)
-            except OSError as exc:
-                raise GitError(f"Could not restore {self._path!r}: {exc}") from exc
-        self._untracked_backup = None
+        if self._snapshot is None:
+            raise GitError("There is no discard snapshot to restore.")
+        self._snapshot.apply(self._repo, undo=True)
 
     @property
     def name(self) -> str:
-        return f"discard {self._path}"
+        if len(self._paths) == 1:
+            return f"discard {self._paths[0]}"
+        return f"discard {len(self._paths)} files"
 
 
 class StashSingleFileCommand(GitCommand):
@@ -2036,9 +2137,9 @@ class DiscardChangesCommand(GitCommand):
     # ``DiscardChangesCommand`` is destructive and irreversible: the
     # working tree is hard-reset with no backup of the prior content.
     # Marking it as ``is_noop`` keeps it out of the undo stack so the
-    # toolbar Undo button does not silently "succeed" on a no-op. The
-    # confirmation gate is enforced at the VM layer
-    # (:meth:`MainViewModel.discard_changes`).
+    # toolbar Undo button does not silently "succeed" on a no-op.
+    # Legacy API only. WIP actions use a confirmed, bounded group of
+    # paths via DiscardFileCommand, including "Discard All Tracked".
     is_noop = True
 
     def __init__(self, repo: RepositoryManager) -> None:
@@ -2323,6 +2424,7 @@ __all__ = [
     "CreateBranchCommand",
     "CreateTagCommand",
     "DeleteBranchCommand",
+    "DeleteRemoteBranchCommand",
     "DiscardChangesCommand",
     "DiscardFileCommand",
     "FetchCommand",
@@ -2330,6 +2432,7 @@ __all__ = [
     "IgnoreCommand",
     "MergeCommand",
     "PullCommand",
+    "PublishBranchCommand",
     "PushCommand",
     "RebaseCommand",
     "RepairFileStatusCommand",

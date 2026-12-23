@@ -16,7 +16,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import QHeaderView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 
-from src.utils.theme import DARK_THEME, Theme
+from src.utils.theme import Theme, current_theme, watch_theme
 
 
 class ActionHistoryWidget(QWidget):
@@ -31,7 +31,6 @@ class ActionHistoryWidget(QWidget):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self._theme = theme or DARK_THEME
         self._processor = None
 
         self._tree = QTreeWidget(self)
@@ -53,21 +52,28 @@ class ActionHistoryWidget(QWidget):
         self._tree.setFont(font)
 
         self._applied_root = QTreeWidgetItem(self._tree, [self._SECTION_APPLIED])
-        self._applied_root.setFlags(Qt.ItemFlag.NoItemFlags)
-        self._applied_root.setForeground(0, QColor(self._theme.text_dim))
+        # A disabled section would also make every command inherit the disabled palette.
+        self._applied_root.setFlags(Qt.ItemFlag.ItemIsEnabled)
         bold = QFont(font)
         bold.setBold(True)
         self._applied_root.setFont(0, bold)
 
         self._undone_root = QTreeWidgetItem(self._tree, [self._SECTION_UNDONE])
-        self._undone_root.setFlags(Qt.ItemFlag.NoItemFlags)
-        self._undone_root.setForeground(0, QColor(self._theme.text_dim))
+        self._undone_root.setFlags(Qt.ItemFlag.ItemIsEnabled)
         self._undone_root.setFont(0, bold)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self._tree)
+        self._apply_theme(theme or current_theme())
+        watch_theme(self._apply_theme)
+
+    def _apply_theme(self, theme: Theme) -> None:
+        # Keep the existing tree items, selection and scroll position.
+        self._theme = theme
+        for root in (self._applied_root, self._undone_root):
+            root.setForeground(0, QColor(theme.text_dim))
 
     def set_processor(self, processor) -> None:
         """Bind to a :class:`CommandProcessor` and populate the tree."""
@@ -80,6 +86,9 @@ class ActionHistoryWidget(QWidget):
 
     def _rebuild(self) -> None:
         """Clear and re-populate from the processor's current stacks."""
+        paused = getattr(self._processor, "sequence_active", False)
+        self._applied_root.setText(0, "Applied (undo paused)" if paused else self._SECTION_APPLIED)
+        self._undone_root.setText(0, "Undone (redo paused)" if paused else self._SECTION_UNDONE)
         # Remove all child items (keep the section root items).
         for root in (self._applied_root, self._undone_root):
             while root.childCount():

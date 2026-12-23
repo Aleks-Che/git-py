@@ -7,10 +7,9 @@ Git through the CLI directly.
 Structure: a read-only :class:`QTextEdit` for output on top, a
 single-line :class:`QLineEdit` for input on the bottom.
 
-ANSI escape codes (SGR sequences) are parsed into HTML spans so the
-terminal output uses the theme's text / accent colours rather than
-plain monochrome text. The theme is passed when the widget is
-constructed and reused for each process launch — no hot-reloading.
+ANSI escape codes (SGR sequences) are parsed into HTML spans. Palette
+changes recolour the existing document in place, keeping the session
+and any partially typed command intact.
 
 Lifecycle: the process starts on the first command and stops when
 the repository changes or the terminal is closed. Merely displaying
@@ -23,9 +22,10 @@ from __future__ import annotations
 import os
 import re
 import sys
+from html import escape
 
-from PySide6.QtCore import QProcess, Qt
-from PySide6.QtGui import QFont, QTextCursor
+from PySide6.QtCore import QProcess, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QTextCursor
 from PySide6.QtWidgets import (
     QLineEdit,
     QTextEdit,
@@ -33,38 +33,36 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.utils.theme import Theme
+from src.utils.theme import Theme, contrast_text, current_theme, watch_theme
 
-# SGR code → CSS style fragment.  Only the subset emitted by common
-# CLI tools (``git diff``, ``grep --color``, etc.) is mapped.
-_SGR_MAP: dict[int, str] = {
-    0: "</span>",
-    1: "font-weight: bold;",
-    30: "color: {{text}};",
-    31: "color: #E8685A;",
-    32: "color: #3FB950;",
-    33: "color: #F5B947;",
-    34: "color: #5B8FF9;",
-    35: "color: #A371F7;",
-    36: "color: #43BCCD;",
-    37: "color: {{text}};",
-    90: "color: #8B8B8B;",
-    91: "color: #FF6B6B;",
-    92: "color: #56D364;",
-    93: "color: #F0883E;",
-    94: "color: #79C0FF;",
-    95: "color: #D2A8FF;",
-    96: "color: #56D4DD;",
-    97: "color: #D4D4D4;",
-    40: "background-color: {{text}};",
-    41: "background-color: #E8685A;",
-    42: "background-color: #3FB950;",
-    43: "background-color: #F5B947;",
-    44: "background-color: #5B8FF9;",
-    45: "background-color: #A371F7;",
-    46: "background-color: #43BCCD;",
-    47: "background-color: #D4D4D4;",
-}
+
+def ansi_palette(theme: Theme) -> tuple[str, ...]:
+    """ANSI indices 0–7 (normal) and 8–15 (bright) on the current terminal surface."""
+    if theme.name == "light":
+        return (
+            theme.text, "#A22832", "#146537", "#7B5600", "#1E56A3", "#76349D", "#006779",
+            theme.text, theme.text_dim, "#BF1F29", "#157414", "#97440A", "#155DC0",
+            "#872CB7", "#006A88", theme.text,
+        )
+    return (
+        theme.text, "#E8685A", "#3FB950", "#F5B947", "#5B8FF9", "#A371F7", "#43BCCD",
+        theme.text, theme.text_dim, "#FF6B6B", "#56D364", "#F0883E", "#79C0FF",
+        "#D2A8FF", "#56D4DD", theme.text,
+    )
+
+
+def _sgr_style(code: int, palette: tuple[str, ...], has_foreground: bool) -> str:
+    if code == 1:
+        return "font-weight: bold;"
+    if 30 <= code <= 37:
+        return f"color: {palette[code - 30]};"
+    if 90 <= code <= 97:
+        return f"color: {palette[code - 90 + 8]};"
+    if 40 <= code <= 47:
+        colour = palette[code - 40]
+        ink = "" if has_foreground else f" color: {contrast_text(colour)};"
+        return f"background-color: {colour};{ink}"
+    return ""
 
 
 _SGR_RE = re.compile(r"\x1b\[([\d;]*)m")
@@ -91,11 +89,13 @@ def _ansi_to_html(text: str, theme: Theme) -> str:
     scrolling so those codes are just noise.
     """
     text = text.replace("\x1b[H", "").replace("\x1b[2J", "").replace("\x1b[K", "")
-    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    text = escape(text, quote=False)
+    palette = ansi_palette(theme)
 
     result: list[str] = []
     last_end = 0
     open_spans: list[str] = []
+    has_foreground = False
 
     for match in _SGR_RE.finditer(text):
         result.append(text[last_end : match.start()])
@@ -112,10 +112,12 @@ def _ansi_to_html(text: str, theme: Theme) -> str:
                 for _ in open_spans:
                     result.append("</span>")
                 open_spans.clear()
-            elif code in _SGR_MAP:
-                style = _SGR_MAP[code].replace("{{text}}", theme.text)
+                has_foreground = False
+            elif style := _sgr_style(code, palette, has_foreground):
                 result.append(f"<span style='{style}'>")
                 open_spans.append(code)
+                if 30 <= code <= 37 or 90 <= code <= 97:
+                    has_foreground = True
 
     result.append(text[last_end:])
 
@@ -128,35 +130,27 @@ def _ansi_to_html(text: str, theme: Theme) -> str:
 class TerminalWidget(QWidget):
     """Embedded terminal using :class:`QProcess`."""
 
+    shell_active_changed = Signal(bool)
+
     def __init__(
         self,
         theme: Theme | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
-        from src.utils.theme import DARK_THEME
-
-        self._theme: Theme = theme or DARK_THEME
+        self._theme = theme or current_theme()
         self._process: QProcess | None = None
+        self._shells: set[QProcess] = set()
         self._repo_path: str | None = None
 
         self._output = QTextEdit(self)
         self._output.setReadOnly(True)
         self._output.setFont(self._mono_font())
-        self._output.setStyleSheet(
-            f"QTextEdit {{ background-color: {self._theme.bg}; "
-            f"color: {self._theme.text}; border: none; }}"
-        )
         self._output.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         self._output.document().setMaximumBlockCount(2000)
 
         self._input = QLineEdit(self)
         self._input.setFont(self._mono_font())
-        self._input.setStyleSheet(
-            f"QLineEdit {{ background-color: {self._theme.bg}; "
-            f"color: {self._theme.text}; border: 1px solid #3F3F46; "
-            f"padding: 4px 6px; }}"
-        )
         self._input.setPlaceholderText("$ type a command and press Enter…")
         self._input.returnPressed.connect(self._on_input)
 
@@ -165,6 +159,58 @@ class TerminalWidget(QWidget):
         layout.setSpacing(0)
         layout.addWidget(self._output, stretch=1)
         layout.addWidget(self._input)
+        self._apply_theme(self._theme)
+        watch_theme(self._apply_theme)
+
+    def _apply_theme(self, theme: Theme) -> None:
+        previous = self._theme
+        self._theme = theme
+        self._output.setStyleSheet(
+            f"QTextEdit {{ background-color: {theme.bg}; color: {theme.text}; border: none; }}"
+        )
+        self._input.setStyleSheet(
+            f"QLineEdit {{ background-color: {theme.bg}; color: {theme.text}; "
+            f"border: 1px solid {theme.border}; padding: 4px 6px; }}"
+            f"QLineEdit:focus {{ border-color: {theme.border_focus}; }}"
+        )
+        old = (*ansi_palette(previous), previous.link)
+        new = (*ansi_palette(theme), theme.link)
+        if old != new:
+            colours = {QColor(a).rgb(): QColor(b) for a, b in zip(old, new, strict=True)}
+            self._recolour_output(colours)
+
+    def _recolour_output(self, colours: dict[int, QColor]) -> None:
+        """Only explicit ANSI and prompt colours need updating. Keep plain text intact."""
+        document = self._output.document()
+        cursor = QTextCursor(document)
+        cursor.beginEditBlock()
+        block = document.begin()
+        while block.isValid():
+            # Applying a format can merge adjacent fragments and invalidate the iterator.
+            updates = []
+            iterator = block.begin()
+            while not iterator.atEnd():
+                fragment = iterator.fragment()
+                iterator += 1
+                fmt = fragment.charFormat()
+                foreground = fmt.foreground().color()
+                background = fmt.background().color()
+                fg = colours.get(foreground.rgb())
+                bg = colours.get(background.rgb())
+                if bg is not None:
+                    fmt.setBackground(bg)
+                    if foreground == QColor(contrast_text(background)):
+                        fg = QColor(contrast_text(bg))
+                if fg is not None:
+                    fmt.setForeground(fg)
+                if fg is not None or bg is not None:
+                    updates.append((fragment.position(), fragment.length(), fmt))
+            for start, length, fmt in updates:
+                cursor.setPosition(start)
+                cursor.setPosition(start + length, QTextCursor.MoveMode.KeepAnchor)
+                cursor.setCharFormat(fmt)
+            block = block.next()
+        cursor.endEditBlock()
 
     # ----- lifecycle ---------------------------------------------------
 
@@ -198,7 +244,17 @@ class TerminalWidget(QWidget):
         proc.finished.connect(self._on_finished)
         proc.errorOccurred.connect(self._on_error)
         self._process = proc
+        proc.stateChanged.connect(self._shell_state_changed)
         proc.start(shell, args)
+
+    def _shell_state_changed(self, state: QProcess.ProcessState) -> None:
+        # A previous tab's shell may still be terminating. The shell can also
+        # change its own working directory independently of the active tab.
+        if state == QProcess.ProcessState.NotRunning:
+            self._shells.discard(self.sender())
+        else:
+            self._shells.add(self.sender())
+        self.shell_active_changed.emit(bool(self._shells))
 
     def _stop_shell(self) -> None:
         if self._process is None:
@@ -230,15 +286,15 @@ class TerminalWidget(QWidget):
         self._input.clear()
         if self._repo_path is None:
             self._append_html(
-                f"<span style='color: #8B8B8B'>"
-                f"$ {text} [no shell running]</span><br>"
+                f"<span style='color: {self._theme.text_dim}'>"
+                f"$ {escape(text)} [no shell running]</span><br>"
             )
             return
         if self._process is None:
             self._start_shell(self._repo_path)
         self._append_html(
-            f"<span style='color: {self._theme.accent}; font-weight: bold'>"
-            f"> {text}</span><br>"
+            f"<span style='color: {self._theme.link}; font-weight: bold'>"
+            f"> {escape(text)}</span><br>"
         )
         # QProcess buffers writes while the shell is still starting, so the
         # first command is delivered as well as subsequent interactive input.
@@ -259,7 +315,7 @@ class TerminalWidget(QWidget):
         data = self._process.readAllStandardError().data()
         text = _decode_terminal_output(data)
         html = (
-            f"<span style='color: #E8685A'>"
+            f"<span style='color: {ansi_palette(self._theme)[1]}'>"
             f"{_ansi_to_html(text, self._theme)}</span>"
         )
         html = html.replace("\n", "<br>").replace("\r", "")
@@ -269,7 +325,7 @@ class TerminalWidget(QWidget):
         if self._process is None:
             return
         self._append_html(
-            f"<span style='color: #8B8B8B'>"
+            f"<span style='color: {self._theme.text_dim}'>"
             f"[process exited with code {exit_code}]</span><br>"
         )
         self._process.deleteLater()
@@ -286,7 +342,7 @@ class TerminalWidget(QWidget):
         }
         msg = msgs.get(error, f"Shell error: {error}")
         self._append_html(
-            f"<span style='color: #E8685A; font-weight: bold'>"
+            f"<span style='color: {ansi_palette(self._theme)[1]}; font-weight: bold'>"
             f"[{msg}]</span><br>"
         )
         if error == QProcess.ProcessError.FailedToStart and self._process is not None:

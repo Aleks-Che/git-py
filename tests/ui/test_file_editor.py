@@ -35,7 +35,8 @@ def _open_editor(qtbot, window, staged=False):
     panel = window.main_view_model().commit_panel_view_model()
     panel.select_file("hello.txt", staged=staged)
     view = window._diff_view
-    qtbot.waitUntil(view.has_changes_only, timeout=5000)
+    # The preview can finish before the initial repository refresh unblocks Edit.
+    qtbot.waitUntil(lambda: view.has_changes_only() and view._edit_button.isEnabled())
     view._edit_button.click()
     qtbot.waitUntil(lambda: panel.file_editor.active and not panel.file_editor.loading)
     return view, panel
@@ -113,6 +114,8 @@ def test_ctrl_s_is_scoped_to_editor_and_text_undo_stays_local(qtbot, editing_win
     summary = window._right_panel._commit_input._summary
     summary.setFocus()
     qtbot.keyClick(summary, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
+    # On the offscreen backend the synthetic shortcut can leave Ctrl latched.
+    qtbot.keyRelease(summary, Qt.Key.Key_Control)
     assert (root / "hello.txt").read_bytes() == b"shortcut save\r\n"
 
 
@@ -209,6 +212,7 @@ def test_non_text_file_stays_in_diff(qtbot, editing_window, contents):
     panel.select_file("other.txt")
     errors = []
     vm.error_occurred.connect(errors.append)
+    qtbot.waitUntil(window._diff_view._edit_button.isEnabled)
     window._diff_view._edit_button.click()
     qtbot.waitUntil(lambda: not panel.file_editor.loading)
     assert errors
@@ -236,6 +240,7 @@ def test_leaving_during_file_read_ignores_late_editor_result(qtbot, editing_wind
 
     monkeypatch.setattr(module, "read_text_file", slow_read)
     view = window._diff_view
+    qtbot.waitUntil(view._edit_button.isEnabled)
     view._edit_button.click()
     try:
         qtbot.waitUntil(started.is_set)

@@ -9,7 +9,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -28,6 +29,8 @@ from PySide6.QtWidgets import (
     QTabWidget,
     QToolButton,
     QToolTip,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -35,15 +38,53 @@ from PySide6.QtWidgets import (
 from src.ui.dialogs.clone_dialog import SshKeyDialog, _find_ssh_keygen
 from src.ui.icons import toolbar_icon
 from src.ui.widgets.ai_settings_panel import AISettingsPanel
+from src.ui.widgets.appearance_panel import AppearancePanel, ShortcutsPanel, changed_preferences
+from src.ui.widgets.commit_hooks_settings_panel import CommitHooksSettingsPanel
 from src.utils.ai_config import AISettings
 from src.utils.config import (
+    COMMIT_HOOK_SETTINGS_KEYS,
     MAX_PUSH_TIMEOUT_SECONDS,
+    commit_hook_worktree,
+    commit_hooks_enabled,
     default_ssh_key_path,
     load_config,
     load_push_timeout,
+    normalize_config,
     save_config,
     save_ssh_key_paths,
+    set_commit_hooks_enabled,
 )
+from src.utils.settings_transfer import SETTINGS_KEYS, export_settings, import_settings
+
+
+class SettingsPreviewDialog(QDialog):
+    """Review imported changes before copying them into the unsaved draft."""
+
+    def __init__(self, before: dict, after: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Review interface settings")
+        self.resize(625, 425)
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("Only these settings will change when you click OK in Settings."))
+        self._changes = QTreeWidget()
+        self._changes.setRootIsDecorated(False)
+        self._changes.setAlternatingRowColors(True)
+        self._changes.setHeaderLabels(["Setting", "Current draft", "Imported"])
+        self._changes.header().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        row_size = QSize(0, self._changes.fontMetrics().height() + 10)
+        for change in changed_preferences(before, after):
+            item = QTreeWidgetItem(self._changes, list(change))
+            item.setSizeHint(0, row_size)
+            for i, value in enumerate(change):
+                item.setToolTip(i, value)
+        layout.addWidget(self._changes)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self._apply = buttons.addButton("Use settings", QDialogButtonBox.ButtonRole.AcceptRole)
+        self._apply.setAutoDefault(False)
+        buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
 
 class SettingsDialog(QDialog):
@@ -61,13 +102,28 @@ class SettingsDialog(QDialog):
       ed25519 key pair, pre-fills the path fields and saves those paths immediately.
     """
 
-    def __init__(self, config_path: str | None = None, parent: QWidget | None = None) -> None:
+    settings_saved = Signal(dict)
+    commit_hooks_saved = Signal(dict)
+
+    def __init__(
+        self, config_path: str | None = None, parent: QWidget | None = None,
+        *, interface: dict | None = None, repo_path: str | None = None,
+        hook_settings: dict | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.resize(720, 560)
+        self.resize(780, 590)
 
         self._config_path = config_path
-        self._config = load_config(config_path) if config_path else {}
+        self._config = load_config(config_path) if config_path else normalize_config({})
+        if interface:
+            self._config.update({key: interface[key] for key in SETTINGS_KEYS if key in interface})
+        if not config_path and hook_settings:
+            local = normalize_config(hook_settings)
+            self._config.update({key: local[key] for key in COMMIT_HOOK_SETTINGS_KEYS})
+        self._repo_path = repo_path
+        self._hook_root = commit_hook_worktree(repo_path)
+        self._hooks_allowed = commit_hooks_enabled(self._config, repo_path)
 
         self._refresh_pubkey_timer = QTimer(self)
         self._refresh_pubkey_timer.setSingleShot(True)
@@ -87,6 +143,16 @@ class SettingsDialog(QDialog):
         self._tabs.addTab(general, "General / SSH")
         self._ai_panel = AISettingsPanel(AISettings.from_config(self._config), self)
         self._tabs.addTab(self._ai_panel, "AI")
+        self._appearance = AppearancePanel(self._config)
+        self._shortcuts = ShortcutsPanel(self._config)
+        self._tabs.addTab(self._appearance, "Appearance")
+        self._tabs.addTab(self._shortcuts, "Shortcuts")
+        self._hooks = CommitHooksSettingsPanel(
+            str(self._hook_root) if self._hook_root else None,
+            self._hooks_allowed, self._config["commit_hook_timeout_seconds"],
+            temporary=not self._config_path,
+        )
+        self._tabs.addTab(self._hooks, "Git hooks")
         layout.addWidget(self._tabs)
 
         form = QFormLayout()
@@ -185,7 +251,83 @@ class SettingsDialog(QDialog):
         )
         self._button_box.accepted.connect(self._on_accept)
         self._button_box.rejected.connect(self.reject)
-        layout.addWidget(self._button_box)
+        footer = QHBoxLayout()
+        self._import = QPushButton("Import interface…")
+        self._export = QPushButton("Export interface…")
+        for button, handler in ((self._import, self._import_settings),
+                                (self._export, self._export_settings)):
+            button.setAutoDefault(False)
+            button.clicked.connect(handler)
+            button.setToolTip(
+                "Only appearance, shortcuts and diff preferences. "
+                "Accounts, keys, repositories and local paths stay on this computer.",
+            )
+            footer.addWidget(button)
+        self._notice = QLabel()
+        self._notice.setWordWrap(True)
+        self._notice.setProperty("role", "hint")
+        footer.addWidget(self._notice, 1)
+        footer.addWidget(self._button_box)
+        layout.addLayout(footer)
+        self._shortcuts.validity_changed.connect(self._set_valid)
+        self._set_valid(not self._shortcuts._error.text())
+
+    def show_hook_settings(self) -> None:
+        self._tabs.setCurrentWidget(self._hooks)
+
+    def _set_valid(self, valid: bool) -> None:
+        self._button_box.button(QDialogButtonBox.StandardButton.Ok).setEnabled(valid)
+        self._import.setEnabled(valid)
+        self._export.setEnabled(valid)
+        if valid or not self._shortcuts._error.text():
+            self._notice.clear()
+        else:
+            self._notice.setText("Check the Shortcuts tab.")
+
+    def _draft(self) -> dict:
+        return {**self._appearance.values(), "hotkeys": self._shortcuts.values()}
+
+    def _export_settings(self) -> None:
+        name, _ = QFileDialog.getSaveFileName(
+            self, "Export interface settings", "git-py-interface.json", "JSON files (*.json)",
+        )
+        if not name:
+            return
+        try:
+            target = Path(name)
+            if self._config_path and target.resolve() == Path(self._config_path).resolve():
+                raise ValueError("Choose a different file from the active configuration.")
+            export_settings(target, self._draft())
+        except (ValueError, OSError, RuntimeError) as exc:
+            QMessageBox.warning(self, "Export interface settings", str(exc))
+            return
+        self._notice.setText("Exported current interface preferences.")
+
+    def _import_settings(self) -> None:
+        name, _ = QFileDialog.getOpenFileName(
+            self, "Import interface settings", "", "JSON files (*.json)",
+        )
+        if not name:
+            return
+        try:
+            draft = self._draft()
+            after = import_settings(name, draft)
+        except (ValueError, OSError) as exc:
+            QMessageBox.warning(self, "Import interface settings", str(exc))
+            return
+        if not changed_preferences(draft, after):
+            self._notice.setText("These settings already match.")
+            return
+        preview = SettingsPreviewDialog(draft, after, self)
+        try:
+            if preview.exec() != QDialog.DialogCode.Accepted:
+                return
+        finally:
+            preview.deleteLater()
+        self._appearance.load(after)
+        self._shortcuts.load(after)
+        self._tabs.setCurrentWidget(self._appearance)
+        self._notice.setText("Review the draft and click OK to save.")
 
     # ----- load / save ----------------------------------------------------
 
@@ -204,7 +346,27 @@ class SettingsDialog(QDialog):
         self._refresh_public_key_view()
 
     def _on_accept(self) -> None:
-        c = load_config(self._config_path) if self._config_path else self._config
+        try:
+            draft = self._draft()
+        except ValueError:
+            self._set_valid(False)
+            self._tabs.setCurrentWidget(self._shortcuts)
+            return
+        c = load_config(self._config_path) if self._config_path else dict(self._config)
+        # A concurrent revocation must survive unrelated edits in this dialog.
+        allowed = self._hooks.allows_hooks()
+        if self._hook_root is not None and allowed != self._hooks_allowed:
+            if commit_hook_worktree(self._repo_path) != self._hook_root:
+                QMessageBox.warning(
+                    self, "Git hooks", "The working copy changed. Reopen Settings and try again.",
+                )
+                return
+            set_commit_hooks_enabled(c, str(self._hook_root), allowed)
+        timeout = self._hooks.timeout_seconds()
+        if timeout != self._config["commit_hook_timeout_seconds"]:
+            c["commit_hook_timeout_seconds"] = timeout
+        c["hotkeys"] = {**c["hotkeys"], **draft.pop("hotkeys")}
+        c.update(draft)
         c["author_name"] = self._author_name_edit.text().strip()
         c["author_email"] = self._author_email_edit.text().strip()
         c["use_default_git_credentials"] = self._use_default_cred_cb.isChecked()
@@ -222,6 +384,10 @@ class SettingsDialog(QDialog):
             except OSError as exc:
                 QMessageBox.warning(self, "Settings", f"Could not save settings: {exc}")
                 return
+        self._config = c
+        self._hooks_allowed = allowed
+        self.commit_hooks_saved.emit({key: c[key] for key in COMMIT_HOOK_SETTINGS_KEYS})
+        self.settings_saved.emit({key: c[key] for key in SETTINGS_KEYS})
         self.accept()
 
     # ----- internal helpers -----------------------------------------------

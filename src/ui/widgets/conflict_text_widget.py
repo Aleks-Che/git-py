@@ -6,13 +6,8 @@ from PySide6.QtGui import QColor, QTextCursor, QTextFormat
 from PySide6.QtWidgets import QTextEdit
 
 from src.core.diff_parser import DiffLineType, ParsedDiffLine
-from src.ui.widgets.diff_view_widget import (
-    ADDITION_BG,
-    DELETION_BG,
-    HUNK_BG,
-    DiffLineActionMode,
-    _DiffEditor,
-)
+from src.ui.widgets.diff_view_widget import DiffLineActionMode, _DiffEditor
+from src.utils.theme import Theme, current_theme
 from src.viewmodels.conflict_editor_viewmodel import ConflictRow
 
 
@@ -56,15 +51,27 @@ class ConflictTextWidget(_DiffEditor):
         ) for row in rows]
         self.set_line_info(infos)
         self.update_diff_markers(infos)
+        self._highlight_rows(current_theme())
+
+    def _apply_theme(self, theme: Theme) -> None:
+        super()._apply_theme(theme)
+        self._highlight_rows(theme)
+
+    def _highlight_rows(self, theme: Theme) -> None:
+        """Only change extra selections. The result can contain unsaved manual edits."""
+        selected = (QColor(theme.bg_added), QColor(theme.bg_added_strong))
+        unselected = (
+            (QColor(theme.bg_removed), QColor(theme.bg_removed_strong))
+            if self._side == "ours" else (QColor(theme.bg_info), QColor(theme.bg_info_strong))
+        )
         selections = []
-        for i, row in enumerate(rows):
+        for i, row in enumerate(self._rows):
             block = self.document().findBlockByNumber(i)
             if not block.isValid() or not row.changed:
                 continue
             selection = QTextEdit.ExtraSelection()
             selection.cursor = QTextCursor(block)
-            colour = (ADDITION_BG if row.selected else
-                      DELETION_BG if self._side == "ours" else HUNK_BG)
+            colour, strong = selected if row.selected else unselected
             selection.format.setBackground(colour)
             selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
             selections.append(selection)
@@ -78,6 +85,6 @@ class ConflictTextWidget(_DiffEditor):
                 emphasis.cursor.setPosition(block.position() + utf16_start)
                 emphasis.cursor.setPosition(block.position() + utf16_end,
                                             QTextCursor.MoveMode.KeepAnchor)
-                emphasis.format.setBackground(QColor(colour).lighter(180))
+                emphasis.format.setBackground(strong)
                 selections.append(emphasis)
         self.setExtraSelections(selections)

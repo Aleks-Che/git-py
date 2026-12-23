@@ -1,65 +1,20 @@
-"""Application theming: dark/light colour palettes + Qt stylesheets.
-
-Per ``docs/DEVELOPMENT_RULES.md`` (section 7), theme parameters live
-in JSON config and are persisted on exit / restored on launch. The
-default in :mod:`src.utils.config` is ``"theme": "dark"``; this module
-is the single source of truth for what that means in pixels.
-
-Architecture
-------------
-* :class:`Theme` — a frozen dataclass holding every colour the app
-  uses. Adding a new colour means adding a field here **and** to
-  :data:`DARK_THEME` (and any future ``LIGHT_THEME``).
-* :func:`stylesheet_for_theme` — pure function ``Theme -> str`` that
-  produces a Qt stylesheet. Keeping the generator pure makes it
-  trivial to unit-test (the test feeds a synthetic theme and asserts
-  on the output).
-* :func:`apply_theme` — wires the stylesheet into a running
-  :class:`QApplication`. Safe to call multiple times; it just replaces
-  the current stylesheet.
-* :func:`get_theme` — config-string lookup. Unknown values fall back
-  to :data:`DARK_THEME` and emit a ``UserWarning`` so a misconfigured
-  config file does not crash the app.
-
-Scope
------
-* The graph widget's :class:`RenderConfig` reads its background /
-  text / edge / selection colours from :data:`DARK_THEME` so the
-  scene background matches the surrounding QGraphicsView and the
-  rest of the app.
-* The QSS covers the standard Qt widget catalogue used by the
-  project: ``QMainWindow`` / ``QMenuBar`` / ``QMenu`` /
-  ``QToolBar`` / ``QStatusBar`` / ``QSplitter`` / ``QTabWidget`` /
-  ``QTreeWidget`` / ``QListWidget`` / ``QTextEdit`` /
-  ``QPlainTextEdit`` / ``QLineEdit`` / ``QPushButton`` /
-``QComboBox`` / ``QLabel`` / ``QDialog`` / ``QDialogButtonBox`` /
-``QHeaderView`` / ``QTableWidget`` / ``QProgressBar`` / ``QToolTip``
-/ ``QScrollBar`` / ``QGraphicsView``. Anything not styled falls
-back to the platform default inside the dark surface (acceptable
-for the messenger dialogs we do not own).
-
-Light theme is scaffolded by :data:`_LIGHT_THEME_PLACEHOLDER`; the
-config layer already supports ``"theme": "light"`` and :func:`get_theme`
-will resolve it once a real palette is filled in (deferred to a later
-sprint — the current ask is "apply the dark theme to the entire app").
-"""
+"""Application colours and live appearance changes for standard and custom Qt widgets."""
 from __future__ import annotations
 
 import warnings
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
+
+from src.core.graph_v2 import BRANCH_PALETTE
 
 
 @dataclass(frozen=True)
 class Theme:
-    """A complete colour palette.
-
-    Every field is a hex string (``"#RRGGBB"``). Field names are
-    stable identifiers — they map 1-to-1 to the ``{name}`` tokens in
-    :func:`stylesheet_for_theme`. Do not rename a field without
-    updating both sides.
-    """
+    """Immutable rendering parameters. Font sizes of zero keep platform defaults."""
 
     name: str
 
@@ -91,6 +46,30 @@ class Theme:
     graph_edge: str
     graph_wip: str
     graph_stash: str
+
+    graph_header: str
+    graph_hover: str
+    graph_selected: str
+    link: str
+    success: str
+    danger: str
+    warning: str
+    bg_added: str
+    bg_removed: str
+    bg_changed: str
+    bg_info: str
+    bg_added_strong: str
+    bg_removed_strong: str
+    bg_info_strong: str
+    diff_added_text: str
+    diff_removed_text: str
+    diff_info_text: str
+    scrollbar: str
+    path_added: str
+    path_removed: str
+    branch_colors: tuple[str, ...] = BRANCH_PALETTE
+    graph_font_size: int = 0
+    diff_font_size: int = 0
 
 
 # VS Code Dark+ inspired palette, extended with a few GitKraken-flavoured
@@ -124,68 +103,87 @@ DARK_THEME = Theme(
     graph_edge="#343434",
     graph_wip="#505050",
     graph_stash="#D4A259",
+    graph_header="#1E1E2E", graph_hover="#1A2744", graph_selected="#2A4370",
+    link="#75BFFF", success="#8BD29A", danger="#FF9B94", warning="#FFDA92",
+    bg_added="#1A4020", bg_removed="#402020", bg_changed="#40311E", bg_info="#1A3040",
+    bg_added_strong="#226F3A", bg_removed_strong="#893039", bg_info_strong="#234F73",
+    diff_added_text="#ACE5AC", diff_removed_text="#E5ACAC", diff_info_text="#8CBED2",
+    scrollbar="#595B62", path_added="#7CE38B", path_removed="#F08A7E",
 )
 
 
-# Placeholder for future light theme. Kept here so :func:`get_theme`
-# can resolve ``"light"`` without raising; the real palette will
-# replace this once ``Stage 9`` adds a "Theme" menu.
-_LIGHT_THEME_PLACEHOLDER = Theme(
+LIGHT_THEME = Theme(
     name="light",
-    bg="#FFFFFF",
-    bg_panel="#F3F3F3",
-    bg_elevated="#FAFAFA",
-    bg_input="#FFFFFF",
-    bg_hover="#E5E5E5",
-    bg_selected="#0078D7",
-    bg_selected_inactive="#E5E5E5",
-    bg_alternate="#FAFAFA",
-    border="#D4D4D4",
-    border_focus="#0078D7",
-    text="#1F1F1F",
-    text_dim="#6A6A6A",
-    text_disabled="#A0A0A0",
-    text_on_accent="#FFFFFF",
-    accent="#0078D7",
-    accent_hover="#106EBE",
-    accent_pressed="#005A9E",
-    graph_selection="#0078D7",
-    graph_edge="#A0A0A0",
-    graph_wip="#8A8A8A",
-    graph_stash="#D4A259",
+    bg="#FFFFFF", bg_input="#FFFFFF", bg_panel="#F4F6F9", bg_elevated="#EBEFF5",
+    bg_hover="#DFE8F3", bg_alternate="#F8FAFC", bg_selected="#185D99",
+    bg_selected_inactive="#DAE6F3", border="#BFCBDC", border_focus="#115DA4",
+    text="#192639", text_dim="#465870", text_disabled="#697584", text_on_accent="#FFFFFF",
+    accent="#145FA3", accent_hover="#0D518E", accent_pressed="#0A4374",
+    graph_selection="#073F76", graph_edge="#97A8BB", graph_wip="#52657E",
+    graph_stash="#986010", graph_header="#E7EDF5", graph_hover="#EFF5FC",
+    graph_selected="#D4E7FB", link="#105598", success="#146537", danger="#A62A36",
+    warning="#834908", bg_added="#DEF5E6", bg_removed="#FDE6E5", bg_changed="#FFF0CF",
+    bg_info="#E1EEFC", bg_added_strong="#9BE2B5", bg_removed_strong="#FFBCBC",
+    bg_info_strong="#A8D4FA", diff_added_text="#124B2D", diff_removed_text="#772028",
+    diff_info_text="#234763", scrollbar="#97A9BF",
+    path_added="#0F6330", path_removed="#A32936",
+    # Preserve the lane identities, with deeper colours for the palest lanes.
+    branch_colors=tuple(QColor(c).darker(125).name().upper() if QColor(c).lightness() > 137
+                        else c for c in BRANCH_PALETTE),
 )
 
-
-# Registry: a config name (``"theme"`` value) → :class:`Theme`. The
-# placeholder light theme is intentionally not registered yet — we
-# want callers to get a clear warning if they try to use it.
-_THEMES: dict[str, Theme] = {
-    "dark": DARK_THEME,
-}
+_THEMES = {"dark": DARK_THEME, "light": LIGHT_THEME}
 
 
 def get_theme(name: str) -> Theme:
-    """Return the theme registered under ``name``, falling back to dark.
-
-    Unknown names (including the not-yet-implemented ``"light"``) emit
-    a :class:`UserWarning` and return :data:`DARK_THEME`. This makes
-    the app degrade gracefully when a config file references a theme
-    the current build does not know about.
-    """
-    theme = _THEMES.get(name)
+    """An unsupported name is recoverable, including in an older config."""
+    theme = _THEMES.get(name) if isinstance(name, str) else None
     if theme is None:
-        warnings.warn(
-            f"Unknown theme {name!r}; falling back to 'dark'.",
-            UserWarning,
-            stacklevel=2,
-        )
+        warnings.warn(f"Unknown theme {name!r}, falling back to 'dark'.", UserWarning, stacklevel=2)
         return DARK_THEME
     return theme
 
 
-# ---------------------------------------------------------------------------
-# QSS generation
-# ---------------------------------------------------------------------------
+def theme_from_config(config: dict) -> Theme:
+    """Build the effective theme from a normalized or partially edited config."""
+    theme = get_theme(config.get("theme", "dark"))
+    return replace(
+        theme, branch_colors=tuple(config.get("branch_colors") or theme.branch_colors),
+        graph_font_size=config.get("graph_font_size", 0),
+        diff_font_size=config.get("diff_font_size", 0),
+    )
+
+
+def contrast_text(background: str | QColor) -> str:
+    """Pick the higher WCAG contrast of black and white on an opaque background."""
+    def linear(channel: float) -> float:
+        return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+    r, g, b, _ = QColor(background).getRgbF()
+    luminance = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    return "#000000" if (luminance + 0.05) ** 2 >= 0.0525 else "#FFFFFF"
+
+
+class _ThemeState(QObject):
+    changed = Signal(object)
+    theme = DARK_THEME
+
+
+def _state(app: QApplication) -> _ThemeState:
+    state = getattr(app, "_gitpy_theme", None)
+    if state is None:
+        state = app._gitpy_theme = _ThemeState(app)
+    return state
+
+
+def current_theme() -> Theme:
+    app = QApplication.instance()
+    return _state(app).theme if app else DARK_THEME
+
+
+def watch_theme(callback: Callable[[Theme], None]) -> None:
+    """Connect a QObject method. Qt disconnects it when its widget is destroyed."""
+    _state(QApplication.instance()).changed.connect(callback)
 
 
 def stylesheet_for_theme(theme: Theme) -> str:
@@ -199,7 +197,7 @@ def stylesheet_for_theme(theme: Theme) -> str:
 
 
 _QSS_TEMPLATE = """\
-/* === git-py dark theme === */
+/* === git-py theme === */
 
 QMainWindow,
 QDialog {{
@@ -362,11 +360,16 @@ QToolButton:hover {{
 }}
 
 QToolButton:pressed {{
+    color: {text_on_accent};
     background-color: {bg_selected};
 }}
 
 QToolButton:disabled {{
     color: {text_disabled};
+}}
+
+QLineEdit#commitSearch QToolButton {{
+    padding: 2px 4px;
 }}
 
 QToolButton#ai-prompt-preset {{
@@ -437,6 +440,7 @@ QTabBar::tab:selected {{
 
 /* --- inputs --- */
 
+QAbstractSpinBox,
 QLineEdit,
 QPlainTextEdit,
 QTextEdit {{
@@ -449,12 +453,14 @@ QTextEdit {{
     selection-color: {text_on_accent};
 }}
 
+QAbstractSpinBox:focus,
 QLineEdit:focus,
 QPlainTextEdit:focus,
 QTextEdit:focus {{
     border-color: {border_focus};
 }}
 
+QAbstractSpinBox:disabled,
 QLineEdit:disabled,
 QPlainTextEdit:disabled,
 QTextEdit:disabled {{
@@ -478,13 +484,6 @@ QComboBox {{
 
 QComboBox:hover {{
     border-color: {border_focus};
-}}
-
-QComboBox::drop-down {{
-    subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 18px;
-    border-left: 1px solid {border};
 }}
 
 QComboBox QAbstractItemView {{
@@ -523,21 +522,76 @@ QPushButton:disabled {{
     border-color: {border};
 }}
 
-QPushButton:default {{
+QPushButton:focus {{ border-color: {border_focus}; }}
+
+QPushButton[role="primary"]:enabled,
+QPushButton:default:enabled {{
     background-color: {accent};
     color: {text_on_accent};
     border-color: {accent};
 }}
 
-QPushButton:default:hover {{
+QPushButton[role="primary"]:enabled:hover,
+QPushButton:default:enabled:hover {{
     background-color: {accent_hover};
     border-color: {accent_hover};
 }}
 
-QPushButton:default:pressed {{
+QPushButton[role="primary"]:enabled:pressed,
+QPushButton:default:enabled:pressed {{
     background-color: {accent_pressed};
     border-color: {accent_pressed};
 }}
+
+QPushButton[role="success"]:enabled {{ color: {success}; }}
+QPushButton[role="danger"]:enabled {{ color: {danger}; }}
+QPushButton[role="warning"]:enabled {{ color: {warning}; }}
+
+QPushButton[role="stage"], QPushButton[role="discard"] {{
+    border-radius: 3px;
+    padding: 4px 10px;
+    font-weight: 600;
+}}
+QPushButton#commitChanges {{ padding: 8px 14px; font-size: 12px; }}
+QPushButton[role="stage"]:enabled {{
+    background-color: #19763B;
+    color: {text_on_accent};
+    border-color: #19763B;
+}}
+QPushButton[role="stage"]:enabled:hover {{ background-color: #116632; }}
+QPushButton[role="discard"]:enabled {{
+    background-color: #B43137;
+    color: {text_on_accent};
+    border-color: #B43137;
+}}
+QPushButton[role="discard"]:enabled:hover {{ background-color: #99262C; }}
+
+QWidget#commit-block {{
+    background-color: {bg_panel};
+    border-top: 1px solid {border};
+}}
+QWidget#bisectPanel, QWidget#bisectBody, QScrollArea#bisectScroll, QWidget#submoduleDetails {{
+    background-color: {bg};
+}}
+QLabel#commitBody {{
+    font-family: Consolas, monospace;
+    font-size: 11pt;
+    background-color: {bg};
+    border: 1px solid {border};
+    border-radius: 3px;
+    padding: 6px;
+}}
+QRadioButton[role="revision"] {{
+    padding: 5px 8px;
+    font-family: Consolas, monospace;
+    border-radius: 3px;
+}}
+QRadioButton[role="revision"]:checked {{
+    background: {bg_selected};
+    color: {text_on_accent};
+}}
+QRadioButton[role="revision"]:disabled {{ color: {text_dim}; }}
+QTableView::drop-indicator {{ background: {accent}; height: 2px; }}
 
 QDialogButtonBox {{
     background: transparent;
@@ -545,6 +599,8 @@ QDialogButtonBox {{
 
 /* --- lists / trees / tables --- */
 
+QListView#amendFiles,
+QListView#revisionFiles,
 QListWidget,
 QTreeWidget,
 QTableView,
@@ -558,11 +614,21 @@ QTableWidget {{
     outline: 0;
 }}
 
+QTreeWidget#commandList::item,
+QListView#amendFiles::item,
+QListView#revisionFiles::item {{
+    padding: 6px 8px;
+}}
+
+QListView#amendFiles::item:hover,
+QListView#revisionFiles::item:hover,
 QListWidget::item:hover,
 QTreeWidget::item:hover {{
     background-color: {bg_hover};
 }}
 
+QListView#amendFiles::item:selected,
+QListView#revisionFiles::item:selected,
 QListWidget::item:selected,
 QTreeWidget::item:selected {{
     background-color: {bg_selected};
@@ -615,7 +681,7 @@ QScrollBar:vertical {{
 }}
 
 QScrollBar::handle:vertical {{
-    background: {bg_hover};
+    background: {scrollbar};
     min-height: 24px;
     border-radius: 3px;
 }}
@@ -637,7 +703,7 @@ QScrollBar:horizontal {{
 }}
 
 QScrollBar::handle:horizontal {{
-    background: {bg_hover};
+    background: {scrollbar};
     min-width: 24px;
     border-radius: 3px;
 }}
@@ -666,6 +732,17 @@ QLabel {{
     color: {text};
 }}
 
+QLabel[role="warning"] {{ color: {warning}; }}
+QLabel[role="success"] {{ color: {success}; }}
+QLabel[role="danger"] {{ color: {danger}; }}
+QLabel[role="hint"] {{ color: {text_dim}; }}
+QLabel[role="caution"] {{
+    background-color: {bg_changed};
+    color: {warning};
+    padding: 8px;
+    border-radius: 4px;
+}}
+
 QLabel:disabled {{
     color: {text_disabled};
 }}
@@ -673,20 +750,33 @@ QLabel:disabled {{
 
 
 def apply_theme(app: QApplication, theme: Theme) -> None:
-    """Apply ``theme`` to ``app`` by setting a Qt stylesheet.
-
-    Idempotent: calling it twice with the same theme is a no-op
-    beyond re-installing the same stylesheet. Calling it with a
-    different theme swaps the live stylesheet atomically — every
-    widget re-styles on the next event-loop tick.
-    """
-    app.setStyleSheet(stylesheet_for_theme(theme))
+    """Install colours for native controls, QSS and the currently open custom views."""
+    state = _state(app)
+    sheet = stylesheet_for_theme(theme)
+    if (state.theme == theme and app.styleSheet() == sheet
+            and app.palette().color(QPalette.ColorRole.Window) == QColor(theme.bg)):
+        return
+    state.theme = theme
+    palette = QPalette()
+    role = QPalette.ColorRole
+    for key, value in {
+        role.Window: theme.bg, role.WindowText: theme.text, role.Base: theme.bg_input,
+        role.AlternateBase: theme.bg_alternate, role.Text: theme.text,
+        role.Button: theme.bg_elevated, role.ButtonText: theme.text,
+        role.Highlight: theme.bg_selected, role.HighlightedText: theme.text_on_accent,
+        role.PlaceholderText: theme.text_dim, role.Link: theme.link,
+        role.ToolTipBase: theme.bg_elevated, role.ToolTipText: theme.text,
+    }.items():
+        palette.setColor(key, QColor(value))
+    for key in (role.WindowText, role.Text, role.ButtonText):
+        palette.setColor(QPalette.ColorGroup.Disabled, key, QColor(theme.text_disabled))
+    app.setPalette(palette)
+    if app.styleSheet() != sheet:
+        app.setStyleSheet(sheet)
+    state.changed.emit(theme)
 
 
 __all__ = [
-    "DARK_THEME",
-    "Theme",
-    "apply_theme",
-    "get_theme",
-    "stylesheet_for_theme",
+    "DARK_THEME", "LIGHT_THEME", "Theme", "apply_theme", "contrast_text",
+    "current_theme", "get_theme", "stylesheet_for_theme", "theme_from_config", "watch_theme",
 ]

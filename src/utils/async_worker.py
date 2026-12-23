@@ -30,6 +30,7 @@ from collections.abc import Callable
 from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, Signal, Slot
+from shiboken6 import isValid
 
 
 class _WorkerSignals(QObject):
@@ -67,17 +68,23 @@ class AsyncWorker(QRunnable):
     @Slot()
     def run(self) -> None:
         """Execute ``fn`` on a worker thread, surfacing results via signals."""
-        self.signals.started.emit()
+        # During QApplication shutdown Qt can delete the signal source while
+        # the Python callable is still completing on the thread pool.
+        if isValid(self.signals):
+            self.signals.started.emit()
         try:
             result = self._fn(*self._args, **self._kwargs)
         except Exception as exc:  # noqa: BLE001 - boundary; UI routes by type
             # Carry the exception object itself (not ``str(exc)``)
             # so the slot can detect the actual class.
-            self.signals.failed.emit(exc)
+            if isValid(self.signals):
+                self.signals.failed.emit(exc)
         else:
-            self.signals.finished.emit(result)
+            if isValid(self.signals):
+                self.signals.finished.emit(result)
         finally:
             # Unconditional lifecycle hook — separate from
             # :attr:`finished` so cleanup logic does not depend on
             # the caller's argument shape.
-            self.signals.lifespan_finished.emit()
+            if isValid(self.signals):
+                self.signals.lifespan_finished.emit()

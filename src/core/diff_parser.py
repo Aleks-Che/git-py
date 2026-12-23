@@ -174,8 +174,8 @@ def parse_diff_lines(text: str) -> list[ParsedDiffLine]:
           ``rename from``, ``rename to``, ``similarity index``,
           ``copy from``, ``copy to``, ``Binary files`` → HEADER
         * ``@@ … @@`` → HUNK
-        * ``+…`` (but not ``+++``) → ADDITION
-        * ``-…`` (but not ``---``) → DELETION
+        * ``+…`` (including ``+++`` within a hunk's new range) → ADDITION
+        * ``-…`` (including ``---`` within a hunk's old range) → DELETION
         * `` …`` (leading space) → CONTEXT
         * ``\\ No newline at end of file`` → EMPTY (treated like
           a marker, not a real line)
@@ -195,11 +195,12 @@ def parse_diff_lines(text: str) -> list[ParsedDiffLine]:
     result: list[ParsedDiffLine] = []
     old_line = 0
     new_line = 0
+    old_stop = new_stop = 0
     in_hunk = False
     for line in text.splitlines(keepends=False):
         stripped = line.rstrip("\n\r")
         if stripped.startswith("@@") and "@@" in stripped[3:]:
-            old_start, new_start = _parse_hunk_header(stripped)
+            old_start, new_start, old_stop, new_stop = _parse_hunk_header(stripped)
             old_line = old_start
             new_line = new_start
             in_hunk = True
@@ -217,7 +218,9 @@ def parse_diff_lines(text: str) -> list[ParsedDiffLine]:
                     new_start,
                 ),
             )
-        elif stripped.startswith("+") and not stripped.startswith("+++"):
+        elif stripped.startswith("+") and (
+            not stripped.startswith("+++") or (in_hunk and new_line < new_stop)
+        ):
             result.append(
                 ParsedDiffLine(
                     DiffLineType.ADDITION,
@@ -229,7 +232,9 @@ def parse_diff_lines(text: str) -> list[ParsedDiffLine]:
             )
             if in_hunk:
                 new_line += 1
-        elif stripped.startswith("-") and not stripped.startswith("---"):
+        elif stripped.startswith("-") and (
+            not stripped.startswith("---") or (in_hunk and old_line < old_stop)
+        ):
             result.append(
                 ParsedDiffLine(
                     DiffLineType.DELETION,
@@ -271,19 +276,20 @@ _HUNK_HEADER_RE = re.compile(
 )
 
 
-def _parse_hunk_header(line: str) -> tuple[int, int]:
-    """Return ``(old_start, new_start)`` for a ``@@ -X,Y +A,B @@`` line.
+def _parse_hunk_header(line: str) -> tuple[int, int, int, int]:
+    """Return old/new starts and exclusive stops for a ``@@ -X,Y +A,B @@`` line.
 
     ``0`` is preserved as-is — diffs for fully added/removed files use
     ``@@ -0,0 +1,N @@`` / ``@@ -1,N +0,0 @@`` and the caller can decide
     whether to display the zero or treat it as "no file on this side".
-    A malformed header falls back to ``(1, 1)`` so the counters still
-    produce sensible (if conservative) line numbers.
+    A malformed header falls back to line 1 without interpreting possible
+    file headers as content.
     """
     m = _HUNK_HEADER_RE.match(line)
     if not m:
-        return 1, 1
-    return int(m.group("old_start")), int(m.group("new_start"))
+        return 1, 1, 1, 1
+    old, new = int(m.group("old_start")), int(m.group("new_start"))
+    return old, new, old + int(m.group("old_count") or 1), new + int(m.group("new_count") or 1)
 
 
 def _is_header_line(line: str) -> bool:

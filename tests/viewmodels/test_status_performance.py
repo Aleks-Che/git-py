@@ -49,9 +49,14 @@ def test_background_load_reads_each_checkout_once(
     gui_thread = get_ident()
     errors = []
     vm.error_occurred.connect(errors.append)
+    test_root = tmp_path.resolve()
 
     def read(manager):
-        calls.append((Path(manager.repo.workdir).resolve(), get_ident()))
+        # This class-level spy also sees pollers from unrelated Qt tests.
+        # Count every read under this fixture, including duplicate scans.
+        path = Path(manager.storage.workdir or manager.storage.path).resolve()
+        if path.is_relative_to(test_root):
+            calls.append((path, get_ident()))
         return original(manager)
 
     monkeypatch.setattr(RepositoryManager, "get_raw_status", read)

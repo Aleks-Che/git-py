@@ -55,7 +55,9 @@ def _parse_status(output: bytes) -> dict[str, int]:
                 flags = _INDEX_FLAGS[xy[0]] | _WORKTREE_FLAGS[xy[1]]
             except KeyError as exc:
                 raise GitError(f"Unexpected Git status code: {xy!r}") from exc
-        result[path] = int(flags)
+        # A staged deletion followed by a new file at the same path produces
+        # two records ("D " and "??"). Both sides belong in the WIP snapshot.
+        result[path] = result.get(path, 0) | int(flags)
     return result
 
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QProcess
+from PySide6.QtCore import QAbstractEventDispatcher, QProcess
 from PySide6.QtWidgets import QApplication
 from src.ui.main_window import MainWindow
 from src.ui.widgets.terminal_widget import TerminalWidget, _ansi_to_html
@@ -194,7 +194,10 @@ def test_open_window_allows_repository_directory_rename(qtbot, packed_repo, tmp_
     win.show()
     win.set_repository(packed_repo)
     win._main_vm.stop_worktree_refresh()
-    qtbot.wait(10)
+    # The VM frees pack mappings at idle. A fixed delay can expire while Qt
+    # is still painting the window, before the first idle event on Windows.
+    dispatcher = QAbstractEventDispatcher.instance(win.thread())
+    qtbot.waitSignal(dispatcher.aboutToBlock, timeout=3000).wait()
     assert win._terminal._process is None
     path = Path(packed_repo.path)
     moved = path.with_name("repo-moved")

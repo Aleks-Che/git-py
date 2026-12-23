@@ -149,10 +149,9 @@ def test_create_branch_command_undo_noop_when_pre_existing(
     """If the branch already existed before execute, undo must not destroy it."""
     _ensure_app()
     create_branch(committed_repo, "preexisting", target_sha=committed_repo.head_commit.sha)
-    # We pretend the command "succeeded" — in practice it would have raised
-    # before, but the undo must be defensive.
     cmd = CreateBranchCommand(committed_repo, "preexisting", committed_repo.head_commit.sha)
-    cmd._existed_before = True  # simulate race / pre-existing ref
+    with pytest.raises(GitError):
+        cmd.execute()
     cmd.undo()
     assert any(b.name == "preexisting" for b in committed_repo.branches)
 
@@ -166,6 +165,34 @@ def test_create_branch_command_explicit_target(
     cmd.execute()
     branch = next(b for b in committed_repo.branches if b.name == "old")
     assert branch.target_sha == target_sha
+
+
+def test_create_undo_protects_later_commits_and_redo_pins_target(qapp, committed_repo):
+    repo = committed_repo.repo
+    head = repo.head.peel()
+    processor = CommandProcessor()
+    processor.execute(CreateBranchCommand(committed_repo, "new"))
+    new_tip = repo.create_commit(
+        "refs/heads/new", head.author, head.committer, "new work", head.tree_id, [head.id],
+    )
+    assert not processor.undo() and processor.can_undo
+    assert repo.lookup_branch("new").target == new_tip and repo.head.target == head.id
+    repo.lookup_branch("new").set_target(head.id)
+    assert processor.undo()
+    repo.head.set_target(new_tip)
+    assert processor.redo()
+    assert repo.lookup_branch("new").target == head.id
+
+
+def test_create_undo_preserves_new_tracking_settings(qapp, committed_repo):
+    repo = committed_repo.repo
+    cmd = CreateBranchCommand(committed_repo, "new")
+    cmd.execute()
+    repo.config["branch.new.remote"] = "origin"
+    with pytest.raises(GitError, match="settings"):
+        cmd.undo()
+    assert repo.lookup_branch("new")
+    assert repo.config["branch.new.remote"] == "origin"
 
 
 # ----- DeleteBranchCommand -------------------------------------------
@@ -203,7 +230,8 @@ def test_delete_branch_command_undo_noop_when_branch_was_missing(
     # Pretend the branch never existed: undo must be a quiet no-op so
     # we don't accidentally create a ref out of thin air.
     cmd = DeleteBranchCommand(committed_repo, "ghost")
-    cmd._existed_before = False
+    with pytest.raises(GitError):
+        cmd.execute()
     cmd.undo()
     assert not any(b.name == "ghost" for b in committed_repo.branches)
 
@@ -217,6 +245,19 @@ def test_delete_branch_command_refuses_current(
 
 
 # ----- RenameBranchCommand -------------------------------------------
+
+
+def test_rename_undo_protects_recreated_branch(qapp, committed_repo):
+    repo = committed_repo.repo
+    head = repo.head.peel()
+    repo.create_branch("old", head)
+    cmd = RenameBranchCommand(committed_repo, "old", "new")
+    cmd.execute()
+    repo.create_branch("old", head.parents[0])
+    with pytest.raises(GitError):
+        cmd.undo()
+    assert repo.lookup_branch("old").target == head.parent_ids[0]
+    assert repo.lookup_branch("new").target == head.id
 
 
 def test_rename_branch_command_swaps_name(

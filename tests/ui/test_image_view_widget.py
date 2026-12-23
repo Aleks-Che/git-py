@@ -83,11 +83,15 @@ def test_failed_image_and_clear_release_previous_pixmap(qtbot):
     assert widget._path is None
 
 
-def _wait_for_image(qtbot, window, color):
+def _wait_for_image(qtbot, window, color, before=None):
     viewer = window._image_view
-    qtbot.waitUntil(lambda: bool(viewer._canvas.scene().items()), timeout=10000)
-    image = viewer._canvas.scene().items()[0].pixmap().toImage()
-    assert image.pixelColor(10, 10) == QColor(color)
+    qtbot.waitUntil(lambda: viewer.pair() is not None, timeout=10000)
+    pair = viewer.pair()
+    assert pair.after.preview.image.pixelColor(10, 10) == QColor(color)
+    if before is None:
+        assert pair.before.path is None and not pair.before.error
+    else:
+        assert pair.before.preview.image.pixelColor(10, 10) == QColor(before)
     assert window._graph_stack.currentWidget() is viewer
     assert not window._diff_view.isVisible()
 
@@ -114,9 +118,9 @@ def test_right_panel_clicks_show_worktree_staged_and_historical_images(qtbot, co
     vm.set_selected_commit(WIP_SHA)
     panel = vm.commit_panel_view_model()
     panel.select_file(file.name)
-    _wait_for_image(qtbot, window, "blue")
+    _wait_for_image(qtbot, window, "blue", before="green")
     panel.select_file(file.name, staged=True)
-    _wait_for_image(qtbot, window, "green")
+    _wait_for_image(qtbot, window, "green", before="red")
 
     vm.set_selected_commit(sha)
     detail = window._right_panel._commit_detail
@@ -126,7 +130,7 @@ def test_right_panel_clicks_show_worktree_staged_and_historical_images(qtbot, co
     _wait_for_image(qtbot, window, "red")
     qtbot.mouseClick(detail._files.viewport(), Qt.MouseButton.LeftButton, pos=rect.center())
     assert window._graph_stack.currentWidget() is window._graph_table
-    assert not window._image_view._canvas.scene().items()
+    assert window._image_view.pair() is None
 
     vm.set_selected_commit(WIP_SHA)
     (Path(manager.path) / "new.txt").write_text("plain text\n")

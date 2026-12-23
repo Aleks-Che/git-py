@@ -28,6 +28,7 @@ from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QMouseEvent, QPainter
 from PySide6.QtWidgets import QHBoxLayout, QMenu, QPushButton, QTabBar, QWidget
 
+from src.utils.theme import current_theme
 from src.viewmodels.repo_tabs_viewmodel import RepoTabViewModel
 
 
@@ -77,7 +78,7 @@ class _CloseTabButton(QWidget):
         if not self._hovered:
             return
         painter = QPainter(self)
-        painter.setPen(QColor("#8B8B8B"))
+        painter.setPen(QColor(current_theme().text_dim))
         painter.setFont(QFont("Segoe UI", 11))
         # Shift the glyph upward within the widget so it aligns
         # visually with the tab text (the tab's bottom padding

@@ -6,9 +6,14 @@ from pathlib import Path
 
 import pygit2
 
-from src.core.diff_parser import filter_staged_diff_lines
 from src.core.exceptions import GitError
 from src.core.repository import RepositoryManager
+
+# Full-document callers may request INT_MAX. libgit2's hunk merging uses
+# twice the context width and can emit overlapping copies of the entire file
+# if that calculation overflows. Keep the low 16 bits set for pygit2
+# tree-to-tree bindings that narrow the option to an unsigned short.
+MAX_PATCH_CONTEXT = (1 << 28) - 1
 
 
 def extract_file_patch(diff: pygit2.Diff, path: str) -> str:
@@ -30,7 +35,8 @@ def extract_file_patch(diff: pygit2.Diff, path: str) -> str:
 def workdir_file_diff(
     manager: RepositoryManager, path: str, staged: bool = False, context_lines: int = 3,
 ) -> str:
-    """Preserve the WIP viewer's HEAD/index filtering and partial staging semantics."""
+    """Compare HEAD to the index or the index to the worktree, as selected."""
+    context_lines = min(context_lines, MAX_PATCH_CONTEXT)
     if manager.cli:
         args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", f"-U{context_lines}"]
         if staged:
@@ -42,19 +48,18 @@ def workdir_file_diff(
     repo = manager.repo
     full = Path(repo.workdir) / path if repo.workdir else None
     try:
-        if full is not None:
+        if full is not None and not staged:
             try:
                 with full.open("rb") as stream:
                     binary = b"\0" in stream.read(8192)
             except OSError:
                 binary = False
-            if binary and not staged:
-                return f"Binary file {path} differs from HEAD.\n"
+            if binary:
+                return f"Binary file {path} differs from the index.\n"
 
+        repo.index.read(force=True)
         if not staged:
-            try:
-                repo.revparse_single(f"HEAD:{path}")
-            except (KeyError, pygit2.GitError, ValueError):
+            if path not in repo.index:
                 if full is None or not full.exists():
                     return f"New file: {path} (not found on disk)\n"
                 content = full.read_text(encoding="utf-8", errors="replace")
@@ -66,18 +71,14 @@ def workdir_file_diff(
                     f"{added}\n"
                 )
 
-        base = repo[repo.TreeBuilder().write()] if repo.head_is_unborn else "HEAD"
-        flags = (
-            pygit2.enums.DiffOption.INCLUDE_UNTRACKED
-            | pygit2.enums.DiffOption.RECURSE_UNTRACKED_DIRS
+            return extract_file_patch(repo.diff(context_lines=context_lines), path)
+        base = (
+            repo[repo.TreeBuilder().write()] if repo.head_is_unborn
+            else repo.head.peel(pygit2.Commit).tree
         )
-        text = extract_file_patch(
-            repo.diff(base, cached=staged, context_lines=context_lines, flags=flags), path,
-        )
-        if staged or not text:
-            return text
-        staged_text = extract_file_patch(repo.diff(base, cached=True, context_lines=3), path)
-        return filter_staged_diff_lines(text, staged_text)[0]
+        # Tree.diff_to_index ignores the context option on some pygit2 versions.
+        # The index binding calls git_diff_tree_to_index with explicit options.
+        return extract_file_patch(repo.index.diff_to_tree(base, context_lines=context_lines), path)
     except (pygit2.GitError, KeyError, ValueError, OSError) as exc:
         raise GitError(f"Failed to diff {path!r}: {exc}") from exc
 

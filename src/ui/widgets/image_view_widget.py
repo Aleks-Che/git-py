@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QPainter, QPalette, QPixmap
+from PySide6.QtGui import QBrush, QPainter, QPalette, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QGraphicsScene,
     QGraphicsView,
@@ -72,8 +72,8 @@ class _ImageCanvasWidget(QGraphicsView):
             return
         self._fit_mode = False
         factor = max(0.01, min(32.0, factor))
-        current = self.transform().m11()
-        self.scale(factor / current, factor / current)
+        # Set an absolute zoom so Actual size is exactly 1:1 for every fit ratio.
+        self.setTransform(QTransform.fromScale(factor, factor))
         self.zoom_changed.emit(factor)
 
     def zoom_by(self, factor: float) -> None:

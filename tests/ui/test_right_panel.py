@@ -946,6 +946,7 @@ def test_diff_line_signal_stages_and_hides_that_line(
     )
 
     window._diff_view.line_action_requested.emit(line)
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
 
     assert "f.txt" in cp_vm.staged_files()
     assert line.text not in cp_vm.build_diff_text("f.txt", staged=False)
@@ -972,6 +973,7 @@ def test_unstage_all_button_refreshes_open_partial_diff(
             if item.line_type == DiffLineType.ADDITION and item.text == text
         )
         window._diff_view.line_action_requested.emit(line)
+        qtbot.waitUntil(lambda: not window._main_vm.is_busy())
     cp_vm.select_file("f.txt", staged=True)
     qtbot.waitUntil(window._diff_view.has_changes_only, timeout=5000)
     assert "+four" not in window._diff_view.toPlainText()
@@ -1150,6 +1152,7 @@ def test_discard_all_closes_open_diff(qtbot, tmp_git_repo: Path) -> None:
 
     window._main_vm.discard_changes()
 
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
     assert cp_vm.file_changes() == []
     assert not window._diff_view.isVisible()
     assert cp_vm.selected_file() is None
@@ -1322,6 +1325,11 @@ def test_right_panel_width_unchanged_when_diff_opens(
         lambda: any(s > 0 for s in window._top_splitter.sizes()),
         timeout=2000,
     )
+    # At fractional DPI the offscreen window may start narrower than the
+    # minimum of all three panes. Wait for Qt to apply the WIP layout first.
+    qtbot.waitUntil(
+        lambda: window._top_splitter.sizes()[2] >= window._right_panel.minimumSizeHint().width(),
+    )
     # Asymmetric layout so the right panel has a recognisable
     # width different from the default ~equal split.
     window._top_splitter.setSizes([300, 600, 200])
@@ -1338,9 +1346,11 @@ def test_right_panel_width_unchanged_when_diff_opens(
         timeout=2000,
     )
     right_width_during = window._top_splitter.sizes()[2]
+    qtbot.waitUntil(window._diff_view.has_changes_only)
 
     # The right panel must be at the same width as before.
     assert right_width_during == right_width_before
+    assert window._top_splitter.sizes()[2] == right_width_before
     # And the left panel must really be hidden (zero width).
     assert window._top_splitter.sizes()[0] == 0
 

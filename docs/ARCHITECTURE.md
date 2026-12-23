@@ -13,7 +13,11 @@
 ### 1. Core / Git Service (libgit2 wrapper)
 Изолирует прямое взаимодействие с pygit2. Не зависит от GUI.
 **Модули:**
-- `core/repository.py` – класс `RepositoryManager`: открытие, создание, клонирование, получение состояния (HEAD, ветки, теги, stash, submodules, статус файлов).
+- `core/repository.py` содержит класс `RepositoryManager` для открытия, создания, клонирования и получения состояния репозитория (HEAD, ветки, теги, stash, статус файлов).
+- `core/submodules.py` и `core/submodule_inventory*.py` сопоставляют объявления
+  подмодулей, адреса, gitlink и состояние рабочих копий. `core/submodule_operations.py`
+  выполняет Init и Update через системный Git с повторной проверкой выбранного
+  подмодуля и закреплённого коммита.
 - `core/sha256_repository.py` читает репозитории SHA-256 через системный Git, когда pygit2 не может их открыть. Граф и панели получают обычные доменные модели с полными OID. Изменения веток и коммиты используют существующий CommandProcessor.
 - `core/operations.py` – функции-обёртки: commit, branch create/delete/rename, checkout, merge, rebase, cherry-pick, revert, reset, stash push/pop/apply, push, pull, fetch, remote management.
 - `core/models.py` – структуры данных: CommitInfo, BranchInfo, TagInfo, FileStatus, DiffEntry, StashInfo – сериализуемые объекты без ссылок на Git-объекты.
@@ -26,7 +30,15 @@
 - `viewmodels/graph_viewmodel.py` – вычисление структуры графа коммитов (DAG), маппинг веток и тегов, обновление при fetch/изменениях.
 - `viewmodels/commit_panel_viewmodel.py` – состояние WIP (изменённые/индексированные файлы), управление staging/unstaging, сообщение коммита.
 - `viewmodels/branch_panel_viewmodel.py` – список локальных/удалённых веток, контекстные операции.
-- `commands.py` – иерархия классов команд: `CommitCommand`, `MergeCommand(no_ff=False)`, `RebaseCommand`, `CheckoutCommand`, `StashCommand` и т.д., наследующих от базового `GitCommand`.
+- `viewmodels/submodule_viewmodel.py` загружает список по запросу и передаёт
+  проверенный путь для открытия вкладки или сравнения. Обе команды из
+  `submodule_commands.py` проходят через очередь `MainViewModel` и
+  `CommandProcessor` без записи в стек Undo.
+- `git_command.py` определяет базовый `GitCommand`. В `commands.py` находятся
+  `CommandProcessor`, основные команды и общие импорты. Действия над выделением
+  вынесены в `selection_commands.py`, исправление HEAD в `amend_command.py`.
+  Для этих операций Core сверяет зафиксированное при просмотре состояние
+  с актуальными данными репозитория перед записью.
 
 ### 3. UI / View (Qt Widgets)
 Полностью пассивные компоненты, только отображают данные из ViewModel и передают пользовательские действия.
@@ -37,6 +49,9 @@
 - `ui/widgets/commit_panel.py` – панель коммита: список файлов с чекбоксами, просмотр диффа выбранного файла, поле сообщения, кнопка commit.
 - `ui/widgets/left_panel.py` – дерево ссылок (QTreeWidget) с группировкой по типам: локальные ветки, удалённые, теги, stash. Группа `Remote` скрывается целиком (`setHidden(True)`) если `BranchPanelViewModel._suppress_same_name_remotes` оставила её пустой.
 - `ui/widgets/terminal_widget.py` – встроенный терминал (на основе QTermWidget или эмуляция через QProcess).
+- `ui/widgets/submodule_panel.py` содержит диспетчер подмодулей и подтверждения.
+  Сравнение двух дочерних коммитов использует отдельный экземпляр
+  `RevisionCompareDialog` и сохраняет состояние сравнения родителя.
 - `ui/widgets/conflict_panel.py` – список конфликтных файлов в правой панели,
   Continue/Abort. Один клик открывает `conflict_editor_widget.py` в центральном
   стеке вместо diff. Черновики файлов принадлежат `ConflictEditorViewModel`

@@ -26,6 +26,11 @@ def test_status_codes_preserve_staging_and_conflicts(xy, expected):
     assert _parse_status(f"{xy} file\0".encode()) == {"file": expected}
 
 
+def test_staged_deletion_and_recreated_path_keep_both_sides():
+    flags = pygit2.GIT_STATUS_INDEX_DELETED | pygit2.GIT_STATUS_WT_NEW
+    assert _parse_status(b"D  note.txt\0?? note.txt\0") == {"note.txt": flags}
+
+
 def test_paths_are_not_split_on_whitespace_quotes_or_arrows():
     names = [" space.txt", "строка\nс табом\t.txt", 'quote".txt', "a -> b.txt"]
     data = b"".join(f"?? {name}\0".encode() for name in names)

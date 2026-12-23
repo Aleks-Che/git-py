@@ -51,13 +51,13 @@ from PySide6.QtWidgets import (
 
 from src.core.models import BranchAttribution, CommitInfo, FileChange
 from src.ui.widgets.file_list_model import (
-    DEFAULT_PATH_TEXT_COLOR,
-    PATH_TEXT_COLOR,
     STATUS_BADGE,
     STATUS_TOOLTIP,
+    FileListDelegate,
 )
 from src.utils.avatar import make_avatar_pixmap
 from src.utils.image_preview import is_image_path
+from src.utils.theme import contrast_text, current_theme
 from src.viewmodels.main_viewmodel import MainViewModel
 
 # When generating the "full document" variant of a diff we want
@@ -68,14 +68,6 @@ _FULL_DOCUMENT_CONTEXT_LINES = 2**31 - 1
 
 # Status badge + path colours are imported from :mod:`file_list_model`
 # so the commit-detail view and the WIP panel stay visually identical.
-
-# Selection background colour for the chosen file — matches the WIP
-# panel so the visual language is identical on both sides.
-_SELECTION_BG = "#264F78"
-
-# Default background colour for an unselected row. Matches the WIP
-# panel's :class:`FileListDelegate` so the two panels look identical.
-_ROW_BG = "#1E1E1E"
 
 # Custom role carrying the :class:`FileChange` payload on each row.
 # The :class:`_FileRowDelegate` reads this to paint badge + path.
@@ -121,9 +113,9 @@ class _FileRowDelegate(QStyledItemDelegate):
 
         # -- background ---------------------------------------------------
         if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(rect, QColor(_SELECTION_BG))
+            painter.fillRect(rect, QColor(current_theme().graph_selected))
         else:
-            painter.fillRect(rect, QColor(_ROW_BG))
+            painter.fillRect(rect, QColor(current_theme().bg))
 
         # -- status badge -------------------------------------------------
         badge, badge_color = STATUS_BADGE.get(change.status, ("?", "#8B8B8B"))
@@ -134,7 +126,7 @@ class _FileRowDelegate(QStyledItemDelegate):
         painter.setBrush(QBrush(QColor(badge_color)))
         painter.drawRoundedRect(badge_rect, 3, 3)
 
-        painter.setPen(QColor("white"))
+        painter.setPen(QColor(contrast_text(badge_color)))
         font = QFont("Segoe UI", 8)
         font.setBold(True)
         painter.setFont(font)
@@ -142,7 +134,7 @@ class _FileRowDelegate(QStyledItemDelegate):
 
         # -- file path ----------------------------------------------------
         x += self.BADGE_SIZE + self.MARGIN
-        path_color = PATH_TEXT_COLOR.get(change.status, DEFAULT_PATH_TEXT_COLOR)
+        path_color = FileListDelegate.path_text_color(change.status)
         path_width = rect.right() - x - self.MARGIN
         path_rect = QRect(x, rect.top(), max(path_width, 0), self.ROW_HEIGHT)
 
@@ -226,11 +218,7 @@ class CommitDetailPanel(QWidget):
             Qt.TextInteractionFlag.TextSelectableByMouse
             | Qt.TextInteractionFlag.TextSelectableByKeyboard,
         )
-        self._body.setStyleSheet(
-            "font-family: Consolas, monospace; font-size: 11pt; color: #D4D4D4; "
-            "background-color: #1E1E1E; border: 1px solid #3F3F46; border-radius: 3px; "
-            "padding: 6px;",
-        )
+        self._body.setObjectName("commitBody")
         self._body.setVisible(False)
 
         body_container = QWidget()
@@ -248,10 +236,7 @@ class CommitDetailPanel(QWidget):
         self._body_scroll.setVisible(False)
         self._body_scroll.setStyleSheet(
             "QScrollArea { background: transparent; } "
-            "QScrollArea > QWidget > QWidget { background: transparent; } "
-            "QScrollBar:vertical { background: #2A2A2A; width: 10px; } "
-            "QScrollBar::handle:vertical { background: #555; border-radius: 4px; } "
-            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }",
+            "QScrollArea > QWidget > QWidget { background: transparent; }",
         )
 
         # --- info block — always visible ---
@@ -270,7 +255,8 @@ class CommitDetailPanel(QWidget):
             Qt.TextInteractionFlag.TextSelectableByMouse
             | Qt.TextInteractionFlag.TextSelectableByKeyboard,
         )
-        self._info.setStyleSheet("color: #8B8B8B; font-size: 11px; padding: 0;")
+        self._info.setProperty("role", "hint")
+        self._info.setStyleSheet("font-size: 11px; padding: 0;")
         self._info.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
 
         # --- author avatar badge (square, height = 2 info-text lines) ---
@@ -306,7 +292,7 @@ class CommitDetailPanel(QWidget):
         # --- changed files ---
         self._files_header = QLabel("Changed Files (0)", self)
         self._files_header.setStyleSheet(
-            "font-weight: bold; padding: 6px 0 2px 0; color: #D4D4D4;",
+            "font-weight: bold; padding: 6px 0 2px 0;",
         )
 
         self._files = QListWidget(self)
@@ -319,9 +305,6 @@ class CommitDetailPanel(QWidget):
         self._files.setUniformItemSizes(True)
         self._files.setAlternatingRowColors(False)
         self._files.setItemDelegate(_FileRowDelegate(self._files))
-        self._files.setStyleSheet(
-            f"QListWidget::item:selected {{ background: {_SELECTION_BG}; }}",
-        )
         self._files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._files.customContextMenuRequested.connect(self._on_file_context_menu)
         self._files.itemClicked.connect(self._on_files_item_clicked)
@@ -470,7 +453,7 @@ class CommitDetailPanel(QWidget):
     def _render_empty(self) -> None:
         self._message.setText("Select a commit")
         self._message.setStyleSheet(
-            "color: #8B8B8B; font-style: italic; padding: 4px 0;",
+            "font-style: italic; padding: 4px 0;",
         )
         self._body.setVisible(False)
         self._body.clear()
@@ -491,13 +474,13 @@ class CommitDetailPanel(QWidget):
         if subject:
             self._message.setText(subject)
             self._message.setStyleSheet(
-                "font-size: 14px; font-weight: 600; padding: 4px 0; color: #D4D4D4;",
+                "font-size: 14px; font-weight: 600; padding: 4px 0;",
             )
         else:
             self._message.setText(info.short_sha or info.sha[:7])
             self._message.setStyleSheet(
                 "font-size: 14px; font-weight: 600; padding: 4px 0; "
-                "color: #8B8B8B; font-style: italic;",
+                "font-style: italic;",
             )
         if body:
             self._body.setText(body)
@@ -647,12 +630,6 @@ class CommitDetailPanel(QWidget):
         is_multi = len(paths) > 1
 
         menu = QMenu(self)
-        menu.setStyleSheet(
-            "QMenu { background-color: #2D2D30; color: #D4D4D4; border: 1px solid #3F3F46; "
-            "padding: 4px 0; } "
-            "QMenu::item { padding: 6px 24px 6px 12px; } "
-            "QMenu::item:selected { background-color: #094771; }",
-        )
 
         if is_multi:
             copy_label = f"Copy Diff of {len(paths)} Files"

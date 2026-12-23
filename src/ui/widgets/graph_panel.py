@@ -41,10 +41,20 @@ the widget might one day accept.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QObject,
+    QPoint,
+    QPointF,
+    QRect,
+    QSignalBlocker,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QBrush,
@@ -53,6 +63,7 @@ from PySide6.QtGui import (
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
+    QFont,
     QKeyEvent,
     QPainter,
     QPainterPath,
@@ -84,8 +95,10 @@ from src.ui.widgets.branch_drag import (
     read_branch_mime,
 )
 from src.utils.avatar import make_avatar_pixmap
-from src.utils.theme import DARK_THEME, Theme
+from src.utils.theme import DARK_THEME, Theme, contrast_text, current_theme, watch_theme
 from src.viewmodels.graph_viewmodel import GraphViewModel
+from src.viewmodels.revision_compare_viewmodel import RevisionCompareViewModel
+from src.viewmodels.worktree_viewmodel import WorktreeViewModel
 
 # Custom MIME type for branch-chip drags. Using a non-empty custom
 # type alongside the plain-text fallback lets the drop handler tell a
@@ -123,6 +136,7 @@ class RenderConfig:
     subject_max_chars: int = 80
     wip_node_radius: int = 11
     branch_icon_size: int = 10
+    chip_height: int = 22
     ref_chip_height: int = 13
     ref_chip_padding: int = 5
     ref_chip_gap: int = 3
@@ -130,7 +144,7 @@ class RenderConfig:
     divider_width: int = 3
     graph_left_padding: int = 24
     background_color: str = DARK_THEME.bg
-    header_bg_color: str = "#1e1e2e"
+    header_bg_color: str = DARK_THEME.graph_header
     text_color: str = DARK_THEME.text
     dim_text_color: str = DARK_THEME.text_dim
     accent_color: str = DARK_THEME.accent
@@ -138,16 +152,19 @@ class RenderConfig:
     edge_color: str = DARK_THEME.graph_edge
     wip_color: str = DARK_THEME.graph_wip
     stash_color: str = DARK_THEME.graph_stash
-    divider_color: str = "#444"
-    hover_bg_color: str = "#1a2744"
-    selected_bg_color: str = "#2a4370"
+    divider_color: str = DARK_THEME.border
+    hover_bg_color: str = DARK_THEME.graph_hover
+    selected_bg_color: str = DARK_THEME.graph_selected
 
 
 def _config_for_theme(theme: Theme | None) -> RenderConfig:
-    if theme is None:
-        return RenderConfig()
+    theme = theme or current_theme()
     return RenderConfig(
         background_color=theme.bg,
+        header_bg_color=theme.graph_header,
+        divider_color=theme.border,
+        hover_bg_color=theme.graph_hover,
+        selected_bg_color=theme.graph_selected,
         text_color=theme.text,
         dim_text_color=theme.text_dim,
         accent_color=theme.accent,
@@ -163,6 +180,24 @@ def _icon_pen(color: QColor, width: float) -> QPen:
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     return pen
+
+
+def _checkmark_path(size: int) -> QPainterPath:
+    path = QPainterPath()
+    path.moveTo(0, size * 0.55)
+    path.lineTo(size * 0.32, size * 0.92)
+    path.lineTo(size, size * 0.08)
+    return path
+
+
+def _monitor_path(size: int) -> QPainterPath:
+    path = QPainterPath()
+    path.addRoundedRect(0, 0, size, size * 0.7, 1.2, 1.2)
+    path.moveTo(size / 2, size * 0.7)
+    path.lineTo(size / 2, size * 0.88)
+    path.moveTo(size * 0.18, size * 0.88)
+    path.lineTo(size * 0.82, size * 0.88)
+    return path
 
 
 def _draw_worktree_icon(
@@ -222,21 +257,22 @@ _T_TEE_UP = 11
 _T_CROSS = 12
 
 
-def _cell_color(index: int) -> QColor:
-    """Map a colour index (0..24) to a QColor."""
+def _cell_color(index: int, theme: Theme | None = None) -> QColor:
+    """Keep the original lane assignment, even for short custom palettes."""
+    theme = theme or current_theme()
     if index == UNCOMMITTED_COLOR_INDEX:
-        return QColor(DARK_THEME.graph_wip)
-    if 0 <= index < len(BRANCH_PALETTE):
-        return QColor(BRANCH_PALETTE[index])
-    return QColor(BRANCH_PALETTE[0])
+        return QColor(theme.graph_wip)
+    colors = theme.branch_colors or BRANCH_PALETTE
+    if not 0 <= index < len(BRANCH_PALETTE):
+        index = 0
+    return QColor(colors[index % len(colors)])
 
 
-def _lighten_color(color: QColor, factor: float) -> QColor:
-    """Lighten *color* by *factor* (0..1) toward white."""
-    r = min(255, int(color.red() + (255 - color.red()) * factor))
-    g = min(255, int(color.green() + (255 - color.green()) * factor))
-    b = min(255, int(color.blue() + (255 - color.blue()) * factor))
-    return QColor(r, g, b, color.alpha())
+def _graph_font(base: QFont, theme: Theme) -> QFont:
+    font = QFont(base)
+    if theme.graph_font_size:
+        font.setPointSize(theme.graph_font_size)
+    return font
 
 
 class GraphTableWidget(QWidget):
@@ -249,12 +285,22 @@ class GraphTableWidget(QWidget):
 
     commit_selected = Signal(str)
     open_worktree_requested = Signal(str)
+    reflog_requested = Signal(str)
+    add_worktree_requested = Signal(str, str)  # local branch or empty, commit SHA
     checkout_commit_requested = Signal(str)
+    comparison_start_requested = Signal(str)
+    compare_commits_requested = Signal(str, str)
+    compare_selected_requested = Signal(str, str, str)
+    compare_root_requested = Signal(str)
+    compare_series_requested = Signal(list, bool)  # newest first, show all touched paths
     create_tag_requested = Signal(str)  # target commit SHA
     cherry_pick_commit_requested = Signal(str)
     revert_commit_requested = Signal(str, int)
     drop_commit_requested = Signal(str)
     edit_commit_message_requested = Signal(str)
+    interactive_rebase_requested = Signal(str)
+    bisect_requested = Signal(str, str)
+    export_patch_requested = Signal(str, str, str)
     # Multi-select range verb: payload is the selected SHAs, newest
     # first (graph order), validated squashed-range by the menu.
     squash_commits_requested = Signal(list)
@@ -301,27 +347,22 @@ class GraphTableWidget(QWidget):
     # ``refs/remotes/`` prefixes first.
     branch_dropped_on_branch = Signal(str, str)  # source, target
 
-    _AVATAR_COLORS: tuple[str, ...] = (
-        "#C44A2B",
-        "#B85C8C",
-        "#9A6E3A",
-        "#5B7FA5",
-        "#8B5CF6",
-        "#3B82A0",
-        "#D97706",
-        "#6D8EA0",
-    )
-
     def __init__(
         self,
         view_model: GraphViewModel,
         parent=None,
         *,
         theme: Theme | None = None,
+        comparison: RevisionCompareViewModel | None = None,
+        worktrees: WorktreeViewModel | None = None,
     ) -> None:
         super().__init__(parent)
         self._view_model = view_model
-        self._cfg = _config_for_theme(theme)
+        self._comparison = comparison
+        self._worktrees = worktrees
+        self._base_font = self.font()
+        self._theme = theme or current_theme()
+        self._cfg = self._configure_graph(self._theme)
 
         self._rows: list[dict] = []
         self._selected_sha: str | None = None
@@ -368,6 +409,7 @@ class GraphTableWidget(QWidget):
         self._drag_scroll_timer.timeout.connect(self._scroll_during_drag)
 
         self._dividers: list[int] = [180, 500]
+        self._preferred_dividers = self._dividers.copy()
         self._dragging_divider: int = -1
         self._drag_start_x: int = 0
         self._drag_start_div: int = 0
@@ -438,8 +480,9 @@ class GraphTableWidget(QWidget):
         # :attr:`GraphViewModel.truncated_count` is positive — see
         # :meth:`_on_graph_updated` for the wiring.
         self._truncation_label = QLabel("", self)
+        self._truncation_label.setFont(self.font())
         self._truncation_label.setStyleSheet(
-            f"color: {DARK_THEME.text_dim}; padding: 0 8px;",
+            f"color: {self._theme.text_dim}; padding: 0 8px;",
         )
         self._truncation_label.setAlignment(
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
@@ -492,23 +535,89 @@ class GraphTableWidget(QWidget):
         rcc_signal = getattr(self._view_model, "recently_created_changed", None)
         if rcc_signal is not None:
             rcc_signal.connect(self._on_recently_created_changed)
+        watch_theme(self._apply_theme)
 
-        # Debug graph dumps are available only through explicit tooling;
-        # do not ship a production keyboard shortcut for them.
+    def _configure_graph(self, theme: Theme) -> RenderConfig:
+        self.setFont(_graph_font(self._base_font, theme))
+        cfg = _config_for_theme(theme)
+        height = self.fontMetrics().height()
+        return replace(
+            cfg, row_height=max(cfg.row_height, height + 12),
+            header_height=max(cfg.header_height, height + 10),
+            chip_height=max(cfg.chip_height, height + 4),
+            ref_chip_height=max(cfg.ref_chip_height, height + 2),
+        )
+
+    def _apply_theme(self, theme: Theme) -> None:
+        previous = self._cfg
+        font_changed = self._theme.graph_font_size != theme.graph_font_size
+        self._theme = theme
+        self._cfg = self._configure_graph(theme)
+        self._truncation_label.setFont(self.font())
+        self._truncation_label.setStyleSheet(f"color: {theme.text_dim}; padding: 0 8px;")
+        if font_changed:
+            # Keep the first visible row and avoid requesting history on a resize.
+            top = self._scroll_offset / previous.row_height
+            at_end = self._scroll_offset > 0 and self._scroll_offset == self._scrollbar.maximum()
+            with QSignalBlocker(self._scrollbar), QSignalBlocker(self._h_scrollbars[0]):
+                self._fit_dividers()
+                self._update_scrollbar()
+                offset = self._scrollbar.maximum() if at_end else round(top * self._cfg.row_height)
+                self._scrollbar.setValue(offset)
+                self._scroll_offset = self._scrollbar.value()
+            self._branch_chip_rects.clear()
+            self._realign_overlays()
+        elif not self._truncation_label.isHidden():
+            self._layout_truncation_label()
+        self.update()
+
+    def _realign_overlays(self) -> None:
+        """Retain the typed branch name and the popup when changing zoom."""
+        if self._inline_editor is None and self._branch_popup is None:
+            return
+        for index, row in enumerate(self._rows):
+            sha = _row_sha(row)
+            center = int(self._row_y(index) + self._cfg.row_height / 2)
+            if self._inline_editor is not None and sha == self._inline_editor_row_sha:
+                self._inline_editor.setFont(self.font())
+                rect = self._inline_editor.geometry()
+                rect.setHeight(max(26, self.fontMetrics().height() + 8))
+                rect.moveTop(center - rect.height() // 2)
+                self._inline_editor.setGeometry(rect)
+                self._inline_editor_anchor = rect
+            if self._branch_popup is not None and sha == self._branch_popup_row_sha:
+                anchor = QRect(self._branch_popup_anchor)
+                anchor.setHeight(self._cfg.chip_height)
+                anchor.moveTop(center - anchor.height() // 2)
+                self._branch_popup_anchor = anchor
+                self._branch_popup._source_anchor_rect = QRect(anchor)
 
     # ------------------------------------------------------------------
     # public API
     # ------------------------------------------------------------------
 
     def divider_positions(self) -> list[int]:
-        return list(self._dividers)
+        """Persist the user's widths across temporary viewport constraints."""
+        return self._preferred_dividers.copy()
 
     def set_divider_positions(self, positions: list[int]) -> None:
         if len(positions) == 2:
-            self._dividers[0] = max(80, min(positions[0], positions[1] - 60))
-            self._dividers[1] = max(self._dividers[0] + 60, positions[1])
+            first = max(80, min(positions[0], positions[1] - 60))
+            self._preferred_dividers = [first, max(first + 60, positions[1])]
+            self._fit_dividers()
             self._update_scrollbar()
             self.update()
+
+    def _fit_dividers(self) -> None:
+        """Reserve a readable subject and share the remaining space with the lanes."""
+        first, second = self._preferred_dividers
+        available = self.width() - self._scrollbar.sizeHint().width()
+        desired = max(150, self.fontMetrics().horizontalAdvance("Commit message…") + 24)
+        subject = min(desired, max(80, available - 180))
+        second = min(second, max(140, available - subject))
+        self._dividers = [min(first, second - 60), second]
+        if not self._truncation_label.isHidden():
+            self._layout_truncation_label()
 
     def selected_sha(self) -> str | None:
         return self._selected_sha
@@ -665,12 +774,7 @@ class GraphTableWidget(QWidget):
             self._truncation_label.hide()
             return
         total = visible + truncated
-        self._truncation_label.setText(
-            f'showing {visible} of {total} '
-            f'(<a href="load-more" style="color: #569CD6; text-decoration: underline;">'
-            f"Load more</a>)",
-        )
-        self._truncation_label.adjustSize()
+        self._truncation_label.setToolTip(f"Showing {visible} of {total} commits")
         # Re-anchor in the rightmost header column so the label
         # stays glued to the top-right corner after every layout
         # pass.
@@ -684,24 +788,15 @@ class GraphTableWidget(QWidget):
         :meth:`resizeEvent` so the label tracks both the column
         divider drags and the OS window-resize.
         """
-        hh = self._cfg.header_height
-        # Anchor to the rightmost column (Commit Message).  Leave a
-        # small right margin so the text does not run into the
-        # vertical scrollbar (the bar is hidden on wide widgets
-        # but reserving the space is cheaper than querying its
-        # geometry every paint).
-        if len(self._dividers) >= 2:
-            left = self._dividers[1]
-            right = self.width() - 4
-        else:
-            left = 0
-            right = self.width() - 4
-        width = max(50, right - left)
-        # The label sits on top of the column-label text drawn in
-        # :meth:`paintEvent`, so we keep the height equal to the
-        # header row and let ``AlignVCenter`` do the vertical
-        # centring for us.
-        self._truncation_label.setGeometry(left, 0, width, hh)
+        label = self._truncation_label
+        right = self.width() - self._scrollbar.sizeHint().width() - 4
+        available = max(0, right - self._dividers[1] - 4)
+        link = f'<a href="load-more" style="color: {self._theme.link};">Load more</a>'
+        label.setText(f"{label.toolTip()} · {link}")
+        if label.sizeHint().width() > available:
+            label.setText(link)
+        width = min(available, label.sizeHint().width())
+        label.setGeometry(right - width, 0, width, self._cfg.header_height)
 
     def _on_scroll(self, value: int) -> None:
         self._scroll_offset = value
@@ -785,15 +880,15 @@ class GraphTableWidget(QWidget):
     # ------------------------------------------------------------------
 
     def _update_scrollbar(self) -> None:
+        bar_h = self._h_scrollbars[0].sizeHint().height()
+        ranges = self._col_ranges()
+        overflows = self._compute_column_overflows(ranges, bar_h)
         total_h = self._cfg.header_height + len(self._rows) * self._cfg.row_height
-        visible_h = self.height()
+        visible_h = self.height() - (bar_h if any(overflows) else 0)
         self._scrollbar.setRange(0, max(0, total_h - visible_h))
         self._scrollbar.setPageStep(max(1, visible_h))
         self._scrollbar.setSingleStep(self._cfg.row_height // 2)
 
-        bar_h = self._h_scrollbars[0].sizeHint().height()
-        ranges = self._col_ranges()
-        overflows = self._compute_column_overflows(ranges, bar_h)
         for col, (overflow, (left, right)) in enumerate(zip(overflows, ranges, strict=True)):
             visible_w = max(1, right - left)
             bar = self._h_scrollbars[col]
@@ -832,13 +927,24 @@ class GraphTableWidget(QWidget):
             lane = row.get("lane", 0)
             max_lane = max(max_lane, lane)
         graph_needed = max_lane * lane_w + nr * 2 + pad
-        graph_overflow = graph_needed - (col1_width - pad)
 
         fm = self.fontMetrics()
         max_branch_w = 0
         max_text_w = 0
         for row in self._rows:
             branch_refs = row.get("branch_refs", [])
+            if row.get("refs"):
+                # Tags live inside the graph column. Keep their full labels
+                # reachable even when a font change pushes them beyond its edge.
+                has_head = any(branch.get("is_head") for branch in branch_refs)
+                labels = (
+                    label for label in row["refs"] if label != "HEAD" or not has_head
+                )
+                end = pad + row.get("lane", 0) * lane_w + nr + 4
+                for label in labels:
+                    end += fm.horizontalAdvance(label) + self._cfg.ref_chip_padding * 2
+                    end += self._cfg.ref_chip_gap
+                graph_needed = max(graph_needed, end)
             if branch_refs:
                 w = self._measure_branch_row(branch_refs, fm)
                 if w > max_branch_w:
@@ -854,6 +960,7 @@ class GraphTableWidget(QWidget):
         col2_left, col2_right = ranges[2]
         col2_width = col2_right - col2_left
         branch_overflow = max_branch_w - (col0_width - 10)
+        graph_overflow = graph_needed - (col1_width - pad)
         text_overflow = max_text_w - (col2_width - 24)
 
         return [max(0, branch_overflow), max(0, graph_overflow), max(0, text_overflow)]
@@ -894,8 +1001,11 @@ class GraphTableWidget(QWidget):
         content_w += gap + avatar_size + pad
         if hidden_count > 0:
             # The collapse indicator slot mirrors the draw code.
-            content_w += 18 + (8 if hidden_count > 1 else 0)
+            content_w += self._indicator_width(hidden_count)
         return 6 + content_w
+
+    def _indicator_width(self, count: int) -> int:
+        return 18 if count == 1 else 22 + self.fontMetrics().horizontalAdvance(f"+{count}")
 
     def _col_ranges(self) -> list[tuple[int, int]]:
         ranges: list[tuple[int, int]] = []
@@ -947,12 +1057,38 @@ class GraphTableWidget(QWidget):
         """Build the :class:`QMenu` for a multi-selected commit range.
 
         Exposed (single-underscore) for synchronous tests, mirroring
-        :meth:`_build_node_menu`. Currently the only range verb is
-        ``Squash (N) commits``; it is disabled (with a reason tooltip)
-        when the range is not a squashable first-parent chain.
+        :meth:`_build_node_menu`. A pair of commits can be compared even
+        if the range is not a squashable first-parent chain.
         """
         ok, reason = self._squash_range_validity(shas)
         menu = QMenu(self)
+        if len(shas) >= 2 and all(self._is_commit_row(sha) for sha in shas):
+            if len(shas) == 2:
+                self._add_compare_action(menu, "Compare two commits", shas[-1], shas[0])
+                self._add_bisect_action(menu, "Bisect between commits…", shas[-1], shas[0])
+            series = list(shas)
+            repository = self._view_model.repository()
+
+            def compare_series(touched: bool) -> None:
+                if self._view_model.repository() is repository:
+                    self.compare_series_requested.emit(series, touched)
+
+            summary = menu.addAction("Compare series result")
+            summary.setToolTip("From the oldest commit’s first parent to the newest commit")
+            summary.triggered.connect(lambda: compare_series(False))
+            touched = menu.addAction("All touched paths")
+            touched.setToolTip("Individual changes in each selected commit, using parent 1")
+            touched.triggered.connect(lambda: compare_series(True))
+            export = menu.addAction("Export patch series…")
+            export.setEnabled(self._squash_range_validity(shas, allow_root=True)[0])
+            export.setToolTip("Save the selected, consecutive non-merge commits as a mailbox")
+
+            def export_series() -> None:
+                if self._view_model.repository() is repository:
+                    self.export_patch_requested.emit("series", series[-1], series[0])
+
+            export.triggered.connect(export_series)
+            menu.addSeparator()
         squash_action = menu.addAction(f"Squash ({len(shas)}) commits")
         squash_action.setEnabled(ok)
         if not ok:
@@ -962,7 +1098,9 @@ class GraphTableWidget(QWidget):
         )
         return menu
 
-    def _squash_range_validity(self, shas: list[str]) -> tuple[bool, str]:
+    def _squash_range_validity(
+        self, shas: list[str], *, allow_root: bool = False,
+    ) -> tuple[bool, str]:
         """Check the selected range against the squash preconditions.
 
         Returns ``(ok, reason)``; ``reason`` explains a ``False`` and
@@ -987,9 +1125,43 @@ class GraphTableWidget(QWidget):
                 next_sha = (rows[i + 1].get("commit") or {}).get("sha")
                 if not parents or parents[0] != next_sha:
                     return False, "Selected commits are not a contiguous chain"
-        if not (rows[-1].get("commit") or {}).get("parents"):
+        if not allow_root and not (rows[-1].get("commit") or {}).get("parents"):
             return False, "The root commit cannot be squashed"
         return True, ""
+
+    def _is_commit_row(self, sha: str) -> bool:
+        row = self._row_by_sha(sha)
+        return row is not None and _row_kind(row) == "commit"
+
+    def _add_bisect_action(self, menu: QMenu, label: str, good: str, bad: str) -> None:
+        repository = self._view_model.repository()
+        action = menu.addAction(label)
+        action.setToolTip(f"Good: {good} · Bad: {bad}")
+
+        def request() -> None:
+            if self._view_model.repository() is repository:
+                self.bisect_requested.emit(good, bad)
+
+        action.triggered.connect(request)
+
+    def _add_compare_action(
+        self, menu: QMenu, label: str, left: str, right: str, *, selected_ref: str = "",
+    ) -> None:
+        action = menu.addAction(label)
+        action.setToolTip(f"{left} → {right}")
+        repository = self._view_model.repository()
+
+        def compare() -> None:
+            if self._view_model.repository() is repository:
+                self._request_comparison(left, right, selected_ref)
+
+        action.triggered.connect(compare)
+
+    def _request_comparison(self, left: str, right: str, selected_ref: str) -> None:
+        if selected_ref:
+            self.compare_selected_requested.emit(left, right, selected_ref)
+        else:
+            self.compare_commits_requested.emit(left, right)
 
     def _build_node_menu(self, sha: str, kind: str) -> QMenu:
         """Build the :class:`QMenu` for a node row (commit/stash/WIP).
@@ -1026,7 +1198,9 @@ class GraphTableWidget(QWidget):
         menu = QMenu(self)
         row = self._row_by_sha(sha)
         if row and row.get("worktree"):
-            action = menu.addAction("Open worktree in new tab")
+            item = self._view_model.worktree_changes(sha)
+            opened = item and self._worktrees and self._worktrees.is_open(item)
+            action = menu.addAction("Switch to tab" if opened else "Open worktree in new tab")
             action.triggered.connect(
                 lambda checked=False: self.open_worktree_requested.emit(sha),
             )
@@ -1064,6 +1238,16 @@ class GraphTableWidget(QWidget):
             discard_action.triggered.connect(
                 lambda checked=False, s=sha: self.discard_changes_requested.emit(s),
             )
+            repository = self._view_model.repository()
+
+            def export_wip(source: str) -> None:
+                if self._view_model.repository() is repository:
+                    self.export_patch_requested.emit(source, "", "")
+
+            menu.addAction("Export staged patch…").triggered.connect(lambda: export_wip("staged"))
+            menu.addAction("Export unstaged patch…").triggered.connect(
+                lambda: export_wip("unstaged"),
+            )
             copy_diff_action = menu.addAction("Copy diff")
             copy_diff_action.triggered.connect(
                 lambda checked=False, s=sha: self.copy_diff_requested.emit(s),
@@ -1072,6 +1256,14 @@ class GraphTableWidget(QWidget):
             checkout_action = menu.addAction("Checkout this commit")
             checkout_action.triggered.connect(
                 lambda checked=False, s=sha: self.checkout_commit_requested.emit(s),
+            )
+            branch_action = menu.addAction("Create branch here")
+            branch_action.triggered.connect(
+                lambda checked=False, s=sha: self._open_commit_branch_editor(s),
+            )
+            worktree_action = menu.addAction("Add worktree here…")
+            worktree_action.triggered.connect(
+                lambda checked=False, s=sha: self.add_worktree_requested.emit("", s),
             )
             create_tag_action = menu.addAction("Create tag here…")
             create_tag_action.triggered.connect(
@@ -1083,6 +1275,35 @@ class GraphTableWidget(QWidget):
             )
             row_data = self._row_by_sha(sha)
             parents = (row_data or {}).get("commit", {}).get("parents", [])
+            first = self._comparison.first_sha if self._comparison else None
+            start = menu.addAction("Select for comparison")
+            repository = self._view_model.repository()
+
+            def select_first() -> None:
+                if self._view_model.repository() is repository:
+                    self.comparison_start_requested.emit(sha)
+
+            start.triggered.connect(select_first)
+            if first and first != sha:
+                self._add_compare_action(
+                    menu, f"Compare with selected {first[:8]}", first, sha,
+                    selected_ref=self._comparison.first_ref,
+                )
+            if not parents and row_data:
+                root = menu.addAction("Compare with empty tree")
+
+                def compare_root() -> None:
+                    if self._view_model.repository() is repository:
+                        self.compare_root_requested.emit(sha)
+
+                root.triggered.connect(compare_root)
+            elif len(parents) == 1:
+                self._add_compare_action(menu, "Compare with parent", parents[0], sha)
+            elif len(parents) > 1:
+                submenu = menu.addMenu("Compare with parent")
+                for number, parent in enumerate(parents, start=1):
+                    label = f"Parent {number} · {parent[:8]}"
+                    self._add_compare_action(submenu, label, parent, sha)
             is_merge = len(parents) > 1
             can_revert = self._view_model.can_revert_commit()
             if is_merge:
@@ -1116,7 +1337,26 @@ class GraphTableWidget(QWidget):
             edit_msg_action.triggered.connect(
                 lambda checked=False, s=sha: self.edit_commit_message_requested.emit(s),
             )
+            rebase_action = menu.addAction("Interactive rebase from here…")
+            rebase_action.setEnabled(len(parents) == 1)
+            rebase_action.setToolTip(
+                "Include this commit and its descendants through the current branch tip"
+                if len(parents) == 1 else "Choose a non-root commit with one parent"
+            )
+
+            def rebase_from_here() -> None:
+                if self._view_model.repository() is repository:
+                    self.interactive_rebase_requested.emit(sha)
+
+            rebase_action.triggered.connect(rebase_from_here)
+            self._add_bisect_action(menu, "Bisect from here…", sha, "HEAD")
             menu.addSeparator()
+
+            def export_commit() -> None:
+                if self._view_model.repository() is repository:
+                    self.export_patch_requested.emit("commit", sha, "")
+
+            menu.addAction("Export patch…").triggered.connect(export_commit)
             copy_diff_action = menu.addAction("Copy diff")
             copy_diff_action.triggered.connect(
                 lambda checked=False, s=sha: self.copy_diff_requested.emit(s),
@@ -1182,6 +1422,17 @@ class GraphTableWidget(QWidget):
         )
         actions.append(checkout_action)
 
+        ref = ("refs/remotes/" if is_remote else "refs/heads/") + full_name
+        repository = self._view_model.repository()
+
+        def show_reflog() -> None:
+            if self._view_model.repository() is repository:
+                self.reflog_requested.emit(ref)
+
+        reflog_action = QAction("View reflog…", self)
+        reflog_action.triggered.connect(show_reflog)
+        actions.append(reflog_action)
+
         if not is_remote:
             merge_label = f"Merge {name} into {current}" if current else f"Merge {name}"
             merge_action = QAction(merge_label, self)
@@ -1214,6 +1465,12 @@ class GraphTableWidget(QWidget):
             actions.append(create_action)
 
         row_sha = chip.get("row_sha") or ""
+        if row_sha and not is_remote:
+            worktree = QAction("Add worktree…", self)
+            worktree.triggered.connect(
+                lambda: self.add_worktree_requested.emit(full_name, row_sha),
+            )
+            actions.append(worktree)
         if row_sha:
             create_tag_action = QAction("Create tag here…", self)
             create_tag_action.triggered.connect(
@@ -1248,6 +1505,18 @@ class GraphTableWidget(QWidget):
     # ------------------------------------------------------------------
     # inline branch-name editor ("Create branch here")
     # ------------------------------------------------------------------
+
+    def _open_commit_branch_editor(self, sha: str) -> None:
+        """Anchor an editor in the branches column even when this commit has no chip."""
+        for index, row in enumerate(self._rows):
+            if _row_sha(row) == sha and _row_kind(row) == "commit":
+                y = int(self._row_y(index))
+                if y < self._cfg.header_height or y + self._cfg.row_height > self.height():
+                    self.scroll_to_commit(sha)
+                    y = int(self._row_y(index))
+                rect = QRect(4 + self._h_scrolls[0], y, 160, self._cfg.row_height)
+                self._open_inline_editor({"row_sha": sha, "rect": rect})
+                return
 
     def _open_inline_editor(self, chip: dict) -> None:
         """Show a :class:`QLineEdit` anchored to a branch chip.
@@ -1291,10 +1560,11 @@ class GraphTableWidget(QWidget):
         # near the user's right-click point. The row-height slot is
         # 32px so a 26px editor still leaves a few pixels of breathing
         # room above and below.
-        editor_h = max(22, min(anchor_h, 26))
+        editor_h = max(26, self.fontMetrics().height() + 8)
         editor_y = anchor_y + (anchor_h - editor_h) // 2
 
         editor = QLineEdit(self)
+        editor.setFont(self.font())
         editor.setPlaceholderText("New branch name")
         editor.setGeometry(anchor_x, editor_y, anchor_w, editor_h)
         editor.setClearButtonEnabled(True)
@@ -1544,6 +1814,7 @@ class GraphTableWidget(QWidget):
             branches=branches,
             anchor_rect=anchor,
             global_pos=self.mapToGlobal(anchor.bottomLeft()),
+            theme=self._theme,
         )
         popup.branch_selected.connect(self._on_branch_popup_select)
         popup.show()
@@ -1652,6 +1923,10 @@ class GraphTableWidget(QWidget):
         for i, (x_start, label) in enumerate(zip(col_starts, col_labels, strict=True)):
             x_end = col_starts[i + 1] if i + 1 < len(col_starts) else w
             avail = x_end - x_start - 12
+            if i == 2 and self._truncation_label.isVisible():
+                avail = self._truncation_label.x() - x_start - 12
+                if avail < painter.fontMetrics().horizontalAdvance(label):
+                    label = "Commit"
             if avail < 20:
                 continue
             painter.drawText(
@@ -1685,7 +1960,7 @@ class GraphTableWidget(QWidget):
             painter.restore()
 
         # column guide lines
-        painter.setPen(QPen(QColor("#2a2a3a"), 1, Qt.PenStyle.DotLine))
+        painter.setPen(QPen(QColor(self._cfg.edge_color), 1, Qt.PenStyle.DotLine))
         for dx in self._dividers:
             painter.drawLine(dx, hh, dx, self.height())
 
@@ -1697,7 +1972,7 @@ class GraphTableWidget(QWidget):
                 0,
                 rect_w,
                 self.height(),
-                QColor(self._cfg.divider_color).darker(120),
+                QColor(self._cfg.divider_color),
             )
 
     def _row_y(self, row: int) -> float:
@@ -1856,7 +2131,7 @@ class GraphTableWidget(QWidget):
                         clr_idx = row_data.get("color_index", 0)
                     if clr_idx is None:
                         clr_idx = 0
-                    clr = _cell_color(clr_idx)
+                    clr = _cell_color(clr_idx, self._theme)
                     pen = QPen(clr, ew, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap)
                     painter.setPen(pen)
                     painter.drawLine(
@@ -1896,6 +2171,7 @@ class GraphTableWidget(QWidget):
                 ew,
                 nr,
                 bottom_half_h=bot_half_h,
+                theme=self._theme,
             )
 
     def _draw_row_backgrounds(self, painter: QPainter, header_h: int) -> None:
@@ -1912,9 +2188,9 @@ class GraphTableWidget(QWidget):
                 y_center = y + dh / 2
                 painter.fillRect(
                     self._dividers[0],
-                    int(y_center - self._cfg.node_radius),
+                    int(y_center - self._cfg.chip_height / 2),
                     self.width() - self._dividers[0],
-                    self._cfg.node_radius * 2,
+                    self._cfg.chip_height,
                     QColor(bg_color),
                 )
 
@@ -1994,7 +2270,6 @@ class GraphTableWidget(QWidget):
         if avail_w < 20:
             return
 
-        chip_text_color = QColor("#FFFFFF")
         cursor_x = col_left + 6
 
         # When a local branch and a remote-tracking branch share the
@@ -2049,7 +2324,7 @@ class GraphTableWidget(QWidget):
         for idx, branch in enumerate(branches_to_render):
             # A branch ref can sit on another branch's continuing history.
             # Match the popup's stable per-name colour, not the commit's colour.
-            branch_color = QColor(BRANCH_PALETTE[_pick_branch_color(branch.get("name", ""))])
+            branch_color = _cell_color(_pick_branch_color(branch.get("name", "")), self._theme)
             is_head = branch.get("is_head")
             is_remote = branch.get("is_remote")
             worktree_path = branch.get("worktree_path") if not is_remote else None
@@ -2079,30 +2354,18 @@ class GraphTableWidget(QWidget):
             is_primary = idx == 0
             indicator_extra = 0
             if is_primary and hidden_count > 0:
-                indicator_extra = 18 + (8 if hidden_count > 1 else 0)
+                indicator_extra = self._indicator_width(hidden_count)
                 content_w += indicator_extra
 
-            chip_h = self._cfg.node_radius * 2
+            chip_h = self._cfg.chip_height
             chip_top = y_center - chip_h / 2
 
             # Only paint the chip when this branch is the priority
             # one. The hidden siblings still get cache entries so
             # :meth:`_branch_chip_at` and test helpers can resolve
             # them; their rect describes where they *would* render
-            # in the expanded layout. The chip *body* itself is
-            # drawn in two styles:
-            #
-            # - **Filled** (local branches, including remote refs
-            #   suppressed by a same-name local): the rect is filled
-            #   with the commit colour, text + icons render in
-            #   white.
-            # - **Outlined** (remote-only refs with no local
-            #   counterpart): the rect is rendered as a border in
-            #   the commit colour with no fill, so the chip stays
-            #   readable against the dark background while clearly
-            #   signalling "remote". Text + icons switch to the
-            #   commit colour too — that keeps the wire-frame look
-            #   consistent and avoids a black-on-transparent chip.
+            # in the expanded layout. Local chips are filled, whereas
+            # remote-only chips leave the underlying graph visible.
             chip_path = QPainterPath()
             chip_path.addRoundedRect(cursor_x, chip_top, content_w, chip_h, 4, 4)
             if is_primary:
@@ -2155,18 +2418,13 @@ class GraphTableWidget(QWidget):
             if is_primary:
                 inner_x = cursor_x + pad
                 inner_cy = y_center
-                # Outlined (remote-only) chips share their content
-                # colour with the border so the icon + label render
-                # as a single-coloured wireframe against the dark
-                # background. Picked up here once for the whole
-                # ``if is_primary`` block.
-                content_color = branch_color if is_remote_only else chip_text_color
+                content_color = QColor(
+                    self._theme.text if is_remote_only else contrast_text(branch_color)
+                )
 
                 if is_head:
-                    ck = QPainterPath()
-                    ck.moveTo(inner_x, inner_cy - icon_size * 0.15)
-                    ck.lineTo(inner_x + icon_size * 0.35, inner_cy + icon_size * 0.25)
-                    ck.lineTo(inner_x + icon_size, inner_cy - icon_size * 0.45)
+                    ck = _checkmark_path(icon_size)
+                    ck.translate(inner_x, inner_cy - icon_size / 2)
                     painter.setPen(_icon_pen(content_color, 1.6))
                     painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
                     painter.drawPath(ck)
@@ -2183,19 +2441,8 @@ class GraphTableWidget(QWidget):
                 inner_x += text_w
 
                 if not is_remote:
-                    mn = QPainterPath()
-                    mn_x = inner_x + gap
-                    mn_y = inner_cy - icon_size / 2
-                    sh = icon_size * 0.7
-                    mn.addRoundedRect(mn_x, mn_y, icon_size, sh, 1.2, 1.2)
-                    nx = mn_x + icon_size / 2
-                    ntop = mn_y + sh
-                    nbot = ntop + icon_size * 0.18
-                    mn.moveTo(nx, ntop)
-                    mn.lineTo(nx, nbot)
-                    bh = icon_size * 0.32
-                    mn.moveTo(nx - bh, nbot)
-                    mn.lineTo(nx + bh, nbot)
+                    mn = _monitor_path(icon_size)
+                    mn.translate(inner_x + gap, inner_cy - icon_size / 2)
                     painter.setPen(_icon_pen(content_color, 1.2))
                     painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
                     painter.drawPath(mn)
@@ -2282,8 +2529,7 @@ class GraphTableWidget(QWidget):
 
         lane = row_data.get("lane", 0)
         cx = self._lane_x(lane, lane_w)
-        color_index = row_data.get("color_index", 0)
-        color = _cell_color(color_index) if not is_uncommitted else QColor(self._cfg.wip_color)
+        color = _row_color(row_data, self._theme)
         sha = _row_sha(row_data)
         kind = _row_kind(row_data)
         is_selected = sha == self._selected_sha or sha in self._selected_shas
@@ -2293,9 +2539,7 @@ class GraphTableWidget(QWidget):
 
         if is_uncommitted:
             radius = self._cfg.wip_node_radius
-            wip_c = color if color.isValid() else QColor(self._cfg.wip_color)
-            if is_selected:
-                wip_c = _lighten_color(wip_c, 0.4)
+            wip_c = QColor(self._cfg.selection_color) if is_selected else color
             painter.setPen(QPen(wip_c, 1.5, Qt.PenStyle.DashLine))
             painter.setBrush(QColor(self._cfg.background_color))
             painter.drawEllipse(
@@ -2306,9 +2550,7 @@ class GraphTableWidget(QWidget):
             )
         elif is_stash:
             radius = self._cfg.wip_node_radius
-            stash_c = color if color.isValid() else QColor(self._cfg.stash_color)
-            if is_selected:
-                stash_c = _lighten_color(stash_c, 0.4)
+            stash_c = QColor(self._cfg.selection_color) if is_selected else color
             painter.setPen(QPen(stash_c, 1.5, Qt.PenStyle.DashLine))
             painter.setBrush(QColor(self._cfg.background_color))
             painter.drawEllipse(
@@ -2329,20 +2571,13 @@ class GraphTableWidget(QWidget):
                 bx = int(cx - w / 2)
                 by = start_y + i * (bar_h + gap)
                 painter.drawRoundedRect(bx, by, w, bar_h, 2, 2)
-        elif is_selected:
-            radius = self._cfg.node_radius
-            painter.setBrush(_lighten_color(color, 0.4))
-            painter.setPen(QPen(color, 0))
-            painter.drawEllipse(
-                int(cx - radius),
-                int(y_center - radius),
-                int(radius * 2),
-                int(radius * 2),
-            )
         else:
             radius = self._cfg.node_radius
             painter.setBrush(color)
-            painter.setPen(QPen(color, 0))
+            painter.setPen(
+                QPen(QColor(self._cfg.selection_color), self._cfg.selection_ring_width)
+                if is_selected else QPen(color, 0)
+            )
             painter.drawEllipse(
                 int(cx - radius),
                 int(y_center - radius),
@@ -2389,9 +2624,9 @@ class GraphTableWidget(QWidget):
         chip_path = QPainterPath()
         chip_path.addRoundedRect(x, y, w, h, 3, 3)
         painter.fillPath(chip_path, QBrush(color))
-        painter.setPen(QPen(QColor(self._cfg.text_color)))
+        painter.setPen(QPen(QColor(contrast_text(color))))
         painter.setFont(self.font())
-        painter.drawText(int(x + pad), int(y + h - 2), label)
+        painter.drawText(QRect(int(x), int(y), w, h), Qt.AlignmentFlag.AlignCenter, label)
         return w, h
 
     def _draw_commit_text(
@@ -2483,6 +2718,15 @@ class GraphTableWidget(QWidget):
         if y >= hh:
             sha = self._hit_test_commit(x, y)
             if sha is not None:
+                first = self._comparison.first_sha if self._comparison else None
+                if (
+                    first and first != sha
+                    and event.modifiers() == Qt.KeyboardModifier.ControlModifier
+                    and self._is_commit_row(sha)
+                ):
+                    self._request_comparison(first, sha, self._comparison.first_ref)
+                    event.accept()
+                    return
                 if (
                     event.modifiers() & Qt.KeyboardModifier.ShiftModifier
                     and self._selection_anchor is not None
@@ -2836,15 +3080,7 @@ class GraphTableWidget(QWidget):
         h = self.height()
         bar_w = self._scrollbar.sizeHint().width()
         self._scrollbar.setGeometry(w - bar_w, 0, bar_w, h)
-        # R3.1 (P2): the truncation indicator is anchored to the
-        # rightmost column; re-position it whenever the user
-        # resizes the window or drags a column divider (the
-        # divider drag invokes ``_update_scrollbar`` which in turn
-        # calls back into ``_layout_truncation_label`` via the
-        # ``update()`` chain — but resizing is the only path that
-        # does NOT, so we do it here explicitly).
-        if self._truncation_label.isVisible():
-            self._layout_truncation_label()
+        self._fit_dividers()
         self._update_scrollbar()
 
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
@@ -2869,9 +3105,11 @@ class GraphTableWidget(QWidget):
 
     def _move_divider(self, index: int, new_x: int) -> None:
         if index == 0:
-            self._dividers[0] = max(80, min(new_x, self._dividers[1] - 60))
+            self._preferred_dividers[0] = max(80, min(new_x, self._dividers[1] - 60))
         else:
-            self._dividers[1] = max(self._dividers[0] + 60, new_x)
+            self._preferred_dividers[0] = self._dividers[0]
+            self._preferred_dividers[1] = max(self._dividers[0] + 60, min(new_x, self.width()))
+        self._fit_dividers()
         self._update_scrollbar()
 
     def _hit_test_commit(self, x: int, y: int) -> str | None:
@@ -3000,7 +3238,9 @@ class GraphTableWidget(QWidget):
                 }
             )
 
-        palette_map = {i: c for i, c in enumerate(BRANCH_PALETTE)}
+        palette_map = {
+            i: _cell_color(i, self._theme).name() for i in range(len(BRANCH_PALETTE))
+        }
         palette_map[UNCOMMITTED_COLOR_INDEX] = self._cfg.wip_color
 
         dump = {
@@ -3045,6 +3285,7 @@ def _draw_cell_row(
     node_radius: float,
     *,
     bottom_half_h: float | None = None,
+    theme: Theme | None = None,
 ) -> None:
     """Draw one row of graph cells at *y_center*.
 
@@ -3073,8 +3314,8 @@ def _draw_cell_row(
         else:
             x = col_left + lane * lane_w + lane_w / 2
 
-        color = _cell_color(c)
-        p_color = _cell_color(p) if has_pipe_color else color
+        color = _cell_color(c, theme)
+        p_color = _cell_color(p, theme) if has_pipe_color else color
 
         if t == _T_EMPTY:
             continue
@@ -3471,12 +3712,22 @@ def _row_author(row: dict) -> str:
     return row.get("author_email") or row.get("author_name", "")
 
 
-def _row_color(row: dict) -> QColor:
-    """Extract colour as QColor."""
-    if row.get("is_uncommitted"):
-        return QColor(DARK_THEME.graph_wip)
-    ci = row.get("color_index", 0)
-    return _cell_color(ci)
+_COLOR_INDICES = {color.lower(): index for index, color in enumerate(BRANCH_PALETTE)}
+
+
+def _row_color(row: dict, theme: Theme | None = None) -> QColor:
+    """Resolve current and legacy graph rows without editing cached history."""
+    theme = theme or current_theme()
+    kind = _row_kind(row)
+    if kind == "wip" or row.get("sha") == "WIP":
+        return QColor(theme.graph_wip)
+    if kind == "stash":
+        return QColor(theme.graph_stash)
+    if "color_index" in row:
+        return _cell_color(row["color_index"], theme)
+    color = row.get("color", BRANCH_PALETTE[0])
+    index = _COLOR_INDICES.get(color.lower())
+    return _cell_color(index, theme) if index is not None else QColor(color)
 
 
 def _branch_display_name(branch: dict) -> str:
@@ -3556,10 +3807,8 @@ class BranchStackPopup(QFrame):
 
     Visual contract:
     - Width matches the source chip (or falls back to ``min_width``).
-    - Height grows with the number of branches; rows are 22px tall.
-    - Active branch (when ``is_head`` is set on its dict) is drawn
-      in the same colour as the chip that produced it; others are
-      shown in a dimmer shade for visual hierarchy.
+    - Height follows the graph font and number of branches.
+    - Each row uses its branch colour and a contrasting label.
     """
 
     branch_selected = Signal(str)  # full ref name
@@ -3571,6 +3820,8 @@ class BranchStackPopup(QFrame):
         anchor_rect: QRect,
         global_pos: QPoint,
         min_width: int = 160,
+        *,
+        theme: Theme | None = None,
     ) -> None:
         super().__init__(
             parent,
@@ -3589,13 +3840,8 @@ class BranchStackPopup(QFrame):
         self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         # Allow the popup to render on top of the application's main window.
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
-        # Outer frame: dark surface that matches the rest of the app
-        # so the popup does not look like a foreign tooltip. The
-        # individual rows override their own background.
-        self.setStyleSheet(
-            "#BranchStackPopup { background-color: #2a2a3a; "
-            "border: 1px solid #444; border-radius: 6px; }"
-        )
+        self._base_font = self.font()
+        self._min_width = min_width
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -3612,29 +3858,6 @@ class BranchStackPopup(QFrame):
             QSizePolicy.Policy.Fixed,
         )
         self.setSizePolicy(size_policy)
-        self.adjustSize()
-
-        # Position next to the anchor chip — to the right if there
-        # is room, otherwise to the left of the chip. This keeps
-        # the popup from spilling off-screen on a narrow viewport.
-        width = max(min_width, self.sizeHint().width())
-        height = self.sizeHint().height()
-        x = global_pos.x()
-        y = global_pos.y()
-        # Adjust vertical position so the popup aligns near the
-        # bottom of the chip (cleaner visual link). ``QScreen``
-        # exposes its bounds as a ``QRect`` via ``geometry()`` /
-        # ``availableGeometry()``; the legacy ``top/right/bottom/
-        # left`` accessors vary by Qt binding, so always go through
-        # the rect.
-        screen_geom = QApplication.screenAt(global_pos)
-        if screen_geom is not None:
-            avail = screen_geom.availableGeometry()
-            if y + height > avail.bottom():
-                y = max(avail.top(), avail.bottom() - height)
-            if x + width > avail.right():
-                x = max(avail.left(), global_pos.x() - width)
-        self.setGeometry(int(x), int(y), int(width), int(height))
 
         # Auto-close timer. Reset on any mouse-move *over the popup
         # itself*, fired once the cursor has left the popup frame
@@ -3662,8 +3885,32 @@ class BranchStackPopup(QFrame):
         # immediately after focus comes back from another app).
         parent.installEventFilter(self)
         self._watched_parent = parent
+        self._apply_theme(theme or current_theme(), global_pos)
+        watch_theme(self._apply_theme)
 
     # ----- internal helpers ----------------------------------------
+
+    def _apply_theme(self, theme: Theme, global_pos: QPoint | None = None) -> None:
+        self.setFont(_graph_font(self._base_font, theme))
+        self.setStyleSheet(
+            f"#BranchStackPopup {{ background-color: {theme.bg_elevated}; "
+            f"border: 1px solid {theme.border}; border-radius: 6px; }}"
+        )
+        for row in self.findChildren(BranchStackPopup._Row):
+            row.apply_theme(theme)
+        self.layout().activate()
+        if global_pos is None:
+            global_pos = self._anchor_widget.mapToGlobal(self._source_anchor_rect.bottomLeft())
+        width = max(self._min_width, self.sizeHint().width())
+        height = self.sizeHint().height()
+        x, y = global_pos.x(), global_pos.y()
+        screen = QApplication.screenAt(global_pos)
+        if screen is not None:
+            avail = screen.availableGeometry()
+            y = max(avail.top(), min(y, avail.bottom() - height))
+            if x + width > avail.right():
+                x = max(avail.left(), x - width)
+        self.setGeometry(x, y, width, height)
 
     def _on_row_clicked(self, full_name: str) -> bool | None:
         """Single-click → switch immediately, then close.
@@ -3853,33 +4100,20 @@ class BranchStackPopup(QFrame):
             self.setObjectName("BranchStackPopup.Row")
             self.setFrameShape(QFrame.Shape.NoFrame)
             self.setCursor(Qt.CursorShape.ArrowCursor)
-            self.setFixedHeight(24)
 
             hbox = QHBoxLayout(self)
             hbox.setContentsMargins(8, 2, 8, 2)
             hbox.setSpacing(6)
 
             if branch.get("is_head"):
-                indicator = QLabel("\u2713", self)
-                indicator.setStyleSheet("color: white; font-weight: bold;")
-                indicator.setFixedWidth(12)
+                indicator = QLabel(self)
+                indicator.setObjectName("head-indicator")
                 hbox.addWidget(indicator)
 
             worktree_path = branch.get("worktree_path") if not branch.get("is_remote") else None
             if worktree_path:
                 indicator = QLabel(self)
                 indicator.setObjectName("worktree-indicator")
-                size = RenderConfig().branch_icon_size
-                ratio = self.devicePixelRatioF()
-                pixmap = QPixmap(round(size * ratio), round(size * ratio))
-                pixmap.setDevicePixelRatio(ratio)
-                pixmap.fill(Qt.GlobalColor.transparent)
-                painter = QPainter(pixmap)
-                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-                _draw_worktree_icon(painter, 0, size / 2, size, QColor("white"))
-                painter.end()
-                indicator.setPixmap(pixmap)
-                indicator.setFixedSize(size, size)
                 hbox.addWidget(indicator)
                 self.setToolTip(f"Worktree: {worktree_path}")
 
@@ -3887,22 +4121,48 @@ class BranchStackPopup(QFrame):
                 _branch_display_name(branch) or branch.get("name", ""),
                 self,
             )
-            name_label.setStyleSheet("color: white; font-weight: bold;")
+            name_label.setTextFormat(Qt.TextFormat.PlainText)
             hbox.addWidget(name_label, stretch=1)
 
             if not branch.get("is_remote"):
-                mn = QLabel("\u26c4", self)  # umbrella as a placeholder
-                mn.setStyleSheet("color: white; opacity: 0.7;")
-                mn.setFixedWidth(12)
+                mn = QLabel(self)
+                mn.setObjectName("local-indicator")
                 hbox.addWidget(mn)
 
-            color_idx = _pick_branch_color(branch.get("name", ""))
-            palette = BRANCH_PALETTE
-            if 0 <= color_idx < len(palette):
-                bg = palette[color_idx]
-            else:
-                bg = palette[0]
-            self.setStyleSheet(f"background-color: {bg}; border-radius: 4px;")
+        def apply_theme(self, theme: Theme) -> None:
+            # Stylesheet fonts do not automatically propagate to child labels.
+            self.setFont(self.parentWidget().font())
+            for label in self.findChildren(QLabel):
+                label.setFont(self.font())
+            index = _pick_branch_color(self._branch.get("name", ""))
+            bg = _cell_color(index, theme)
+            fg = contrast_text(bg)
+            self.setStyleSheet(
+                f"QFrame {{ background-color: {bg.name()}; border-radius: 4px; }}"
+                f"QLabel {{ background-color: transparent; color: {fg}; font-weight: bold; }}"
+            )
+            self.setFixedHeight(max(24, self.fontMetrics().height() + 6))
+            for indicator in self.findChildren(QLabel):
+                if not indicator.objectName():
+                    continue
+                size = max(RenderConfig.branch_icon_size, self.fontMetrics().height() // 2)
+                ratio = self.devicePixelRatioF()
+                pixmap = QPixmap(round(size * ratio), round(size * ratio))
+                pixmap.setDevicePixelRatio(ratio)
+                pixmap.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(pixmap)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                if indicator.objectName() == "worktree-indicator":
+                    _draw_worktree_icon(painter, 0, size / 2, size, QColor(fg))
+                else:
+                    check = indicator.objectName() == "head-indicator"
+                    painter.translate(1, 1)
+                    painter.setPen(_icon_pen(QColor(fg), 1.6 if check else 1.2))
+                    path = _checkmark_path(size - 2) if check else _monitor_path(size - 2)
+                    painter.drawPath(path)
+                painter.end()
+                indicator.setPixmap(pixmap)
+                indicator.setFixedSize(size, size)
 
         def mousePressEvent(self, event) -> None:  # noqa: N802
             if event.button() == Qt.MouseButton.LeftButton:

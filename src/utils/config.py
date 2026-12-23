@@ -18,12 +18,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from collections.abc import Mapping
 from copy import deepcopy
+from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
 from typing import TYPE_CHECKING, Any
 
+from src.core.exceptions import GitError
+from src.core.graph_v2 import BRANCH_PALETTE
+from src.core.history_query import HistoryQuery
 from src.core.operations import DEFAULT_PUSH_TIMEOUT_SECONDS
 from src.utils.ai_config import AISettings
 
@@ -37,6 +43,9 @@ if TYPE_CHECKING:
 DEFAULT_WINDOW_WIDTH = 1280
 DEFAULT_WINDOW_HEIGHT = 800
 MAX_PUSH_TIMEOUT_SECONDS = 24 * 60 * 60
+DEFAULT_COMMIT_HOOK_TIMEOUT_SECONDS = 120
+MAX_COMMIT_HOOK_TIMEOUT_SECONDS = 3600
+COMMIT_HOOK_SETTINGS_KEYS = ("commit_hooks_trusted_paths", "commit_hook_timeout_seconds")
 
 # ``splitter_sizes`` is a ``{name: [int, ...]}`` mapping; this constant
 # lists the splitter names :class:`MainWindow` writes. The two
@@ -58,11 +67,18 @@ _CONFIG_REPLACE_LOCK = Lock()
 _DEFAULT_CONFIG: dict[str, Any] = {
     "ai": AISettings().to_dict(),
     "theme": "dark",
+    "branch_colors": [],  # Empty selects the current theme's default palette.
+    "graph_font_size": 0,  # 0 inherits the default point size.
+    "diff_font_size": 0,
     "panel_layout": {},
     "hotkeys": {
         "undo": "Ctrl+Z",
         "redo": "Ctrl+Y",
         "save_file": "Ctrl+S",
+        "command_palette": "Ctrl+K",
+        "find_commits": "Ctrl+F",
+        "rebase_earlier": "Alt+Up",
+        "rebase_later": "Alt+Down",
         "fetch": "Ctrl+Shift+F",
         "pull": "Ctrl+Shift+P",
         "push": "Ctrl+Shift+U",
@@ -83,6 +99,9 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "worktree_refresh_interval_ms": 1000,
     # Total duration of a push through the SSH CLI transport, in seconds.
     "push_timeout_seconds": DEFAULT_PUSH_TIMEOUT_SECONDS,
+    # Local, explicit grants for individual working copies. Never portable.
+    "commit_hooks_trusted_paths": [],
+    "commit_hook_timeout_seconds": DEFAULT_COMMIT_HOOK_TIMEOUT_SECONDS,
     # Persisted window size. Filled in by :class:`MainWindow` on
     # close; restored on next launch. Missing / invalid → use
     # :data:`DEFAULT_WINDOW_WIDTH` / :data:`DEFAULT_WINDOW_HEIGHT`.
@@ -115,20 +134,31 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "file_history_max_bytes": 2 * 1024 * 1024,
     "blame_max_lines": 20000,
     "file_history_window_size": [1100, 700],
+    "revision_compare_window_size": [1060, 660],
+    "worktree_window_size": [960, 650],
+    "submodule_window_size": [980, 600],
+    "reflog_window_size": [980, 600],
+    "reflog_page_size": 100,
+    "interactive_rebase_count": 5,
+    "interactive_rebase_window_size": [980, 600],
+    "patch_window_size": [1000, 660],
+    "last_patch_directory": "",
     # Diff-view mode in the centre pane (``"changes_only"`` or
     # ``"full_document"``). Restored on launch, persisted on close.
     # See :class:`src.ui.widgets.diff_view_widget.DiffViewWidget`.
     "diff_view_mode": "changes_only",
-    # Maximum number of commits the graph view shows at once.  The
-    # full DAG is always walked for the search bar (lazily), but the
-    # rendered graph is capped to keep the layout cheap on big repos.
-    # R3.1 (P2): UI used to load every commit and freeze on >5k repos.
+    "diff_split": False,
+    "image_diff_mode": "two_up",
+    # Initial graph page. Search scans independent HistoryQuery pages and
+    # reveals older matches by expanding the graph with their real parents.
     "graph_history_limit": 500,
+    "history_search_presets": {},
 }
 
 # Valid values of the ``"diff_view_mode"`` config key. Anything else
 # (including a missing key) falls back to ``"changes_only"``.
 _VALID_DIFF_VIEW_MODES = frozenset({"changes_only", "full_document"})
+IMAGE_DIFF_MODES = ("two_up", "swipe", "onion_skin")
 
 # Bounds are checked before passing values to Qt or using them as page sizes.
 _MAX_QT_INT = 2**31 - 1
@@ -140,10 +170,13 @@ _INT_RANGES = {
     "discard_file_max_backup_bytes": (0, _MAX_QT_INT),
     "file_editor_max_bytes": (1, _MAX_QT_INT),
     "file_history_page_size": (1, 1000),
+    "reflog_page_size": (1, 500),
+    "interactive_rebase_count": (1, 500),
     "file_history_max_bytes": (1, _MAX_QT_INT),
     "blame_max_lines": (1, _MAX_QT_INT),
     "graph_history_limit": (1, _MAX_QT_INT),
     "push_timeout_seconds": (1, MAX_PUSH_TIMEOUT_SECONDS),
+    "commit_hook_timeout_seconds": (1, MAX_COMMIT_HOOK_TIMEOUT_SECONDS),
 }
 
 
@@ -195,13 +228,11 @@ def load_config(path: Path | str) -> dict[str, Any]:
     try:
         with p.open("r", encoding="utf-8") as f:
             data = json.load(f)
-    except (OSError, ValueError):
+        if isinstance(data, dict):
+            return normalize_config(data)
+    except (OSError, ValueError, RecursionError):
         return defaults
-    if not isinstance(data, dict):
-        # Top-level JSON must be an object to merge with defaults; lists,
-        # numbers, booleans, and ``null`` cannot be updated.
-        return defaults
-    return normalize_config(data)
+    return defaults
 
 
 def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
@@ -229,8 +260,55 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
     config["file_history_window_size"] = list(
         _coerce_window_size(config.get("file_history_window_size")) or (1100, 700),
     )
+    config["revision_compare_window_size"] = list(
+        _coerce_window_size(config.get("revision_compare_window_size")) or (1060, 660),
+    )
+    config["worktree_window_size"] = list(
+        _coerce_window_size(config.get("worktree_window_size")) or (960, 650),
+    )
+    config["submodule_window_size"] = list(
+        _coerce_window_size(config.get("submodule_window_size")) or (980, 600),
+    )
+    config["reflog_window_size"] = list(
+        _coerce_window_size(config.get("reflog_window_size")) or (980, 600),
+    )
+    config["interactive_rebase_window_size"] = list(
+        _coerce_window_size(config.get("interactive_rebase_window_size")) or (980, 600),
+    )
+    config["patch_window_size"] = list(
+        _coerce_window_size(config.get("patch_window_size")) or (1000, 660),
+    )
+    if not isinstance(config.get("last_patch_directory"), str):
+        config["last_patch_directory"] = ""
     config["splitter_sizes"] = load_splitter_sizes(config)
+    config["commit_hooks_trusted_paths"] = [
+        str(path) for path in _trusted_hook_paths(config["commit_hooks_trusted_paths"])
+    ]
+    if config["theme"] not in ("dark", "light"):
+        config["theme"] = defaults["theme"]
+    colors = config["branch_colors"]
+    if (not isinstance(colors, list) or len(colors) not in (0, len(BRANCH_PALETTE))
+            or any(not isinstance(c, str) or not re.fullmatch(r"#[a-fA-F0-9]{6}", c)
+                   for c in colors)):
+        config["branch_colors"] = []
+    for key in ("graph_font_size", "diff_font_size"):
+        size = config[key]
+        if type(size) is not int or not (size == 0 or 8 <= size <= 24):
+            config[key] = defaults[key]
     config["diff_view_mode"] = load_diff_view_mode(config)
+    if config["image_diff_mode"] not in IMAGE_DIFF_MODES:
+        config["image_diff_mode"] = defaults["image_diff_mode"]
+    presets = {}
+    for name, value in config["history_search_presets"].items():
+        if not _is_path_string(name):
+            continue
+        try:
+            query = HistoryQuery.from_dict(value)
+        except GitError:
+            continue
+        if query.text or query.has_filters:
+            presets[name] = query.to_dict()
+    config["history_search_presets"] = presets
     recent = config.get("recent_repos")
     config["recent_repos"] = (
         list(dict.fromkeys(p for p in recent if _is_path_string(p)))
@@ -240,8 +318,7 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         config["active_repo"] = None
     # Validate known nested fields without discarding extension keys.
     config["ai"].update(AISettings.from_config(data).to_dict())
-    for action, default in defaults["hotkeys"].items():
-        config["hotkeys"][action] = load_hotkey(config, action, default)
+    config["hotkeys"].update(_known_hotkeys(config["hotkeys"], strict=False))
     if not isinstance(config.get(GRAPH_CONFIGS_KEY, {}), dict):
         config[GRAPH_CONFIGS_KEY] = {}
     return config
@@ -249,6 +326,56 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
 
 def _is_path_string(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\0" not in value
+
+
+def _trusted_hook_paths(value: Any) -> list[Path]:
+    # Never resolve persisted paths. A moved symlink must not silently transfer
+    # a grant to its new target, or cause network access when loading config.
+    if not isinstance(value, list):
+        return []
+    paths = {}
+    for raw in value:
+        if _is_path_string(raw) and raw.isprintable():
+            path = Path(raw)
+            if path.is_absolute() and ".." not in path.parts:
+                paths[path] = None
+    return list(paths)
+
+
+def commit_hook_worktree(repo_path: str | None) -> Path | None:
+    """Canonical active working directory for a local commit-hook decision."""
+    if not _is_path_string(repo_path) or not repo_path.isprintable():
+        return None
+    try:
+        path = Path(repo_path)
+        if not path.is_absolute():
+            return None
+        root = path.resolve(strict=True)
+        return root if root.is_dir() and str(root).isprintable() else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def commit_hooks_enabled(config: dict[str, Any], repo_path: str | None) -> bool:
+    """Only an exact, explicitly trusted worktree may run commit and amend hooks."""
+    root = commit_hook_worktree(repo_path)
+    trusted = _trusted_hook_paths(config.get("commit_hooks_trusted_paths"))
+    return root is not None and root in trusted
+
+
+def set_commit_hooks_enabled(
+    config: dict[str, Any], repo_path: str | None, enabled: bool,
+) -> None:
+    """Grant or revoke one local path without changing trust for other worktrees."""
+    root = commit_hook_worktree(repo_path)
+    if root is None or type(enabled) is not bool:
+        return
+    paths = _trusted_hook_paths(config.get("commit_hooks_trusted_paths"))
+    if enabled and root not in paths:
+        paths.append(root)
+    elif not enabled and root in paths:
+        paths.remove(root)
+    config["commit_hooks_trusted_paths"] = [str(path) for path in paths]
 
 
 def _repo_path_key(path: Any) -> str | None:
@@ -378,6 +505,104 @@ def load_splitter_sizes(config: dict[str, Any]) -> dict[str, list[int]]:
     return _coerce_splitter_sizes(config.get("splitter_sizes"))
 
 
+HOTKEY_LABELS = {
+    "undo": "Undo", "redo": "Redo", "save_file": "Save file",
+    "command_palette": "Command palette", "find_commits": "Find commits",
+    "rebase_earlier": "Move earlier in rebase", "rebase_later": "Move later in rebase",
+    "fetch": "Fetch", "pull": "Pull", "push": "Push",
+    "stash_push": "Stash changes", "stash_pop": "Pop stash",
+}
+
+
+@lru_cache(maxsize=256)
+def _shortcut(text: str) -> tuple[str, tuple[int, ...]]:
+    """Canonical Qt PortableText and the exact strokes used for prefix checks."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtGui import QKeySequence
+
+    if not text or len(text) > 256 or not text.isprintable():
+        raise ValueError("Enter a valid shortcut.")
+    fmt = QKeySequence.SequenceFormat.PortableText
+    sequence = QKeySequence.fromString(text.strip(), fmt)
+    canonical = sequence.toString(fmt)
+    # Qt silently drops a fifth stroke and folds repeated modifiers. Count
+    # separators on both sides so that literal comma and plus keys still work.
+    if (not canonical or canonical.count(",") != text.count(",")
+            or canonical.count("+") != text.count("+")):
+        raise ValueError("Enter one to four valid shortcut strokes.")
+    strokes = []
+    for pos in range(sequence.count()):
+        stroke = sequence[pos]
+        key = stroke.key()
+        if key in (Qt.Key.Key_unknown, Qt.Key.Key_Shift, Qt.Key.Key_Control, Qt.Key.Key_Alt,
+                   Qt.Key.Key_Meta, Qt.Key.Key_AltGr, Qt.Key.Key_Super_L, Qt.Key.Key_Super_R,
+                   Qt.Key.Key_Hyper_L, Qt.Key.Key_Hyper_R):
+            raise ValueError("A shortcut needs a key other than a modifier.")
+        modifiers = Qt.KeyboardModifier
+        if not pos and key.value <= 0x10FFFF and not stroke.keyboardModifiers() & (
+            modifiers.ControlModifier | modifiers.AltModifier | modifiers.MetaModifier
+        ):
+            raise ValueError("Use Ctrl, Alt or Meta with a printable key.")
+        strokes.append(stroke.toCombined())
+    return canonical, tuple(strokes)
+
+
+def _fixed_shortcuts() -> dict[str, tuple[int, ...]]:
+    from PySide6.QtGui import QGuiApplication, QKeySequence
+
+    # StandardKey queries require a GUI application. Config loading before
+    # startup must still reject conflicts with the portable Open/Quit keys.
+    reserved = {"Open": _shortcut("Ctrl+O")[1], "Quit": _shortcut("Ctrl+Q")[1]}
+    if isinstance(QGuiApplication.instance(), QGuiApplication):
+        for key in (QKeySequence.StandardKey.Open, QKeySequence.StandardKey.Quit):
+            sequence = QKeySequence(key)
+            if not sequence.isEmpty():
+                reserved[f"system {key.name}"] = tuple(
+                    sequence[i].toCombined() for i in range(sequence.count())
+                )
+    return reserved
+
+
+def _known_hotkeys(mapping: Mapping[str, str], *, strict: bool) -> dict[str, str]:
+    """Normalize known bindings. Local files recover, editor/import fail explicitly."""
+    defaults = _DEFAULT_CONFIG["hotkeys"]
+    if not isinstance(mapping, Mapping) or strict and not mapping.keys() <= defaults.keys():
+        raise ValueError("Expected a mapping of known shortcut actions.")
+    parsed = {}
+    for action, default in defaults.items():
+        text = mapping.get(action, default)
+        try:
+            if not isinstance(text, str):
+                raise ValueError("Expected a shortcut string.")
+            parsed[action] = _shortcut(text)
+        except ValueError as exc:
+            if strict:
+                raise ValueError(f"Invalid shortcut for {HOTKEY_LABELS[action]}. {exc}") from None
+            parsed[action] = _shortcut(default)
+
+    # Restoring a broken pair can reveal a third conflict with a default.
+    # Every pass recovers at least one shortcut or exits.
+    while True:
+        seen = _fixed_shortcuts()
+        conflicts = set()
+        for action, (_, strokes) in parsed.items():
+            for other, previous in seen.items():
+                n = min(len(previous), len(strokes))
+                if strokes[:n] == previous[:n]:
+                    if strict:
+                        title = HOTKEY_LABELS.get(other, other)
+                        raise ValueError(
+                            f"Shortcut conflict between {HOTKEY_LABELS[action]} and {title}."
+                        )
+                    conflicts.update((action, other))
+            seen[action] = strokes
+        reset = {key for key in parsed if key in conflicts and parsed[key][0] != defaults[key]}
+        if not reset:
+            return {key: pair[0] for key, pair in parsed.items()}
+        for action in reset:
+            parsed[action] = _shortcut(defaults[action])
+
+
 def load_hotkey(
     config: dict[str, Any], action_key: str, default: str,
 ) -> str:
@@ -391,9 +616,12 @@ def load_hotkey(
     if not isinstance(hotkeys, dict):
         return default
     value = hotkeys.get(action_key)
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str):
         return default
-    return value.strip()
+    try:
+        return _shortcut(value)[0]
+    except ValueError:
+        return default
 
 
 def load_diff_view_mode(config: dict[str, Any]) -> str:
@@ -501,6 +729,7 @@ def _git_config_get(key: str) -> str:
             capture_output=True,
             text=True,
             check=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except OSError:
         return ""
@@ -508,14 +737,19 @@ def _git_config_get(key: str) -> str:
 
 
 __all__ = [
+    "COMMIT_HOOK_SETTINGS_KEYS",
+    "DEFAULT_COMMIT_HOOK_TIMEOUT_SECONDS",
     "DEFAULT_PUSH_TIMEOUT_SECONDS",
     "DEFAULT_WINDOW_HEIGHT",
     "DEFAULT_WINDOW_WIDTH",
     "GRAPH_CONFIGS_KEY",
+    "MAX_COMMIT_HOOK_TIMEOUT_SECONDS",
     "MAX_PUSH_TIMEOUT_SECONDS",
     "SPLITTER_KEY_GRAPH",
     "SPLITTER_KEY_HORIZONTAL",
     "SPLITTER_KEY_RIGHT_VERTICAL",
+    "commit_hook_worktree",
+    "commit_hooks_enabled",
     "default_config_path",
     "default_ssh_key_path",
     "get_int",
@@ -530,4 +764,5 @@ __all__ = [
     "save_config",
     "save_graph_column_widths",
     "save_ssh_key_paths",
+    "set_commit_hooks_enabled",
 ]

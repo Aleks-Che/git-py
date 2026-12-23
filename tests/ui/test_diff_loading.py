@@ -116,9 +116,9 @@ def test_slow_file_shows_animation_and_can_be_closed(qtbot, committed_repo, monk
     def read(*_args):
         started.set()
         assert release.wait(5)
-        return '@@ -1 +1 @@\n-old\n+late result\n'
+        return '@@ -1 +1 @@\n-old\n+late result\n', None
 
-    monkeypatch.setattr('src.viewmodels.commit_panel_viewmodel.read_workdir_file_diff', read)
+    monkeypatch.setattr('src.viewmodels.commit_panel_viewmodel.read_selection_diff', read)
     window = MainWindow()
     qtbot.addWidget(window)
     window.show()
@@ -149,9 +149,9 @@ def test_failed_full_document_stops_loading_and_can_retry(qtbot, committed_repo,
         calls.append(context)
         if context != 3 and calls.count(context) == 1:
             raise GitError('full document failed')
-        return compact if context == 3 else compact + ' full context\n'
+        return (compact if context == 3 else compact + ' full context\n'), None
 
-    monkeypatch.setattr('src.viewmodels.commit_panel_viewmodel.read_workdir_file_diff', read)
+    monkeypatch.setattr('src.viewmodels.commit_panel_viewmodel.read_selection_diff', read)
     window = MainWindow()
     qtbot.addWidget(window)
     window.show()

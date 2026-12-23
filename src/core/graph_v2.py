@@ -557,18 +557,17 @@ def build_graph(
         parent for parent, children in parent_children.items() if len(children) >= 2
     }
 
-    # Reserve HEAD's lane for WIP before routing any stash edges. Moving
-    # stash nodes after layout would leave their intervening pipes behind.
-    # A clean worktree needs no reservation: its newest stash can naturally
-    # occupy the same lane as its base commit.
+    # Reserve HEAD's lane before routing another first-parent child, including
+    # a stash or a commit revealed after a reset. Otherwise WIP appears to be
+    # based on that newer commit even though the checkout never moved.
     has_wip = uncommitted_count is not None and uncommitted_count >= 0
     reserve_head_lane = has_wip and head_oid in oid_to_row and any(
-        c.kind == "stash" and c.parents and c.parents[0] == head_oid
+        c.parents and c.parents[0] == head_oid
         for c in commits[:oid_to_row[head_oid]]
     )
     if reserve_head_lane:
         # WIP is another child of HEAD, though its row is inserted later.
-        # All stash edges must converge at HEAD rather than at a stash.
+        # All these edges must converge at HEAD.
         fork_points.add(head_oid)
 
     # Lane tracking: each lane holds the SHA it is currently tracking (or None)

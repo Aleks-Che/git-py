@@ -28,13 +28,16 @@ from dataclasses import replace
 
 import pygit2
 import pytest
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication
 from src.core.repository import RepositoryManager
 from src.ui.widgets.graph_widget import GraphWidget
 from src.utils.theme import (
     DARK_THEME,
+    LIGHT_THEME,
     Theme,
     apply_theme,
+    contrast_text,
     get_theme,
     stylesheet_for_theme,
 )
@@ -163,12 +166,39 @@ def test_get_theme_returns_dark_for_dark_name() -> None:
 
 
 def test_get_theme_falls_back_to_dark_for_unknown_name() -> None:
-    with pytest.warns(UserWarning, match="light"):
-        theme = get_theme("light")
+    with pytest.warns(UserWarning, match="unknown"):
+        theme = get_theme("unknown")
     assert theme is DARK_THEME
 
 
+def test_light_is_a_registered_palette() -> None:
+    assert get_theme("light") is LIGHT_THEME
+    assert LIGHT_THEME.bg != DARK_THEME.bg
+    assert LIGHT_THEME.text in stylesheet_for_theme(LIGHT_THEME)
+
+
 # ----- apply_theme ----------------------------------------------------
+
+
+@pytest.mark.parametrize("theme", [DARK_THEME, LIGHT_THEME], ids=["dark", "light"])
+def test_text_and_branch_labels_have_readable_contrast(theme):
+    def luminance(color):
+        def linear(value):
+            return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+        r, g, b, _ = QColor(color).getRgbF()
+        return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+
+    pairs = [
+        (theme.text, theme.bg), (theme.text, theme.bg_panel),
+        (theme.text, theme.graph_selected), (theme.text_on_accent, theme.bg_selected),
+        (theme.diff_added_text, theme.bg_added), (theme.diff_removed_text, theme.bg_removed),
+        (theme.diff_info_text, theme.bg_info),
+    ]
+    pairs.extend((contrast_text(c), c) for c in (*theme.branch_colors, "#FFFFFF", "#000000"))
+    for text, background in pairs:
+        low, high = sorted([luminance(text), luminance(background)])
+        assert (high + 0.05) / (low + 0.05) >= 4.5, (text, background)
 
 
 def test_apply_theme_sets_stylesheet_on_qapp(qtbot) -> None:

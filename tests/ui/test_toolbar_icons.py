@@ -36,9 +36,9 @@ def _find_toolbar(window: MainWindow, object_name: str) -> QToolBar:
 _ICON_ACTIONS = (
     ("_action_undo", "Undo"),
     ("_action_redo", "Redo"),
-    ("_action_fetch", "Fetch from origin"),
-    ("_action_pull", "Pull from origin"),
-    ("_action_push", "Push to origin"),
+    ("_action_fetch", "Fetch"),
+    ("_action_pull", "Pull"),
+    ("_action_push", "Push"),
     ("_action_stash_push", "Stash Changes"),
     ("_action_stash_pop", "Stash Pop"),
 )
@@ -58,6 +58,7 @@ def test_tooltips_carry_text_and_shortcut(qtbot) -> None:
         action = getattr(win, attr)
         tip = action.toolTip()
         assert text in tip, attr
+        assert "origin" not in tip, attr
         assert "&" not in tip, attr
         shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
         if shortcut:
@@ -96,3 +97,18 @@ def test_search_bar_has_compact_fixed_width(qtbot) -> None:
     # Fixed width: min == max, and small enough to never fill the row.
     assert bar.minimumWidth() == bar.maximumWidth()
     assert 0 < bar.maximumWidth() <= 400
+
+
+def test_search_wraps_before_toolbar_hides_controls(qtbot) -> None:
+    win = _make_window(qtbot)
+    win.show()
+    qtbot.waitExposed(win)
+    bar = win._search_bar
+    bar.set_filters("Current branch")
+    bar.show_position(1, 3, scanned=500, more=True, limit=500)
+    for width, wrapped in ((960, False), (470, True), (960, False)):
+        win.resize(width, 630)
+        qtbot.waitUntil(lambda expected=wrapped: win.toolBarBreak(win._search_toolbar) == expected)
+        qtbot.waitUntil(bar._more.isVisible)
+        assert bar.isVisible() and bar._filters.isVisible()
+        assert bar.width() > bar.textMargins().right() + 60

@@ -600,9 +600,11 @@ def test_auto_fetch_stops_when_repo_closes(committed_repo: RepositoryManager) ->
 
 
 def test_auto_fetch_tick_calls_fetch_silent(
-    committed_repo: RepositoryManager, qtbot, monkeypatch,
+    committed_repo: RepositoryManager, qtbot, monkeypatch, tmp_path,
 ) -> None:
     _ensure_app()
+    mirror = pygit2.init_repository(str(tmp_path / "mirror"), bare=True)
+    committed_repo.repo.remotes.create("mirror", mirror.path)
     vm = MainViewModel(
         async_enabled=False,
         auto_fetch_enabled=True,
@@ -614,9 +616,9 @@ def test_auto_fetch_tick_calls_fetch_silent(
     fetch = Mock(wraps=vm.fetch_changes)
     monkeypatch.setattr(vm, "fetch_changes", fetch)
     try:
-        # This repo has no origin. An actual timer tick must fetch silently.
+        # With one remote and no upstream, the timer should use that remote.
         qtbot.waitUntil(lambda: fetch.call_count > 0)
-        fetch.assert_called_with("origin", silent=True)
+        fetch.assert_called_with("mirror", silent=True)
         assert errors == []
     finally:
         # A live timer here used to fire during later async tests, calling their

@@ -23,9 +23,9 @@ def test_wip_diff_and_full_document_run_off_gui(qtbot, committed_repo, monkeypat
     def read(repo_path, path, side, context):
         calls.append((get_ident(), repo_path, path, side, context))
         assert release.wait(5)
-        return f"@@ -1 +1 @@\n-old\n+new {context}\n"
+        return f"@@ -1 +1 @@\n-old\n+new {context}\n", None
 
-    monkeypatch.setattr('src.viewmodels.commit_panel_viewmodel.read_workdir_file_diff', read)
+    monkeypatch.setattr('src.viewmodels.commit_panel_viewmodel.read_selection_diff', read)
     ticks = []
     timer = QTimer()
     timer.setInterval(10)
@@ -65,9 +65,9 @@ def test_latest_wip_selection_wins_and_pending_clicks_are_coalesced(
             assert release.wait(5)
             if stale_error:
                 raise GitError('obsolete read failed')
-        return path
+        return path, None
 
-    monkeypatch.setattr('src.viewmodels.commit_panel_viewmodel.read_workdir_file_diff', read)
+    monkeypatch.setattr('src.viewmodels.commit_panel_viewmodel.read_selection_diff', read)
     try:
         vm.select_file('first')
         vm.select_file('second')
@@ -98,9 +98,9 @@ def test_wip_cancel_drops_late_result(qtbot, committed_repo, monkeypatch, cancel
     def read(*_args):
         started.set()
         assert release.wait(5)
-        return 'obsolete'
+        return 'obsolete', None
 
-    monkeypatch.setattr('src.viewmodels.commit_panel_viewmodel.read_workdir_file_diff', read)
+    monkeypatch.setattr('src.viewmodels.commit_panel_viewmodel.read_selection_diff', read)
     try:
         vm.select_file('hello.txt')
         qtbot.waitUntil(started.is_set)

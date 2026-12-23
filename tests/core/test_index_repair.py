@@ -1,6 +1,7 @@
 """Repair must clear phantom changes without silently staging genuine edits."""
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pygit2
@@ -24,6 +25,9 @@ def test_repair_clears_stale_size_and_preserves_staged_content(
     root = Path(repo.workdir)
     if selected_staged:
         (root / paths[0]).write_bytes(b"staged\r\nversion\r\n")
+        # Preserve the staged CRLF size across index rewrites (see make_stale_index).
+        stamp = int(time.time()) - 10
+        os.utime(root / paths[0], (stamp, stamp))
         repo.index.add(paths[0])
         repo.index.write()
         (root / paths[0]).write_bytes(b"staged\nversion\n")

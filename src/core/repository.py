@@ -557,10 +557,11 @@ class RepositoryManager:
         rest of the repo) — matches the previous per-method
         behaviour.
         """
-        if self.repo.head_is_unborn:
-            return set()
-        # A linked worktree may be detached at a commit unreachable from refs.
-        tip_oids: set[pygit2.Oid] = {self.repo.head.target}
+        # An unborn HEAD does not preclude branches recovered from the reflog.
+        tip_oids: set[pygit2.Oid] = set()
+        if not self.repo.head_is_unborn:
+            # A linked worktree may be detached at a commit unreachable from refs.
+            tip_oids.add(self.repo.head.target)
         for name in self.repo.branches.local:
             branch = self.repo.lookup_branch(name)
             if branch.target is not None:
@@ -616,7 +617,7 @@ class RepositoryManager:
         if self.cli:
             tips = self.cli.all_tips() + [self.cli.resolve(tip) for tip in extra_tips or ()]
             return self.cli.history(tips, max_count)
-        if max_count <= 0 or self.repo.head_is_unborn:
+        if max_count <= 0:
             return []
         try:
             tip_oids = self._collect_all_tip_oids()
@@ -646,12 +647,10 @@ class RepositoryManager:
         the repositories the app targets (5 000–50 000 commits) this
         is fast because libgit2 deduplicates ancestors internally.
 
-        Returns ``0`` for an empty / unborn repository.
+        Returns ``0`` when no tips exist.
         """
         if self.cli:
             return int(self.cli.text("rev-list", "--count", *self.cli.all_tips(), "--"))
-        if self.repo.head_is_unborn:
-            return 0
         tip_oids = self._collect_all_tip_oids()
         if not tip_oids:
             return 0

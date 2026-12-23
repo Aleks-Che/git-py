@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import shlex
 import subprocess
+from pathlib import Path
 
 import pygit2
 import pytest
@@ -36,6 +37,9 @@ def test_network_operations_reload_selected_key(
         calls.append(shlex.split(kwargs["env"]["GIT_SSH_COMMAND"]))
         if args[1] == "clone":
             pygit2.init_repository(args[-1], initial_head="main")
+        elif action == "pull" and args[1] == "fetch":
+            # A real successful fetch records the tip to merge in FETCH_HEAD.
+            (Path(repo.path) / "FETCH_HEAD").write_bytes(f"{repo.head.target}\t\tmain\n".encode())
         return subprocess.CompletedProcess(args, 0, "", "")
 
     monkeypatch.setattr(operations.subprocess, "run", run)
@@ -107,7 +111,7 @@ def test_push_reloads_timeout_and_can_retry_after_timeout(
                 config = load_config(config_path)
                 config["push_timeout_seconds"] = timeout
                 save_config(config_path, config)
-            vm.push_changes()
+            vm.push_changes("origin")
             qtbot.waitUntil(lambda: not vm.is_busy(), timeout=5000)
             assert calls == [1800, 3600, 7200][:index + 1]
             assert errors == ([] if index == 0 else [

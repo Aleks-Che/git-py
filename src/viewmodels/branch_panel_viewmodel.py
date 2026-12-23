@@ -53,6 +53,7 @@ class BranchPanelViewModel(QObject):
         self._repo: RepositoryManager | None = None
         self._local_branches: list[BranchInfo] = []
         self._remote_branches: list[BranchInfo] = []
+        self._branch_tips: dict[str, str] = {}
         self._tags: list[TagInfo] = []
         self._stash_list: list[StashInfo] = []
         self._remotes: list[RemoteInfo] = []
@@ -65,6 +66,19 @@ class BranchPanelViewModel(QObject):
 
     def remote_branches(self) -> list[BranchInfo]:
         return list(self._remote_branches)
+
+    def branch_tips(self) -> dict[str, str]:
+        """Snapshot for comparison and filters, including equal local/remote tips."""
+        return self._branch_tips.copy()
+
+    @staticmethod
+    def _tips(branches: list[BranchInfo]) -> dict[str, str]:
+        return {
+            ("refs/remotes/" if branch.is_remote else "refs/heads/") + branch.name:
+            branch.target_sha
+            for branch in branches
+            if branch.target_sha and not (branch.is_remote and _short_name(branch.name) == "HEAD")
+        }
 
     def tags(self) -> list[TagInfo]:
         return list(self._tags)
@@ -99,6 +113,7 @@ class BranchPanelViewModel(QObject):
         synchronous behaviour for tests and callers that need it.
         """
         self._repo = manager
+        self._branch_tips = {}
         if refresh:
             self.refresh()
 
@@ -141,6 +156,7 @@ class BranchPanelViewModel(QObject):
         carries the failure message.
         """
         if self._repo is None or not self._repo.is_open:
+            self._branch_tips = {}
             self._local_branches = []
             self._remote_branches = []
             self._tags = []
@@ -151,6 +167,7 @@ class BranchPanelViewModel(QObject):
             return
         try:
             all_branches = self._repo.branches
+            self._branch_tips = self._tips(all_branches)
             local = [b for b in all_branches if not b.is_remote]
             remote = [b for b in all_branches if b.is_remote]
             self._local_branches = local
@@ -163,6 +180,7 @@ class BranchPanelViewModel(QObject):
             self._current_branch_name = self._head_shorthand()
         except GitError as exc:
             self.error_occurred.emit(str(exc))
+            self._branch_tips = {}
             self._local_branches = []
             self._remote_branches = []
             self._tags = []
@@ -190,6 +208,7 @@ class BranchPanelViewModel(QObject):
         remote = BranchPanelViewModel._suppress_same_name_remotes(local, remote)
         _, current = repo.head_info()
         return {
+            "branch_tips": BranchPanelViewModel._tips(all_branches),
             "local_branches": local,
             "remote_branches": remote,
             "tags": repo.tags,
@@ -200,6 +219,7 @@ class BranchPanelViewModel(QObject):
 
     def _apply_branch_data(self, data: dict) -> None:
         """Populate internal lists from a pre-computed snapshot dict."""
+        self._branch_tips = data["branch_tips"]
         self._local_branches = data["local_branches"]
         self._remote_branches = data["remote_branches"]
         self._tags = data["tags"]

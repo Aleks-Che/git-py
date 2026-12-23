@@ -1,7 +1,7 @@
 # AGENTS.md
 
 ## Project status and navigation
-- The implementation includes Core, ViewModels, the GUI, Git workflows, and regression tests. The stage checklist in `docs/IMPLEMENTATION_PLAN.md` marks stages 0–8 and 10 complete; stage 9 (configuration and theming) remains in progress. Older summary counts and test totals are historical.
+- The implementation includes Core, ViewModels, the GUI, Git workflows, and regression tests. The stage checklist in `docs/IMPLEMENTATION_PLAN.md` marks stages 0–10 complete. F14 completed stage 9 (configuration and theming). Older summary counts and test totals are historical.
 - Start with [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md) for the current file map, data flow, async/undo contracts, configuration, targeted checks, and known differences between older design notes and current code.
 - Progress is tracked in `docs/IMPLEMENTATION_PLAN.md`. Update the stage checklist there when starting/finishing a stage.
 

@@ -24,6 +24,7 @@ from src.core.models import (
 def _git(
     cwd: str, args: list[str], *, env: dict[str, str] | None = None,
     allowed: tuple[int, ...] = (0,), timeout: float = 60, output_limit: int | None = None,
+    input_data: bytes | None = None,
 ) -> bytes:
     environment = os.environ.copy()
     environment.update(env or {})
@@ -39,7 +40,7 @@ def _git(
             result = subprocess.run(
                 ["git", "--no-pager", "--no-optional-locks", "--literal-pathspecs", *args],
                 cwd=cwd, env=environment, stdout=output or subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=timeout, check=False,
+                timeout=timeout, check=False, input=input_data,
                 creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             if output is not None:

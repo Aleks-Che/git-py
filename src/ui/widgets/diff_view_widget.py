@@ -60,19 +60,20 @@ minimap of the diff:
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from enum import IntEnum
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QRect, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QCursor,
     QFont,
+    QFontDatabase,
     QKeySequence,
     QPainter,
     QShortcut,
     QTextCharFormat,
     QTextCursor,
-    QTextDocument,
 )
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -87,20 +88,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.core.diff_alignment import DiffAlignment, DiffCell, align_diff
 from src.core.diff_parser import DiffLineType, ParsedDiffLine, parse_diff_lines
+from src.ui.widgets.diff_selection import DiffSelectionMap
+from src.ui.widgets.split_diff_widget import SplitDiffWidget
+from src.utils.theme import DARK_THEME, Theme, contrast_text, current_theme, watch_theme
 
-# ── diff colour palette ───────────────────────────────────────────────
-ADDITION_BG = QColor(26, 64, 32)
-DELETION_BG = QColor(64, 32, 32)
-HUNK_BG = QColor(26, 48, 64)
-GUTTER_BG = QColor(21, 21, 21)
-GUTTER_FG = QColor(90, 90, 90)
-ADDITION_FG = QColor(172, 229, 172)
-DELETION_FG = QColor(229, 172, 172)
-HUNK_FG = QColor(140, 190, 210)
-LINE_STAGE_BG = QColor(63, 185, 80)
-LINE_UNSTAGE_BG = QColor(232, 104, 90)
-_LINE_ACTION_BUTTON_SIZE = 16
+# Compatibility names for the original dark palette. All live views use current_theme().
+ADDITION_BG = QColor(DARK_THEME.bg_added)
+DELETION_BG = QColor(DARK_THEME.bg_removed)
+ADDITION_INLINE_BG = QColor(DARK_THEME.bg_added_strong)
+DELETION_INLINE_BG = QColor(DARK_THEME.bg_removed_strong)
+HUNK_BG = QColor(DARK_THEME.bg_info)
+ADDITION_FG = QColor(DARK_THEME.diff_added_text)
+DELETION_FG = QColor(DARK_THEME.diff_removed_text)
 _LINE_ACTION_MARGIN = 4
 # ──────────────────────────────────────────────────────────────────────
 
@@ -134,32 +135,31 @@ _LOADING_DELAY_MS = 150
 # splits at any DPI scale, with no half-pixel offset to confuse the eye.
 _SCROLLBAR_WIDTH = 21
 
-# ── minimap-style scrollbar colours ───────────────────────────────────
-# Background paints alpha-blended so the bar looks semi-transparent
-# against the editor (the widget itself stays opaque — setting
-# ``WA_TranslucentBackground`` interferes with hit-testing).
-# Darker than the editor body so the marker colours pop and the
-# bar reads as a distinct rail rather than as a continuation of
-# the gutter background.
-_SCROLLBAR_BG = QColor(18, 18, 18, 200)
-# Divider is intentionally *dim* so it reads as a quiet boundary
-# rather than as content — a bright divider pulled either side
-# toward it visually, so we make it only slightly brighter than the
-# background and let the colour contrast of the two halves do the
-# real visual work.
-_SCROLLBAR_DIVIDER = QColor(90, 90, 90, 200)
-_SCROLLBAR_THUMB = QColor(220, 220, 220, 150)
-_SCROLLBAR_THUMB_BORDER = QColor(80, 80, 80, 200)
-_SCROLLBAR_DELETION = QColor(220, 70, 70, 230)
-_SCROLLBAR_ADDITION = QColor(70, 200, 110, 230)
 
-# Marker rectangles are drawn solid-filled rather than as thin
-# lines so adjacent markers in line-number order overlap into a
-# single visible block. The half-height is the radius around the
-# marker's centre position — a 16-px-tall rectangle (8 px each way)
-# comfortably spans the typical line-to-line gap on a long diff
-# while staying small enough not to merge two unrelated hunks.
-_SCROLLBAR_MARKER_HALF_HEIGHT = 8
+def _alpha(token: str, opacity: int) -> QColor:
+    colour = QColor(token)
+    colour.setAlpha(opacity)
+    return colour
+
+
+def _set_diff_font(editor: QPlainTextEdit, theme: Theme) -> None:
+    """Keep the editor document, Undo stack, cursor and scroll position intact."""
+    fixed = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+    if "Consolas" in QFontDatabase.families():
+        fixed = QFont("Consolas", 10)
+    if theme.diff_font_size:
+        fixed.setPointSize(theme.diff_font_size)
+    # Local QSS wins over the application font on Windows, even after a repolish.
+    sheet = (f'QPlainTextEdit {{ font-family: "{fixed.family()}"; '
+             f'font-size: {fixed.pointSize()}pt; }}')
+    if editor.styleSheet() == sheet:
+        return
+    vertical = editor.verticalScrollBar().value()
+    horizontal = editor.horizontalScrollBar().value()
+    editor.setFont(fixed)
+    editor.setStyleSheet(sheet)
+    editor.verticalScrollBar().setValue(vertical)
+    editor.horizontalScrollBar().setValue(horizontal)
 
 
 def _cluster_indices_to_blocks(
@@ -334,7 +334,9 @@ class _DiffScrollBar(QScrollBar):
         no fractional offsets to worry about at any DPI.
         """
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        # Adjacent deletion/addition rectangles share an edge. At fractional
+        # DPI antialiasing would tint the same physical row on both sides.
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         # Use the contents rect, not the widget rect — see the
         # docstring for why.
         rect = self.contentsRect()
@@ -342,7 +344,10 @@ class _DiffScrollBar(QScrollBar):
         # 1) Semi-transparent background. The widget itself is opaque
         # so mouse events still work — the visual cue is achieved by
         # using alpha-blended fills instead.
-        painter.fillRect(rect, _SCROLLBAR_BG)
+        theme = current_theme()
+        painter.fillRect(rect, _alpha(theme.bg_panel, 200))
+        removed = _alpha(theme.danger, 230)
+        added = _alpha(theme.success, 230)
 
         # 2) Two equal halves + a 1-px centre divider.
         half_w = rect.width() // 2
@@ -381,7 +386,7 @@ class _DiffScrollBar(QScrollBar):
             painter.fillRect(
                 left_rect.left(), y_start,
                 left_rect.width(), block_height,
-                _SCROLLBAR_DELETION,
+                removed,
             )
         for start, end in self._addition_blocks:
             y_start = int(usable_top + start * usable_height)
@@ -390,12 +395,12 @@ class _DiffScrollBar(QScrollBar):
             painter.fillRect(
                 right_rect.left(), y_start,
                 right_rect.width(), block_height,
-                _SCROLLBAR_ADDITION,
+                added,
             )
 
         # 4) Divider — exactly one column, dead-centre.
         painter.fillRect(
-            divider_x, rect.top(), 1, rect.height(), _SCROLLBAR_DIVIDER,
+            divider_x, rect.top(), 1, rect.height(), _alpha(theme.border, 200),
         )
 
         # 5) Thumb. Size is proportional to the visible fraction of
@@ -412,7 +417,7 @@ class _DiffScrollBar(QScrollBar):
         # bar; the border is decorative and not worth the artefact.
         thumb_rect = self._compute_thumb_rect(rect, pad)
         if not thumb_rect.isNull() and thumb_rect.isValid():
-            painter.fillRect(thumb_rect, _SCROLLBAR_THUMB)
+            painter.fillRect(thumb_rect, _alpha(theme.text, 90))
 
         painter.end()
 
@@ -481,7 +486,10 @@ class _LineNumberArea(QWidget):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
-        painter.fillRect(event.rect(), GUTTER_BG)
+        theme = current_theme()
+        painter.fillRect(event.rect(), QColor(theme.bg_panel))
+        painter.setFont(self._editor.font())
+        ink = QColor(theme.text_dim)
         block = self._editor.firstVisibleBlock()
         top = round(
             self._editor.blockBoundingGeometry(block)
@@ -502,7 +510,7 @@ class _LineNumberArea(QWidget):
                     else None
                 )
                 if line_number is not None:
-                    painter.setPen(GUTTER_FG)
+                    painter.setPen(ink)
                     painter.drawText(
                         action_width,
                         top,
@@ -514,16 +522,13 @@ class _LineNumberArea(QWidget):
                 if block_num == self._hovered_block:
                     action_rect = self._action_rect(top, fm.height())
                     mode = self._editor.line_action_mode()
-                    colour = (
-                        LINE_STAGE_BG
-                        if mode == DiffLineActionMode.STAGE
-                        else LINE_UNSTAGE_BG
-                    )
-                    symbol = "+" if mode == DiffLineActionMode.STAGE else "−"
+                    stage = mode == DiffLineActionMode.STAGE
                     painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(colour)
+                    fill = theme.success if stage else theme.danger
+                    painter.setBrush(QColor(fill))
                     painter.drawRoundedRect(action_rect, 3, 3)
-                    painter.setPen(Qt.GlobalColor.white)
+                    painter.setPen(QColor(contrast_text(fill)))
+                    symbol = "+" if stage else "−"
                     painter.drawText(action_rect, Qt.AlignmentFlag.AlignCenter, symbol)
             block = block.next()
             top = bottom
@@ -593,15 +598,9 @@ class _LineNumberArea(QWidget):
             block = block.next()
         return None
 
-    @staticmethod
-    def _action_rect(top: int, height: int) -> QRect:
-        y = top + max(0, (height - _LINE_ACTION_BUTTON_SIZE) // 2)
-        return QRect(
-            _LINE_ACTION_MARGIN,
-            y,
-            _LINE_ACTION_BUTTON_SIZE,
-            _LINE_ACTION_BUTTON_SIZE,
-        )
+    def _action_rect(self, top: int, height: int) -> QRect:
+        size = self._editor.fontMetrics().height()
+        return QRect(_LINE_ACTION_MARGIN, top + max(0, (height - size) // 2), size, size)
 
 
 class _DiffEditor(QPlainTextEdit):
@@ -613,13 +612,17 @@ class _DiffEditor(QPlainTextEdit):
         super().__init__(parent)
         self.setReadOnly(True)
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.setFont(QFont("Consolas", 10))
+        _set_diff_font(self, current_theme())
         self.setTabStopDistance(40)
         # Parallel to the editor's blocks: for each visible block we
         # remember its semantic type and (when applicable) the real
         # file line number, so the gutter can paint the file row
         # instead of a sequential index.
         self._line_info: list[ParsedDiffLine] = []
+        self._max_line_number = 0
+        self._cells: tuple[DiffCell, ...] = ()
+        self._highlight_range = (0, 0)
+        self._source_indices: tuple[int | None, ...] = ()
         self._line_action_mode: DiffLineActionMode | None = None
         self._line_number_area = _LineNumberArea(self)
         self.setMouseTracking(True)
@@ -630,8 +633,18 @@ class _DiffEditor(QPlainTextEdit):
         # through alpha-blended paints).
         self._diff_scrollbar = _DiffScrollBar(self)
         self.setVerticalScrollBar(self._diff_scrollbar)
+        self._diff_scrollbar.valueChanged.connect(self._highlight_viewport)
         self.blockCountChanged.connect(self._update_gutter_width)
         self.updateRequest.connect(self._update_line_number_area)
+        watch_theme(self._apply_theme)
+
+    def _apply_theme(self, theme: Theme) -> None:
+        _set_diff_font(self, theme)
+        self._update_gutter_width()
+        self._line_number_area.update()
+        self._diff_scrollbar.update()
+        self._highlight_range = (0, 0)
+        self._highlight_viewport()
 
     def gutter_width(self) -> int:
         """Width required to fit the longest line number we display.
@@ -641,11 +654,7 @@ class _DiffEditor(QPlainTextEdit):
         a 4-digit gutter.
         """
         max_block = max(self.blockCount(), 1)
-        max_line = max(
-            (info.line_number for info in self._line_info if info.line_number),
-            default=0,
-        )
-        digits = len(str(max(max_block, max_line)))
+        digits = len(str(max(max_block, self._max_line_number)))
         digits = max(1, digits)
         fm = self.fontMetrics()
         return (
@@ -656,7 +665,7 @@ class _DiffEditor(QPlainTextEdit):
     def action_gutter_width(self) -> int:
         if self._line_action_mode is None:
             return 0
-        return _LINE_ACTION_BUTTON_SIZE + _LINE_ACTION_MARGIN * 2
+        return self.fontMetrics().height() + _LINE_ACTION_MARGIN * 2
 
     def line_action_mode(self) -> DiffLineActionMode | None:
         return self._line_action_mode
@@ -680,9 +689,89 @@ class _DiffEditor(QPlainTextEdit):
         )
 
     def request_line_action(self, block_number: int) -> None:
-        if not self.is_actionable_block(block_number):
+        if not self.isEnabled() or not self.is_actionable_block(block_number):
             return
         self.line_action_requested.emit(self._line_info[block_number])
+
+    def source_index(self, block: int) -> int | None:
+        """Index in the parsed patch, independent of gaps and hidden headers."""
+        return self._source_indices[block] if 0 <= block < len(self._source_indices) else None
+
+    def set_cells(self, cells: tuple[DiffCell, ...]) -> None:
+        # Release cursors before replacing the document. Otherwise Qt adjusts
+        # the previous selections for each removed block during setPlainText.
+        self._cells = ()
+        self._highlight_range = (0, 0)
+        self.setExtraSelections([])
+        self._source_indices = tuple(cell.source_index for cell in cells)
+        self.set_line_info([cell.line for cell in cells])
+        self.setPlainText("\n".join(line.text for line in self._line_info))
+        self.update_diff_markers(self._line_info)
+        self._cells = cells
+        self._highlight_viewport()
+
+    def _highlight_viewport(self) -> None:
+        """Bound Qt formatting work while keeping the whole patch scrollable."""
+        count = len(self._cells)
+        if not count:
+            return
+        start, stop = self._highlight_range
+        # NoWrap gives one block per scroll step. Overscan both ways so
+        # wheel events and small adjustments reuse the same QTextCursors.
+        top = self.verticalScrollBar().value()
+        bottom = min(count, top + max(1, self.verticalScrollBar().pageStep()) + 2)
+        if start <= top and stop >= bottom:
+            return
+        start, stop = (0, count) if count <= 512 else (max(0, top - 64), min(count, bottom + 64))
+        self._highlight_range = start, stop
+        selections: list[ExtraSelection] = []
+        theme = current_theme()
+        colours = {
+            DiffLineType.ADDITION: (QColor(theme.bg_added), QColor(theme.diff_added_text),
+                                    QColor(theme.bg_added_strong)),
+            DiffLineType.DELETION: (QColor(theme.bg_removed), QColor(theme.diff_removed_text),
+                                    QColor(theme.bg_removed_strong)),
+            DiffLineType.HUNK: (QColor(theme.bg_info), QColor(theme.diff_info_text), None),
+        }
+        for number in range(start, stop):
+            cell = self._cells[number]
+            if cell.line.line_type not in colours:
+                continue
+            bg, fg, inline = colours[cell.line.line_type]
+            block = self.document().findBlockByNumber(number)
+            if not block.isValid():
+                continue
+            text = cell.line.text
+            # Paint disjoint ranges. Qt indexes a block in UTF-16 code units,
+            # while the alignment model uses Python Unicode code points.
+            fragments = [(a, b, inline) for a, b in cell.spans]
+            cursor = 0
+            for a, b in cell.spans:
+                if cursor < a:
+                    fragments.append((cursor, a, bg))
+                cursor = b
+            if cursor < len(text):
+                fragments.append((cursor, len(text), bg))
+            for a, b, colour in fragments:
+                selection = ExtraSelection()
+                position = block.position()
+                mark = QTextCursor(block)
+                if cell.spans:
+                    start = len(text[:a].encode("utf-16-le", "surrogatepass")) // 2
+                    stop = len(text[:b].encode("utf-16-le", "surrogatepass")) // 2
+                    mark.setPosition(position + start)
+                    mark.setPosition(position + stop, QTextCursor.MoveMode.KeepAnchor)
+                else:
+                    mark.movePosition(
+                        QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor,
+                    )
+                selection.cursor = mark
+                fmt = QTextCharFormat()
+                fmt.setBackground(colour)
+                fmt.setForeground(fg)
+                selection.format = fmt
+                selections.append(selection)
+        self.setExtraSelections(selections)
 
     def line_number_area_width(self) -> int:
         return self.gutter_width()
@@ -695,6 +784,7 @@ class _DiffEditor(QPlainTextEdit):
         :class:`ParsedDiffLine`.
         """
         self._line_info = list(line_info)
+        self._max_line_number = max((info.line_number or 0 for info in line_info), default=0)
         self._line_number_area.set_hovered_block(None)
         # Recompute gutter width now that the max line number may
         # have changed; ``blockCountChanged`` only fires when the
@@ -788,6 +878,7 @@ class _DiffEditor(QPlainTextEdit):
         self._line_number_area.setGeometry(
             cr.left(), cr.top(), self.gutter_width(), cr.height(),
         )
+        self._highlight_viewport()
 
 
 class DiffViewWidget(QWidget):
@@ -816,7 +907,12 @@ class DiffViewWidget(QWidget):
     """
 
     view_mode_changed = Signal(object)
+    split_changed = Signal(bool)
+    ignore_whitespace_changed = Signal(bool)
     line_action_requested = Signal(object)
+    stage_selection_requested = Signal(object)
+    unstage_selection_requested = Signal(object)
+    discard_selection_requested = Signal(object)
     edit_requested = Signal(bool)
     edit_exit_requested = Signal(object)
     save_requested = Signal()
@@ -831,11 +927,29 @@ class DiffViewWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._editor = _DiffEditor(self)
+        self._split = SplitDiffWidget(self)
+        self._split.hide()
+        self._split_enabled = False
+        self._ignore_whitespace = False
+        self._revision = False
+        self._revision_full = False
+        self._line_mode: DiffLineActionMode | None = None
+        self._actions_blocked = False
+        self._selection_mode: str | None = None
+        self._selection_reason = ""
+        self._selection_map: DiffSelectionMap | None = None
+        self._visible_lines: list[ParsedDiffLine] = []
+        self._alignment = DiffAlignment()
+        self._change_starts: tuple[int, ...] = ()
+        self._current_editor = self._editor
+        self._saved_selection = None
+        self._rendering = False
+        self._center_timer = QTimer(self)
+        self._center_timer.setSingleShot(True)
+        self._center_timer.timeout.connect(self._scroll_to_first_diff)
         self._editing = False
         self._file_editor = QPlainTextEdit(self)
-        self._file_editor.setFont(self._editor.font())
         self._file_editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self._file_editor.setStyleSheet(self._editor.styleSheet())
         self._file_editor.hide()
         self._file_editor.textChanged.connect(
             lambda: self.file_text_changed.emit(self._file_editor.toPlainText()),
@@ -846,7 +960,16 @@ class DiffViewWidget(QWidget):
         self._full_document_text: str = ""
         self._view_mode: DiffViewMode = DiffViewMode.CHANGES_ONLY
         self._editor.line_action_requested.connect(self.line_action_requested)
+        self._split.line_action_requested.connect(self.line_action_requested)
         self._build_toolbar()
+        for editor in (self._editor, self._split.left, self._split.right):
+            editor.viewport().installEventFilter(self)
+            editor.cursorPositionChanged.connect(
+                lambda active=editor: self._cursor_changed(active),
+            )
+            editor.selectionChanged.connect(
+                lambda active=editor: self._cursor_changed(active),
+            )
         self._save_shortcut = QShortcut(self)
         self._save_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._save_shortcut.setEnabled(False)
@@ -869,39 +992,41 @@ class DiffViewWidget(QWidget):
         loading_layout.addStretch()
         self._loading_panel.hide()
         self._layout_body()
+        self._apply_theme(current_theme())
+        watch_theme(self._apply_theme)
 
-    # ── layout ────────────────────────────────────────────────────
-
-    # ── stylesheet (active button is visually distinct) ──────────
-    #
-    # The default ``QPushButton`` checked-state rendering is so subtle
-    # on Windows that the user can't tell which mode is active. The
-    # stylesheet paints the *checked* button with the theme accent so
-    # the active mode is unmissable. Colours match :data:`DARK_THEME`
-    # (``bg_panel``, ``accent``/``accent_hover``/``accent_pressed``,
-    # ``text_on_accent``); the widget is theme-agnostic today so the
-    # literals are duplicated rather than threaded through the theme
-    # system.
-    _BUTTON_STYLESHEET = (
-        "QPushButton {"
-        " background-color: transparent;"
-        " color: #D4D4D4;"
-        " border: 1px solid #3F3F46;"
-        " border-radius: 3px;"
-        " padding: 4px 12px;"
-        " font-weight: 500;"
-        "}"
-        "QPushButton:hover { background-color: #2A2D2E; }"
-        "QPushButton:checked {"
-        " background-color: #007ACC;"
-        " color: #FFFFFF;"
-        " border-color: #007ACC;"
-        "}"
-        "QPushButton:checked:hover { background-color: #1F8AD2; }"
-        "QPushButton:pressed { background-color: #005A9E; }"
-        "QPushButton:focus { outline: none; }"
-        "QPushButton:disabled { color: #666666; border-color: #333333; }"
-    )
+    def _apply_theme(self, theme: Theme) -> None:
+        _set_diff_font(self._file_editor, theme)
+        sheet = f"""
+            QPushButton {{
+                background-color: transparent;
+                color: {theme.text};
+                border: 1px solid {theme.border};
+                border-radius: 3px;
+                padding: 4px 7px;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{ background-color: {theme.bg_hover}; }}
+            QPushButton:checked {{
+                background-color: {theme.accent};
+                color: {theme.text_on_accent};
+                border-color: {theme.accent};
+            }}
+            QPushButton:checked:hover {{ background-color: {theme.accent_hover}; }}
+            QPushButton:pressed {{ background-color: {theme.accent_pressed}; }}
+            QPushButton:focus {{ border-color: {theme.border_focus}; }}
+            QPushButton:disabled {{ color: {theme.text_disabled}; border-color: {theme.border}; }}
+        """
+        for toolbar in (self._mode_toolbar, self._review_toolbar, self._selection_toolbar):
+            for button in toolbar.findChildren(QPushButton):
+                style = sheet
+                if button in (self._prev_button, self._next_button):
+                    # Override the global minimum so the arrows stay compact.
+                    style += "QPushButton { min-width: 18px; padding: 3px 4px; }"
+                elif button is self._discard_selection_button:
+                    style += f"QPushButton:enabled {{ color: {theme.danger}; }}"
+                if button.styleSheet() != style:
+                    button.setStyleSheet(style)
 
     def _build_toolbar(self) -> None:
         """Create the two-mode toggle buttons that sit above the editor.
@@ -916,12 +1041,10 @@ class DiffViewWidget(QWidget):
         self._changes_button = QPushButton("Changes only", self)
         self._changes_button.setCheckable(True)
         self._changes_button.setChecked(True)
-        self._changes_button.setStyleSheet(self._BUTTON_STYLESHEET)
         self._changes_button.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._document_button = QPushButton("Full document", self)
         self._document_button.setCheckable(True)
-        self._document_button.setStyleSheet(self._BUTTON_STYLESHEET)
         self._document_button.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self._edit_button = QPushButton("Edit", self)
@@ -933,13 +1056,11 @@ class DiffViewWidget(QWidget):
         self._cancel_button = QPushButton("Cancel", self)
         self._cancel_button.clicked.connect(self.cancel_requested)
         for button in (self._edit_button, self._save_button, self._cancel_button):
-            button.setStyleSheet(self._BUTTON_STYLESHEET)
             button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.hide()
         self._save_button.setEnabled(False)
 
         self._history_button = QPushButton("History / Blame", self)
-        self._history_button.setStyleSheet(self._BUTTON_STYLESHEET)
         self._history_button.setEnabled(False)
         self._history_button.clicked.connect(self.history_requested)
 
@@ -949,10 +1070,14 @@ class DiffViewWidget(QWidget):
         group_row.addStretch(1)
         group_row.addWidget(self._changes_button)
         group_row.addWidget(self._document_button)
-        group_row.addWidget(self._edit_button)
-        group_row.addWidget(self._save_button)
-        group_row.addWidget(self._cancel_button)
-        group_row.addWidget(self._history_button)
+        self._toolbar = QWidget(self)
+        actions = QHBoxLayout(self._toolbar)
+        actions.setSpacing(4)
+        actions.setContentsMargins(0, _TOOLBAR_VERTICAL_MARGIN, 0, _TOOLBAR_VERTICAL_MARGIN)
+        for button in (self._edit_button, self._save_button, self._cancel_button,
+                       self._history_button):
+            actions.addWidget(button)
+        group_row.addWidget(self._toolbar)
         group_row.addStretch(1)
 
         self._mode_group = QButtonGroup(self)
@@ -961,15 +1086,71 @@ class DiffViewWidget(QWidget):
         self._mode_group.addButton(self._document_button, int(DiffViewMode.FULL_DOCUMENT))
         self._mode_group.idClicked.connect(self._on_mode_button_clicked)
 
-        self._toolbar = QWidget(self)
-        toolbar_layout = QHBoxLayout(self._toolbar)
-        # Equal top and bottom margin so the buttons sit visually
-        # centred between the widget's top edge and the editor body
-        # below — without the top margin the buttons hug the upper
-        # edge while a chunk of empty space separates them from the
-        # editor.
-        toolbar_layout.setContentsMargins(0, _TOOLBAR_VERTICAL_MARGIN, 0, _TOOLBAR_VERTICAL_MARGIN)
-        toolbar_layout.addLayout(group_row)
+        self._mode_toolbar = QWidget(self)
+        self._mode_toolbar.setLayout(group_row)
+        self._review_toolbar = QWidget(self)
+        controls = QHBoxLayout(self._review_toolbar)
+        controls.setContentsMargins(0, 3, 0, 4)
+        controls.setSpacing(4)
+        controls.addStretch()
+
+        def button(label: str, tooltip: str, *, toggle: bool = True) -> QPushButton:
+            control = QPushButton(label)
+            control.setAutoDefault(False)
+            control.setCursor(Qt.CursorShape.PointingHandCursor)
+            control.setCheckable(toggle)
+            control.setToolTip(tooltip)
+            control.setAccessibleName(tooltip)
+            controls.addWidget(control)
+            return control
+
+        self._unified_button = button("Unified", "Show changes in one column")
+        self._split_button = button("Split", "Compare before and after side by side")
+        self._layout_group = QButtonGroup(self)
+        self._layout_group.addButton(self._unified_button)
+        self._layout_group.addButton(self._split_button)
+        self._unified_button.setChecked(True)
+        self._unified_button.clicked.connect(lambda: self.set_split_enabled(False))
+        self._split_button.clicked.connect(lambda: self.set_split_enabled(True))
+        self._whitespace_button = button(
+            "Ignore spaces", "Ignore whitespace during review. Line actions are disabled.",
+        )
+        self._whitespace_button.clicked.connect(self.set_ignore_whitespace)
+        self._prev_button = button("↑", "Previous change", toggle=False)
+        self._change_label = QLabel("0 / 0")
+        controls.addWidget(self._change_label)
+        self._next_button = button("↓", "Next change", toggle=False)
+        for arrow in (self._prev_button, self._next_button):
+            arrow.setFixedWidth(28)
+        self._prev_button.clicked.connect(self.previous_change)
+        self._next_button.clicked.connect(self.next_change)
+        controls.addStretch()
+        self._notice = QLabel()
+        self._notice.setTextFormat(Qt.TextFormat.PlainText)
+        self._notice.setWordWrap(True)
+        self._notice.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._notice.hide()
+        self._prev_button.setEnabled(False)
+        self._next_button.setEnabled(False)
+        self._selection_toolbar = QWidget(self)
+        self._selection_toolbar.hide()
+        selection = QHBoxLayout(self._selection_toolbar)
+        selection.setContentsMargins(5, 4, 5, 4)
+        selection.setSpacing(6)
+        self._selection_scope = QLabel()
+        self._selection_scope.setTextFormat(Qt.TextFormat.PlainText)
+        self._selection_scope.setWordWrap(True)
+        selection.addWidget(self._selection_scope, 1)
+        self._selection_button = QPushButton()
+        self._discard_selection_button = QPushButton()
+        for control in (self._selection_button, self._discard_selection_button):
+            control.setAutoDefault(False)
+            control.setCursor(Qt.CursorShape.PointingHandCursor)
+            selection.addWidget(control)
+        self._selection_button.setObjectName("applyDiffSelection")
+        self._discard_selection_button.setObjectName("discardDiffSelection")
+        self._selection_button.clicked.connect(self._apply_selection)
+        self._discard_selection_button.clicked.connect(lambda: self._apply_selection(discard=True))
 
     def _layout_body(self) -> None:
         """Stack the toolbar on top of the editor and stretch the editor.
@@ -980,10 +1161,14 @@ class DiffViewWidget(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-        root.addWidget(self._toolbar)
+        root.addWidget(self._mode_toolbar)
+        root.addWidget(self._review_toolbar)
+        root.addWidget(self._notice)
         root.addWidget(self._loading_panel)
         root.addWidget(self._editor, 1)
+        root.addWidget(self._split, 1)
         root.addWidget(self._file_editor, 1)
+        root.addWidget(self._selection_toolbar)
         # The toolbar should not stretch — its preferred height is
         # the row's natural height — so the editor absorbs the rest.
         self._toolbar.setSizePolicy(
@@ -993,8 +1178,44 @@ class DiffViewWidget(QWidget):
 
     # ── public API ────────────────────────────────────────────────
 
+    def show_revision_patch(self, text: str, full_document: str | None = None) -> None:
+        """A read-only revision diff can consist entirely of rename/mode/binary headers."""
+        previous = self._changes_only_text
+        self._revision = True
+        self._revision_full = full_document is not None
+        self._line_mode = None
+        self._selection_mode = None
+        self._selection_reason = ""
+        self._toolbar.hide()
+        self._mode_toolbar.setVisible(self._revision_full)
+        self._changes_only_text = text
+        self._full_document_text = full_document or ""
+        self._render(preserve=bool(text and previous == text))
+
+    def split_enabled(self) -> bool:
+        return self._split_enabled
+
+    def set_split_enabled(self, enabled: bool) -> None:
+        if self._split_enabled == enabled:
+            return
+        self._split_enabled = enabled
+        (self._split_button if enabled else self._unified_button).setChecked(True)
+        self._render(preserve=True)
+        self.split_changed.emit(enabled)
+
+    def ignore_whitespace(self) -> bool:
+        return self._ignore_whitespace
+
+    def set_ignore_whitespace(self, enabled: bool) -> None:
+        if self._ignore_whitespace == enabled:
+            return
+        self._ignore_whitespace = enabled
+        self._whitespace_button.setChecked(enabled)
+        self._render(preserve=True)
+        self.ignore_whitespace_changed.emit(enabled)
+
     def set_edit_available(self, available: bool) -> None:
-        self._edit_button.setVisible(available)
+        self._edit_button.setVisible(available and not self._revision)
 
     def set_history_available(self, available: bool) -> None:
         self._history_button.setEnabled(available)
@@ -1007,8 +1228,11 @@ class DiffViewWidget(QWidget):
         self._file_editor.setPlainText(text)
 
     def set_edit_state(self, active: bool, dirty: bool, loading: bool, blocked: bool) -> None:
+        if self._revision:
+            return
         entering = active and not self._editing
         self._editing = active
+        self._actions_blocked = blocked
         self._edit_button.setChecked(active)
         self._edit_button.setEnabled(not blocked)
         self._save_button.setVisible(active)
@@ -1018,7 +1242,10 @@ class DiffViewWidget(QWidget):
         self._file_editor.setVisible(active)
         self._file_editor.setReadOnly(loading or blocked)
         self._loading_label.setText("Loading file…" if active else "Loading diff…")
-        self._editor.setVisible(not active)
+        self._editor.setVisible(not active and not self._split_enabled)
+        self._split.setVisible(not active and self._split_enabled)
+        self._review_toolbar.setVisible(not active)
+        self._update_controls()
         self._mode_group.setExclusive(False)
         self._changes_button.setChecked(not active and self._view_mode == DiffViewMode.CHANGES_ONLY)
         self._document_button.setChecked(
@@ -1052,12 +1279,19 @@ class DiffViewWidget(QWidget):
             return
         self._loading = loading
         self._editor.setEnabled(not loading)
+        self._split.setEnabled(not loading)
+        self._update_controls()
         if loading:
             self._editor.setPlaceholderText("")
+            self._split.left.setPlaceholderText("")
+            self._split.right.setPlaceholderText("")
             self._loading_timer.start()
         else:
             self._loading_timer.stop()
             self._loading_panel.hide()
+
+    def is_loading(self) -> bool:
+        return self._loading
 
     def _show_loading(self) -> None:
         if self._loading:
@@ -1073,13 +1307,8 @@ class DiffViewWidget(QWidget):
         (toggling shows identical content) without forcing every
         caller to learn the new pair API.
         """
-        self._changes_only_text = text
-        # If no full-document variant was supplied yet, mirror the
-        # changes-only text so the toolbar doesn't render an empty
-        # editor when the user switches modes.
-        if not self._full_document_text:
-            self._full_document_text = text
-        self._render()
+        # A previous file's expanded text must not survive a new selection.
+        self.set_diff_pair(text, text)
 
     def set_full_document_diff(self, text: str) -> None:
         """Set the *full-document* variant of the diff.
@@ -1091,7 +1320,7 @@ class DiffViewWidget(QWidget):
         to *Changes only* will clear the view.
         """
         self._full_document_text = text
-        self._render()
+        self._render(preserve=True)
 
     def set_diff_pair(self, changes_only_text: str, full_document_text: str) -> None:
         """Replace both variants of the diff at once and re-render.
@@ -1101,17 +1330,38 @@ class DiffViewWidget(QWidget):
         small ``context_lines``, one with a very large one) — toggling
         modes then has no recompute cost.
         """
+        preserve = bool(changes_only_text and self._changes_only_text == changes_only_text)
         self._changes_only_text = changes_only_text
         self._full_document_text = full_document_text
-        self._render()
+        self._render(preserve=preserve)
 
     def line_action_mode(self) -> DiffLineActionMode | None:
-        """Return the current per-line staging action, if enabled."""
-        return self._editor.line_action_mode()
+        """Report the selected side even while its actions are temporarily loading."""
+        if self._ignore_whitespace or self._revision or self._editing:
+            return None
+        return self._line_mode
 
     def set_line_action_mode(self, mode: DiffLineActionMode | None) -> None:
         """Show a stage or unstage control beside changed rows."""
-        self._editor.set_line_action_mode(mode)
+        self._line_mode = mode
+        self._selection_mode = mode.name.lower() if mode is not None else None
+        self._selection_reason = ""
+        self._update_controls()
+
+    def set_selection_action_mode(self, mode: str | None, reason: str = "") -> None:
+        """Override selection availability without changing the existing line gutter."""
+        if mode not in (None, "stage", "unstage"):
+            raise ValueError("Expected stage, unstage or None")
+        self._selection_mode = mode
+        self._selection_reason = reason if mode is None else ""
+        self._update_controls()
+
+    def selection_action_mode(self) -> str | None:
+        if self._loading or self._actions_blocked or self._ignore_whitespace:
+            return None
+        if self._revision or self._editing:
+            return None
+        return self._selection_mode
 
     def view_mode(self) -> DiffViewMode:
         """Return the currently active :class:`DiffViewMode`."""
@@ -1151,21 +1401,29 @@ class DiffViewWidget(QWidget):
             btn = self._mode_group.button(int(candidate))
             if btn is not None:
                 btn.setChecked(candidate == mode)
-        self._render()
+        self._render(preserve=True)
         self.view_mode_changed.emit(mode)
 
     def clear(self) -> None:
         """Remove all content, highlights, and cached diff text."""
         self.set_loading(False)
-        self._editor.clear()
-        self._editor.setPlaceholderText("")
-        self._editor.set_line_info([])
-        self._editor.setExtraSelections([])
-        self._editor._diff_scrollbar.set_diff_blocks([], [])
+        self._center_timer.stop()
+        self._alignment = DiffAlignment()
+        self._visible_lines = []
+        self._selection_map = None
+        self._selection_reason = ""
+        self._saved_selection = None
+        self._change_starts = ()
+        for editor in (self._editor, self._split.left, self._split.right):
+            editor.set_cells(())
+            editor.setPlaceholderText("")
         self._changes_only_text = ""
         self._full_document_text = ""
+        self._update_controls()
 
     def toPlainText(self) -> str:  # noqa: N802
+        if self._split_enabled:
+            return "\n".join(cell.line.text for cell in self._alignment.unified)
         return self._editor.toPlainText()
 
     def isVisible(self) -> bool:  # noqa: N802
@@ -1200,160 +1458,388 @@ class DiffViewWidget(QWidget):
             return
         self.set_view_mode(mode)
 
-    def _render(self) -> None:
-        """Paint the editor with whichever variant matches the active mode.
-
-        Both variants are parsed (cheap — same string may be re-parsed
-        on toggle) and the file-level headers are dropped before the
-        document is rebuilt. Highlighting is applied last so the
-        gutter widths line up with the line-info array.
-
-        After painting the editor pushes the deletion/addition
-        positions to the custom scrollbar's minimap. In *Full
-        document* mode the view also scrolls to the first diff line
-        so the user immediately sees the change when they switch
-        modes on a long file.
-        """
-        if self._view_mode == DiffViewMode.CHANGES_ONLY:
-            text = self._changes_only_text
-        else:
-            text = self._full_document_text or self._changes_only_text
-        # A completed read can legitimately be empty (for example, Git's
-        # LF/CRLF normalization). Keep the explanation outside the document
-        # so it cannot be copied or treated as a stageable diff line.
-        self._editor.setPlaceholderText(
+    def _render(self, *, preserve: bool = False) -> None:
+        """Switch display projections without ever deriving a patch from visible text."""
+        self._center_timer.stop()
+        selection = self._selection() if preserve else None
+        text = self._changes_only_text
+        if self._view_mode == DiffViewMode.FULL_DOCUMENT:
+            text = self._full_document_text or text
+        placeholder = (
             "No diff to display.\n"
             "Changes limited to line endings (LF/CRLF) may be ignored by Git."
             if not text and not self._loading else ""
         )
-        # Cap the rendered line count — see ``_MAX_RENDERED_DIFF_LINES``.
-        # The stored text stays complete; only the document shown in the
-        # editor is truncated. The banner line has no diff prefix, so it
-        # parses as neutral context and renders unhighlighted.
-        truncated_chars = len(text) > _MAX_RENDERED_DIFF_CHARS
-        if truncated_chars:
-            # Keep whole rows: partial text must never become a staging action.
-            prefix = text[:_MAX_RENDERED_DIFF_CHARS]
-            text = prefix.rsplit("\n", 1)[0] if "\n" in prefix else ""
-        lines = text.split("\n", _MAX_RENDERED_DIFF_LINES + 1)
-        if len(lines) > _MAX_RENDERED_DIFF_LINES:
-            total = text.count("\n") + 1
-            lines = lines[:_MAX_RENDERED_DIFF_LINES]
-            lines.append(
-                f"… diff truncated — showing {_MAX_RENDERED_DIFF_LINES} "
-                f"of {total} lines (file too large)",
+        self._selection_map = None
+        self._visible_lines = _display_lines(text)
+        self._alignment = align_diff(
+            self._visible_lines, ignore_whitespace=self._ignore_whitespace,
+            keep_headers=self._revision,
+        )
+        self._change_starts = self._alignment.change_starts(self._split_enabled)
+        self._rendering = True
+        try:
+            self._editor.setVisible(not self._editing and not self._split_enabled)
+            self._split.setVisible(not self._editing and self._split_enabled)
+            for editor in (self._editor, self._split.left, self._split.right):
+                editor.setPlaceholderText(placeholder)
+            if self._split_enabled:
+                if self._editor._line_info:
+                    self._editor.set_cells(())
+                self._split.set_alignment(self._alignment)
+                self._current_editor = self._split.right
+            else:
+                if self._split.left._line_info:
+                    self._split.set_alignment(DiffAlignment())
+                self._editor.set_cells(self._alignment.unified)
+                self._current_editor = self._editor
+            restored = selection is not None and self._restore_selection(selection)
+            self._saved_selection = selection if restored else None
+        finally:
+            self._rendering = False
+        self._update_controls()
+        if not restored and self._view_mode == DiffViewMode.FULL_DOCUMENT:
+            self._center_timer.start(0)
+
+    def _selection(self):
+        if self._saved_selection:
+            return self._saved_selection
+        editor = self._current_editor
+        cursor = editor.textCursor()
+        if not cursor.position() and not cursor.hasSelection():
+            if not editor.verticalScrollBar().value():
+                return None
+            cursor = QTextCursor(editor.firstVisibleBlock())
+
+        def endpoint(pos):
+            block = editor.document().findBlock(pos)
+            if cursor.hasSelection() and editor.source_index(block.blockNumber()) is None:
+                # A split gap has no counterpart in Unified and identical gaps
+                # can occur in multiple hunks. Anchor inside the selected side.
+                forward = pos == cursor.selectionStart()
+                while block.isValid() and editor.source_index(block.blockNumber()) is None:
+                    block = block.next() if forward else block.previous()
+                if not block.isValid():
+                    return None
+                pos = block.position() + (0 if forward else block.length() - 1)
+                if not cursor.selectionStart() <= pos <= cursor.selectionEnd():
+                    return None
+            index = block.blockNumber()
+            if 0 <= index < len(editor._line_info):
+                return editor._line_info[index], pos - block.position()
+            return None
+
+        start = endpoint(cursor.anchor())
+        end = endpoint(cursor.position())
+        if start and end:
+            return start, end, editor is self._split.left, editor is self._editor
+        return None
+
+    def _restore_selection(self, selection) -> bool:
+        """Map by file coordinates so expansion of hunk context cannot shift a selection."""
+        (anchor, a), (focus, b), was_left, was_unified = selection
+        editor = self._editor
+        if self._split_enabled:
+            on_left = focus.line_type == DiffLineType.DELETION or (
+                was_left and focus.line_type != DiffLineType.ADDITION
             )
-        if truncated_chars:
-            lines.append("… diff truncated — file too large")
-        text = "\n".join(lines)
-        parsed = parse_diff_lines(text)
-        # Drop file-level headers — they're noise in a per-file view.
-        # Hunk markers, additions, deletions, context, and the
-        # ``\\ No newline at end of file`` marker all stay.
-        kept = [p for p in parsed if p.line_type != DiffLineType.HEADER]
-        # Minified files can contain megabytes on one line. A neutral row
-        # preserves subsequent line numbers without exposing a partial patch.
-        for index, line in enumerate(kept):
-            if len(line.text) > _MAX_RENDERED_LINE_CHARS:
-                kept[index] = ParsedDiffLine(
-                    text="… diff truncated — line too long to display",
-                    line_type=DiffLineType.CONTEXT,
-                    line_number=None,
+            editor = self._split.left if on_left else self._split.right
+
+        def locate(pane, line, column):
+            fallback = None
+            for i, item in enumerate(pane._line_info):
+                if item == line:
+                    fallback = i
+                    break
+                if item.line_type == line.line_type and item.text == line.text:
+                    if (item.line_number == line.line_number and item.line_number is not None
+                            or item.old_line_number is not None
+                            and item.old_line_number == line.old_line_number
+                            and item.new_line_number == line.new_line_number):
+                        fallback = i
+                elif self._ignore_whitespace and item.line_type == DiffLineType.CONTEXT:
+                    if ((line.line_type == DiffLineType.DELETION
+                         and line.old_line_number == item.old_line_number)
+                            or (line.line_type == DiffLineType.ADDITION
+                                and line.new_line_number == item.new_line_number)):
+                        fallback = i
+            if fallback is None:
+                return None
+            block = pane.document().findBlockByNumber(fallback)
+            return block.position() + min(column, block.length() - 1)
+
+        start = locate(editor, anchor, a)
+        end = locate(editor, focus, b)
+        if end is None:
+            return False
+        if self._split_enabled and was_unified and anchor != focus:
+            peer = self._split.right if editor is self._split.left else self._split.left
+            first = editor if start is not None else peer
+            first_pos = start if start is not None else locate(peer, anchor, a)
+            if first_pos is not None:
+                src_a = first.source_index(first.document().findBlock(first_pos).blockNumber())
+                src_b = editor.source_index(editor.document().findBlock(end).blockNumber())
+                if src_a is not None and src_b is not None and src_a != src_b:
+                    for pane in (peer, editor):
+                        self._select_source_range(pane, src_a, a, src_b, b)
+                    editor.centerCursor()
+                    self._current_editor = editor
+                    return True
+        cursor = editor.textCursor()
+        cursor.setPosition(start if start is not None else end)
+        cursor.setPosition(end, QTextCursor.MoveMode.KeepAnchor)
+        editor.setTextCursor(cursor)
+        editor.centerCursor()
+        self._current_editor = editor
+        return True
+
+    @staticmethod
+    def _select_source_range(pane: _DiffEditor, src_a: int, a: int, src_b: int, b: int) -> None:
+        """A unified selection can start on a deletion and finish on an addition."""
+        reverse = src_b < src_a
+        if reverse:
+            src_a, src_b, a, b = src_b, src_a, b, a
+        blocks = [
+            i for i, source in enumerate(pane._source_indices)
+            if source is not None and src_a <= source <= src_b
+        ]
+        if not blocks:
+            return
+        first = pane.document().findBlockByNumber(blocks[0])
+        last = pane.document().findBlockByNumber(blocks[-1])
+        first_column = a if pane.source_index(blocks[0]) == src_a else 0
+        last_column = b if pane.source_index(blocks[-1]) == src_b else last.length() - 1
+        start = first.position() + min(first_column, first.length() - 1)
+        stop = last.position() + min(last_column, last.length() - 1)
+        cursor = pane.textCursor()
+        cursor.setPosition(stop if reverse else start)
+        cursor.setPosition(start if reverse else stop, QTextCursor.MoveMode.KeepAnchor)
+        pane.setTextCursor(cursor)
+
+    def _update_controls(self) -> None:
+        mode = None if self._loading or self._actions_blocked else self.line_action_mode()
+        self._editor.set_line_action_mode(None if self._split_enabled else mode)
+        self._split.set_line_action_mode(mode if self._split_enabled else None)
+        messages = []
+        if (self._revision_full and self._changes_only_text and not self._full_document_text
+                and self._view_mode == DiffViewMode.FULL_DOCUMENT and not self._loading):
+            messages.append("Full document unavailable · showing changes only")
+        if self._ignore_whitespace and self._changes_only_text:
+            if self._alignment.ignored:
+                count = self._alignment.ignored
+                messages.append(f"{count} whitespace-only change{'s' if count > 1 else ''} hidden")
+            if self._line_mode is not None or self._selection_mode:
+                messages.append("Stage, unstage and discard disabled")
+        if self._selection_reason and not self._revision and not self._loading:
+            messages.append(self._selection_reason)
+        self._notice.setText(" · ".join(messages))
+        self._notice.setVisible(bool(messages) and not self._editing)
+        self._update_navigation()
+
+    def _cursor_changed(self, editor: _DiffEditor) -> None:
+        if self._rendering:
+            return
+        self._center_timer.stop()
+        if self._split_enabled and editor is not self._editor:
+            peer = self._split.right if editor is self._split.left else self._split.left
+            cursor = peer.textCursor()
+            if cursor.hasSelection():
+                with QSignalBlocker(peer):
+                    cursor.clearSelection()
+                    peer.setTextCursor(cursor)
+        self._current_editor = editor
+        self._saved_selection = None
+        self._update_navigation()
+
+    def _update_navigation(self) -> None:
+        block = self._current_editor.textCursor().blockNumber()
+        current = bisect_right(self._change_starts, block)
+        self._change_label.setText(f"{current} / {len(self._change_starts)}")
+        enabled = bool(self._change_starts and not self._loading and not self._editing)
+        self._prev_button.setEnabled(enabled)
+        self._next_button.setEnabled(enabled)
+        self._update_selection_actions()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802 - Qt override
+        # Clicking an already positioned cursor in the other column need not
+        # emit cursorPositionChanged. Never leave the previous side armed.
+        if event.type() == QEvent.Type.MouseButtonPress and self._split_enabled:
+            for editor in (self._split.left, self._split.right):
+                if watched is editor.viewport() and editor is not self._current_editor:
+                    self._cursor_changed(editor)
+                    break
+        return super().eventFilter(watched, event)
+
+    def _selection_projection(self) -> DiffSelectionMap:
+        if self._selection_map is None:
+            compact = self._visible_lines
+            if self._view_mode == DiffViewMode.FULL_DOCUMENT and self._full_document_text:
+                compact = _display_lines(self._changes_only_text)
+            self._selection_map = DiffSelectionMap(compact, self._visible_lines)
+        return self._selection_map
+
+    def _selected_editors(self) -> tuple[_DiffEditor, ...]:
+        if self._split_enabled and self._saved_selection and self._saved_selection[3]:
+            # A selection made in unified mode may have been projected onto both panes.
+            return self._split.left, self._split.right
+        return (self._current_editor,)
+
+    def _has_selection(self) -> bool:
+        return any(e.textCursor().hasSelection() for e in self._selected_editors())
+
+    def selected_lines(self) -> tuple[ParsedDiffLine, ...]:
+        """Return changed lines only, in the original compact patch order."""
+        if self.selection_action_mode() is None or not self._visible_lines:
+            return ()
+        side = None
+        if not self._split_enabled and self._saved_selection and not self._saved_selection[3]:
+            # Expanding a one-sided range into a unified editor must not include
+            # its interleaved counterpart lines.
+            side = DiffLineType.DELETION if self._saved_selection[2] else DiffLineType.ADDITION
+        sources = set()
+        for editor in self._selected_editors():
+            cursor = editor.textCursor()
+            if not cursor.hasSelection():
+                continue
+            doc = editor.document()
+            start = doc.findBlock(cursor.selectionStart()).blockNumber()
+            # Selection ends are exclusive, particularly a drag to column zero.
+            stop = doc.findBlock(cursor.selectionEnd() - 1).blockNumber() + 1
+            sources.update(i for i in editor._source_indices[start:stop] if i is not None)
+        return self._selection_projection().selected(sources, side)
+
+    def _current_hunk(self) -> int | None:
+        if not self._visible_lines or self.selection_action_mode() is None:
+            return None
+        editor = self._current_editor
+        row = editor.textCursor().blockNumber()
+        source = editor.source_index(row)
+        if source is None and self._split_enabled:
+            peer = self._split.right if editor is self._split.left else self._split.left
+            source = peer.source_index(row)
+        if source is None:
+            return None
+        return self._selection_projection().hunk_at.get(source)
+
+    def current_hunk_lines(self) -> tuple[ParsedDiffLine, ...]:
+        """A hunk always covers both sides and is unavailable if any change is hidden."""
+        current = self._current_hunk()
+        return () if current is None else self._selection_projection().hunks[current]
+
+    def _update_selection_actions(self) -> None:
+        mode = self.selection_action_mode()
+        enabled = bool(mode and self._visible_lines)
+        self._selection_toolbar.setVisible(enabled)
+        if not enabled:
+            self._selection_button.setEnabled(False)
+            self._discard_selection_button.setEnabled(False)
+            return
+        selected = self._has_selection()
+        target = "selection" if selected else "hunk"
+        lines = self.selected_lines() if selected else self.current_hunk_lines()
+        count = len(lines)
+        number = None
+        if selected:
+            origins = {line.line_type for line in lines}
+            side = ""
+            if self._split_enabled and origins:
+                side = "Both sides" if len(origins) == 2 else (
+                    "Before" if DiffLineType.DELETION in origins else "After"
                 )
-        self._editor.set_line_info(kept)
-        self._editor.setPlainText("\n".join(p.text for p in kept))
-        self._apply_highlighting(kept)
-        self._editor.update_diff_markers(kept)
-        if self._view_mode == DiffViewMode.FULL_DOCUMENT:
-            self._scroll_to_first_diff()
+            description = side or "Selected"
+            hint = "Select changed lines. Context and alignment gaps are skipped."
+        else:
+            number = self._current_hunk()
+            total = len(self._selection_projection().hunks)
+            description = f"Hunk {number + 1}/{total}" if number is not None else "No hunk"
+            hint = "A hunk includes both sides. Drag to select individual changed lines."
+        if lines:
+            description += f" · {count} line{'s' if count > 1 else ''}"
+        elif selected:
+            description = "No complete changes selected"
+        elif number is not None:
+            description = "Hunk incomplete or empty"
+        else:
+            description = "Click a changed line"
+        self._selection_scope.setText(description)
+        self._selection_scope.setToolTip(hint)
+        self._selection_button.setText(f"{mode.title()} {target}")
+        self._selection_button.setToolTip(hint)
+        self._selection_button.setEnabled(bool(lines))
+        self._discard_selection_button.setText(f"Discard {target}…")
+        self._discard_selection_button.setVisible(mode == "stage")
+        self._discard_selection_button.setEnabled(bool(lines) and mode == "stage")
+        self._discard_selection_button.setToolTip(
+            "Review the selected worktree changes before discarding them.",
+        )
+
+    def _apply_selection(self, *, discard: bool = False) -> None:
+        mode = self.selection_action_mode()
+        if mode is None or self._rendering or not self.isEnabled():
+            return
+        lines = self.selected_lines() if self._has_selection() else self.current_hunk_lines()
+        if not lines:
+            return
+        if discard:
+            if mode == "stage":
+                self.discard_selection_requested.emit(lines)
+        elif mode == "stage":
+            self.stage_selection_requested.emit(lines)
+        else:
+            self.unstage_selection_requested.emit(lines)
+
+    def previous_change(self) -> None:
+        block = self._current_editor.textCursor().blockNumber()
+        current = bisect_right(self._change_starts, block)
+        self._go_to_change(current - 2 if current else -1)
+
+    def next_change(self) -> None:
+        block = self._current_editor.textCursor().blockNumber()
+        self._go_to_change(bisect_right(self._change_starts, block))
 
     def _scroll_to_first_diff(self) -> None:
-        """Place the first deletion or addition in the centre of the view.
+        self._go_to_change(0)
 
-        Only invoked in :attr:`DiffViewMode.FULL_DOCUMENT` mode where
-        the whole file is rendered and the first change may be far
-        down the document; without this the user sees the file head
-        and has to scroll past hundreds of unchanged lines to find
-        the diff.
-
-        The cursor is reset (not extended) so any previous selection
-        is collapsed cleanly. We schedule the actual ``centerCursor``
-        via a zero-delay :class:`QTimer` so the layout engine has a
-        chance to compute the new ``maximum()`` and block heights
-        before we ask the editor to scroll.
-        """
-        line_info = self._editor._line_info
-        target_idx: int | None = None
-        for idx, info in enumerate(line_info):
-            if info.line_type in (DiffLineType.ADDITION, DiffLineType.DELETION):
-                target_idx = idx
-                break
-        if target_idx is None:
+    def _go_to_change(self, number: int) -> None:
+        if not self._change_starts or self._editing:
             return
-        block = self._editor.document().findBlockByLineNumber(target_idx)
-        if not block.isValid():
-            return
+        row = self._change_starts[number % len(self._change_starts)]
+        editor = self._editor
+        if self._split_enabled:
+            pair = self._alignment.rows[row]
+            editor = self._split.right if pair.right.changed else self._split.left
+        block = editor.document().findBlockByNumber(row)
+        if block.isValid():
+            self._current_editor = editor
+            self._saved_selection = None
+            editor.setTextCursor(QTextCursor(block))
+            editor.centerCursor()
+            self._update_navigation()
 
-        # Re-derive the cursor inside the singleShot callback instead of
-        # capturing it in the closure — the document may have changed
-        # between scheduling and firing (R2.6 / M23).
-        def _do_scroll() -> None:
-            doc = self._editor.document()
-            block_now = doc.findBlockByLineNumber(target_idx)
-            if not block_now.isValid():
-                return
-            cursor = QTextCursor(block_now)
-            self._editor.setTextCursor(cursor)
-            self._editor.centerCursor()
 
-        QTimer.singleShot(0, _do_scroll)
-
-    # ── highlighting ──────────────────────────────────────────────
-
-    def _apply_highlighting(self, line_info: list[ParsedDiffLine]) -> None:
-        """Paint backgrounds for each visible block based on *line_info*."""
-        doc: QTextDocument = self._editor.document()
-        selections: list[ExtraSelection] = []
-        for idx, info in enumerate(line_info):
-            bg, fg = _colours_for(info.line_type)
-            if bg is None and fg is None:
-                continue
-            block = doc.findBlockByLineNumber(idx)
-            if not block.isValid():
-                continue
-            cursor = QTextCursor(block)
-            cursor.movePosition(QTextCursor.MoveOperation.StartOfBlock)
-            cursor.movePosition(
-                QTextCursor.MoveOperation.EndOfBlock, QTextCursor.MoveMode.KeepAnchor,
+def _display_lines(text: str) -> list[ParsedDiffLine]:
+    """Apply the render limits before creating any Qt documents or alignment records."""
+    clipped = len(text) > _MAX_RENDERED_DIFF_CHARS
+    if clipped:
+        prefix = text[:_MAX_RENDERED_DIFF_CHARS]
+        text = prefix.rsplit("\n", 1)[0] if "\n" in prefix else ""
+    lines = text.split("\n", _MAX_RENDERED_DIFF_LINES + 1)
+    if len(lines) > _MAX_RENDERED_DIFF_LINES:
+        total = text.count("\n") + 1
+        lines = lines[:_MAX_RENDERED_DIFF_LINES]
+        lines.append(
+            f"… diff truncated — showing {_MAX_RENDERED_DIFF_LINES} "
+            f"of {total} lines (file too large)",
+        )
+    if clipped:
+        lines.append("… diff truncated — file too large")
+    parsed = parse_diff_lines("\n".join(lines))
+    for index, line in enumerate(parsed):
+        if len(line.text) > _MAX_RENDERED_LINE_CHARS:
+            parsed[index] = ParsedDiffLine(
+                DiffLineType.CONTEXT, "… diff truncated — line too long to display", None,
             )
-            fmt = QTextCharFormat()
-            if bg is not None:
-                fmt.setBackground(bg)
-            if fg is not None:
-                fmt.setForeground(fg)
-            es = ExtraSelection()
-            es.cursor = cursor
-            es.format = fmt
-            selections.append(es)
-        self._editor.setExtraSelections(selections)
-
-
-# ── helpers ───────────────────────────────────────────────────────────
-
-
-def _colours_for(line_type: DiffLineType) -> tuple[QColor | None, QColor | None]:
-    return _TYPE_COLOURS.get(line_type, (None, None))
-
-
-_TYPE_COLOURS: dict[DiffLineType, tuple[QColor | None, QColor | None]] = {
-    DiffLineType.ADDITION: (ADDITION_BG, ADDITION_FG),
-    DiffLineType.DELETION: (DELETION_BG, DELETION_FG),
-    DiffLineType.HUNK: (HUNK_BG, HUNK_FG),
-    DiffLineType.CONTEXT: (None, None),
-    DiffLineType.EMPTY: (None, None),
-    # HEADER colour slots are intentionally absent — the widget
-    # filters these lines out before they reach the document.
-}
+    return parsed
 
 
 __all__ = ["DiffLineActionMode", "DiffViewMode", "DiffViewWidget"]

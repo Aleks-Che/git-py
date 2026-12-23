@@ -6,9 +6,42 @@ from types import SimpleNamespace
 
 import pygit2
 import pytest
+from src.core.diff_parser import DiffLineType, parse_diff_lines
 from src.core.exceptions import GitError
 from src.core.file_diff import extract_file_patch, workdir_file_diff
 from src.core.repository import RepositoryManager
+
+
+def test_full_patch_maps_every_separated_change_once(committed_repo):
+    repo = committed_repo.repo
+    tip = repo.head.peel()
+    path = Path(repo.workdir) / "hello.txt"
+
+    def commit():
+        return str(repo.create_commit(
+            "HEAD", tip.author, tip.committer, "multi", repo.index.write_tree(), [repo.head.target],
+        ))
+
+    path.write_bytes(b"first\nremove\n" + b"kept\n" * 10 + b"last\n")
+    committed_repo.stage_file(path.name)
+    commit()
+    path.write_bytes(b"insert\nfirst\n" + b"kept\n" * 10 + b"changed\n")
+    compact = workdir_file_diff(committed_repo, path.name)
+    limit = 2**31 - 1
+    working = workdir_file_diff(committed_repo, path.name, context_lines=limit)
+    committed_repo.stage_file(path.name)
+    staged = workdir_file_diff(committed_repo, path.name, staged=True, context_lines=limit)
+    committed = committed_repo.get_commit_file_diff_text(commit(), path.name, limit)
+
+    def changes(patch):
+        return [row for row in parse_diff_lines(patch)
+                if row.line_type in (DiffLineType.ADDITION, DiffLineType.DELETION)]
+
+    assert compact.count("\n@@ ") == 2
+    for full in (working, staged, committed):
+        assert full.count("\n@@ ") == 1
+        assert full.splitlines().count(" kept") == 10
+        assert changes(full) == changes(compact)
 
 
 def test_only_selected_delta_materializes_patch():

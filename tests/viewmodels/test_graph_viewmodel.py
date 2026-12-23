@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pygit2
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 from src.core.repository import RepositoryManager
@@ -24,6 +25,19 @@ def _ensure_app() -> None:
 
 
 # ----- binding / refresh -----------------------------------------------
+
+
+def test_graph_updated_shares_the_snapshot_with_direct_and_queued_readers(qtbot) -> None:
+    vm = GraphViewModel()
+    snapshot = [{"sha": "a" * 40, "cells": [{"lane": 0}]}]
+    direct, queued = [], []
+    vm.graph_updated.connect(direct.append)
+    vm.graph_updated.connect(queued.append, Qt.ConnectionType.QueuedConnection)
+    vm.graph_updated.emit(snapshot)
+    vm.graph_updated.emit([])
+    qtbot.waitUntil(lambda: len(queued) == 2)
+    assert direct[0] is queued[0] is snapshot
+    assert direct[1] is queued[1] and not queued[1]
 
 
 def test_refresh_with_no_repository_emits_empty_list(qtbot) -> None:

@@ -189,9 +189,9 @@ class RepoTabViewModel(QObject):
     # ----- internals ----------------------------------------------------
 
     def _index_of(self, path: str) -> int:
-        norm = Path(path).resolve().as_posix()
+        norm = Path(path).resolve()
         for i, p in enumerate(self._tabs):
-            if Path(p).resolve().as_posix() == norm:
+            if Path(p) == norm:
                 return i
         return -1
 

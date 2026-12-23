@@ -11,6 +11,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import QStyle, QStyledItemDelegate, QStyleOptionViewItem
 
 from src.core.models import FileChange, FileStatus
+from src.utils.theme import DARK_THEME, contrast_text, current_theme
 
 # ---------------------------------------------------------------------------
 # Custom model roles
@@ -59,11 +60,11 @@ STATUS_TOOLTIP: dict[FileStatus, str] = {
 # the neutral default. Brighter than the badge palette so the path
 # stays readable on the row's dark backgrounds.
 PATH_TEXT_COLOR: dict[FileStatus, str] = {
-    FileStatus.NEW: "#7CE38B",
-    FileStatus.UNTRACKED: "#7CE38B",
-    FileStatus.DELETED: "#F08A7E",
+    FileStatus.NEW: DARK_THEME.path_added,
+    FileStatus.UNTRACKED: DARK_THEME.path_added,
+    FileStatus.DELETED: DARK_THEME.path_removed,
 }
-DEFAULT_PATH_TEXT_COLOR = "#D4D4D4"
+DEFAULT_PATH_TEXT_COLOR = DARK_THEME.text
 
 # ---------------------------------------------------------------------------
 # Model
@@ -145,6 +146,7 @@ class FileListDelegate(QStyledItemDelegate):
         self._staged = staged
         self._hovered_index: QModelIndex | None = None
         self._button_row: int | None = None
+        self.staging_enabled = True
 
     # -- hover helpers (called from the owning QListView) ------------------
 
@@ -165,7 +167,10 @@ class FileListDelegate(QStyledItemDelegate):
         added to the next commit); ``DELETED`` paints red; every
         other status falls back to the neutral default.
         """
-        return PATH_TEXT_COLOR.get(status, DEFAULT_PATH_TEXT_COLOR)
+        theme = current_theme()
+        if status in (FileStatus.NEW, FileStatus.UNTRACKED):
+            return theme.path_added
+        return theme.path_removed if status == FileStatus.DELETED else theme.text
 
     # -- QStyledItemDelegate interface ------------------------------------
 
@@ -186,11 +191,11 @@ class FileListDelegate(QStyledItemDelegate):
 
         # -- background ---------------------------------------------------
         if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(rect, QColor("#264F78"))
+            painter.fillRect(rect, QColor(current_theme().graph_selected))
         elif option.state & QStyle.StateFlag.State_MouseOver:
-            painter.fillRect(rect, QColor("#2A2D2E"))
+            painter.fillRect(rect, QColor(current_theme().bg_hover))
         else:
-            painter.fillRect(rect, QColor("#1E1E1E"))
+            painter.fillRect(rect, QColor(current_theme().bg))
 
         x = rect.left() + self.MARGIN
         badge_y = rect.top() + (self.ROW_HEIGHT - self.BADGE_SIZE) // 2
@@ -202,7 +207,7 @@ class FileListDelegate(QStyledItemDelegate):
         badge_rect = QRect(x, badge_y, self.BADGE_SIZE, self.BADGE_SIZE)
         painter.drawRoundedRect(badge_rect, 3, 3)
 
-        painter.setPen(QColor("white"))
+        painter.setPen(QColor(contrast_text(color_hex)))
         font = QFont("Segoe UI", 8)
         font.setBold(True)
         painter.setFont(font)
@@ -229,7 +234,7 @@ class FileListDelegate(QStyledItemDelegate):
             self._hovered_index is not None
             and self._hovered_index.row() == index.row()
         )
-        if not is_row_hovered:
+        if not is_row_hovered or not self.staging_enabled:
             painter.restore()
             return
 
@@ -248,7 +253,7 @@ class FileListDelegate(QStyledItemDelegate):
         painter.setBrush(QBrush(btn_color))
         painter.drawRoundedRect(btn_rect, 4, 4)
 
-        painter.setPen(QColor("white"))
+        painter.setPen(QColor(contrast_text(btn_color)))
         painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
         symbol = "−" if self._staged else "+"
         text_rect = btn_rect.translated(0, -3)
@@ -259,7 +264,7 @@ class FileListDelegate(QStyledItemDelegate):
     def editorEvent(  # noqa: N802
         self, event, model, option: QStyleOptionViewItem, index: QModelIndex,
     ) -> bool:
-        if event.type() in (
+        if self.staging_enabled and event.type() in (
             event.Type.MouseButtonPress,
             event.Type.MouseButtonRelease,
         ):

@@ -26,6 +26,7 @@ from src.core.graph_v2 import (
     build_graph,
     graph_to_dicts,
 )
+from src.core.history_query import HistoryCursor, HistoryPage, HistoryQuery, search_history
 from src.core.models import CommitInfo, StashInfo
 from src.core.repository import RepositoryManager
 from src.core.worktree_status import (
@@ -55,22 +56,6 @@ We keep the value duplicated here (instead of importing the private
 ``_DEFAULT_CONFIG``) so the constant is part of this module's public
 contract for callers that do not have a config file on disk.
 """
-
-# R3.1 (P2): the search bar walks the **full** DAG (no truncation)
-# so the user can find any commit, even if it is older than the
-# visible graph cap.  ``get_all_history`` is bounded by ``max_count``;
-# pass a value large enough to cover any real-world repo.  The
-# revwalk is still O(n) because libgit2 deduplicates ancestors and
-# we stop as soon as the limit is hit.
-SEARCH_HISTORY_MAX_COUNT: int = 100_000
-"""Cap for the search bar's full-history walk.
-
-Effectively unbounded for the repositories the app targets; the
-literal value documents the intent ("walk the full DAG, not the
-truncated 500-row slice") and gives a safety net against pathological
-repos.
-"""
-
 
 def _load_graph_history_limit() -> int:
     """Read the ``graph_history_limit`` config value, falling back to the default.
@@ -114,10 +99,14 @@ class GraphViewModel(QObject):
         Emitted with matching SHA values after a search.
     """
 
-    graph_updated = Signal(list)
+    # Share a read-only list snapshot. Signal(list) copies every nested row
+    # through QVariantList for each receiver, stalling large graph reveals.
+    graph_updated = Signal(object)
     commit_selected = Signal(str)
     error_occurred = Signal(str)
-    search_results_changed = Signal(list)
+    search_results_changed = Signal(object)
+    search_loading_changed = Signal(bool)
+    search_failed = Signal()
     history_loading_changed = Signal(bool)
     """``True`` while :meth:`load_more_commits` rebuilds the graph for
     the next history page, ``False`` when it finishes.  Forwarded by
@@ -132,6 +121,7 @@ class GraphViewModel(QObject):
     :attr:`commit_selected` so the view can suppress the visual highlight
     ring (e.g. when the user only navigates from the left panel)."""
     commit_revealed = Signal(str)
+    reveal_cancelled = Signal()
     """A navigation target is present in the newly rendered graph."""
     recently_created_changed = Signal(object)
     """Proxy for :attr:`MainViewModel.recently_created_changed`. The
@@ -200,6 +190,17 @@ class GraphViewModel(QObject):
         self._navigation_loader = LatestWorker(self)
         self._navigation_loader.finished.connect(self._on_commit_revealed)
         self._navigation_loader.failed.connect(self._on_reveal_failed)
+        self._visible_shas: set[str] = set()
+        self.search_query = HistoryQuery()
+        self.search_scanned = 0
+        self.search_batch_start = 0
+        self._search_cursor: HistoryCursor | None = None
+        self._search_matches: list[str] = []
+        self._search_revealing = False
+        self._search_loader = LatestWorker(self)
+        self._search_loader.busy_changed.connect(self.search_loading_changed)
+        self._search_loader.finished.connect(self._on_search_finished)
+        self._search_loader.failed.connect(self._on_search_failed)
 
     # ------------------------------------------------------------------
     # repository binding
@@ -215,12 +216,11 @@ class GraphViewModel(QObject):
 
         Passing ``None`` clears the graph (emits an empty list).
         """
+        self.reset_search()
+        self.cancel_reveal()
         self._repo = manager
-        self._navigation_loader.invalidate()
+        self._visible_shas.clear()
         self._navigation_tip = None
-        if self._navigation_loading:
-            self._navigation_loading = False
-            self.history_loading_changed.emit(False)
         self._other_worktrees = {}
         self._branch_worktrees = {}
         # Reset the infinite-scroll window: a different repository
@@ -251,6 +251,9 @@ class GraphViewModel(QObject):
         return self._repo
 
     def _remember_worktrees(self, rows: list[dict]) -> None:
+        self._visible_shas = {row["sha"] for row in rows if row.get("sha")}
+        if self._navigation_tip and self._navigation_tip not in self._visible_shas:
+            self._navigation_tip = None
         self._branch_worktrees = dict(rows[0].get("branch_worktrees", {})) if rows else {}
         self._other_worktrees = {
             row["sha"]: row["worktree"] for row in rows if row.get("worktree")
@@ -438,18 +441,31 @@ class GraphViewModel(QObject):
     def navigation_tip(self) -> str | None:
         return self._navigation_tip
 
+    def clear_navigation_tip(self) -> None:
+        """Stop adding an unreferenced history preview after a rewrite."""
+        self._navigation_tip = None
+
     def cancel_reveal(self) -> None:
         self._navigation_loader.invalidate()
+        self._search_revealing = False
         if self._navigation_loading:
             self._navigation_loading = False
             self.history_loading_changed.emit(False)
+            self.reveal_cancelled.emit()
 
-    def reveal_commit(self, sha: str) -> None:
-        """Load enough history to display a file/blame target, then select and scroll."""
+    def reveal_commit(
+        self, sha: str, *, from_search: bool = False, include_head: bool = False,
+    ) -> None:
+        """Load missing history, optionally keeping HEAD in view for reflog comparison."""
         if (self._repo is None or not self._repo.is_open
                 or self._load_more_in_flight or self._navigation_loading):
             return
+        if from_search and sha in self._visible_shas:
+            self.commit_revealed.emit(sha)
+            self.scroll_to_commit_requested.emit(sha)
+            return
         path, limit = self._repo.path, self._history_limit
+        self._search_revealing = from_search
         self._navigation_loading = True
         self.history_loading_changed.emit(True)
 
@@ -457,11 +473,16 @@ class GraphViewModel(QObject):
             manager = RepositoryManager(path)
             try:
                 target = manager.get_commit(sha).sha
+                # The reflog target can be newer than HEAD after a reset.
+                # Include both so that showing the old tip cannot displace WIP.
+                required = {target}
+                if include_head and (head := manager.head_info()[0]):
+                    required.add(head)
                 size = limit
                 # Grow the revwalk first; only lay out the required slice once.
                 while True:
                     history = manager.get_all_history(max_count=size, extra_tips=[target])
-                    if any(c.sha == target for c in history):
+                    if required.issubset(c.sha for c in history):
                         break
                     if len(history) < size:
                         raise GitError("Commit is unavailable in this repository's graph.")
@@ -472,7 +493,7 @@ class GraphViewModel(QObject):
                     )
                     if error:
                         raise GitError(error)
-                    if any(row["sha"] == target for row in rows):
+                    if required.issubset(row["sha"] for row in rows):
                         break
                     if len(rows) < size:
                         raise GitError("Commit could not be displayed in the graph.")
@@ -495,6 +516,7 @@ class GraphViewModel(QObject):
     def _on_commit_revealed(self, _key, result):
         target, self._history_limit, rows, self._truncated_count = result
         self._navigation_tip = target
+        self._search_revealing = False
         self._navigation_loading = False
         self.history_loading_changed.emit(False)
         self.graph_updated.emit(rows)
@@ -502,6 +524,7 @@ class GraphViewModel(QObject):
         self.scroll_to_commit_requested.emit(target)
 
     def _on_reveal_failed(self, _key, error):
+        self._search_revealing = False
         self._navigation_loading = False
         self.history_loading_changed.emit(False)
         self.error_occurred.emit(str(error))
@@ -652,9 +675,8 @@ class GraphViewModel(QObject):
         nodes, and passes everything to :func:`build_graph`.
 
         R3.1 (P2): the visible history is capped at *history_limit*
-        (the most recent *N* commits).  Search and other consumers
-        that need the full DAG use :meth:`search_commits`, which
-        walks the un-truncated history.
+        (the most recent *N* commits). Search pages have their own
+        independent size and can continue past this graph window.
         """
         try:
             if branch_worktrees is None:
@@ -663,11 +685,18 @@ class GraphViewModel(QObject):
                 other_worktrees = read_other_worktree_changes(repo, error_callback)
             extra_tips = [w.head_sha for w in other_worktrees if w.head_sha and w.branch is None]
             if navigation_tip:
-                extra_tips.append(navigation_tip)
-            history = (
-                repo.get_all_history(max_count=history_limit, extra_tips=extra_tips)
-                if extra_tips else repo.get_all_history(max_count=history_limit)
-            )
+                try:
+                    history = repo.get_all_history(
+                        max_count=history_limit, extra_tips=[*extra_tips, navigation_tip],
+                    )
+                except GitError:
+                    # A previously revealed commit may have been pruned. Keep
+                    # normal repository refresh working without the transient tip.
+                    history = repo.get_all_history(max_count=history_limit, extra_tips=extra_tips)
+            elif extra_tips:
+                history = repo.get_all_history(max_count=history_limit, extra_tips=extra_tips)
+            else:
+                history = repo.get_all_history(max_count=history_limit)
             branches = repo.branches
             tags = repo.tags
             head_target, head_shorthand = GraphViewModel._head_info_from(repo)
@@ -836,44 +865,102 @@ class GraphViewModel(QObject):
         """
         self.recently_created_changed.emit(set(names))
 
-    def search_commits(self, query: str) -> list[str]:
-        """Case-insensitive search by SHA / message / author.
+    @property
+    def search_has_more(self) -> bool:
+        return self._search_cursor is not None
 
-        R3.1 (P2): walks the **full** DAG via
-        :data:`SEARCH_HISTORY_MAX_COUNT` — the user can find a
-        match even when it is older than the visible graph cap.
-        The revwalk still stops as soon as the cap is hit, but the
-        cap is set high enough to cover any real-world repo, so
-        search is effectively un-truncated.
-        """
-        if not query:
+    def reset_search(self) -> None:
+        self.cancel_search()
+        self.search_query = HistoryQuery()
+
+    def cancel_search(self, *, keep_matches: bool = False) -> None:
+        """Invalidate both stages of a search without cancelling file-history navigation."""
+        self._search_loader.invalidate()
+        if self._search_revealing:
+            self.cancel_reveal()
+        if not keep_matches:
+            self._search_matches = []
+            self.search_scanned = self.search_batch_start = 0
+            self._search_cursor = None
+
+    def search_position(self, sha: str | None) -> tuple[int, int]:
+        """Return the one-based position and total. Zero means no match is selected."""
+        try:
+            current = self._search_matches.index(sha) + 1 if sha else 0
+        except ValueError:
+            current = 0
+        return current, len(self._search_matches)
+
+    def reveal_search_match(
+        self, sha: str | None, step: int, *, new_page: bool = False,
+    ) -> None:
+        """Cycle relative to the actual selection, including after a manual click."""
+        current, count = self.search_position(sha)
+        if count:
+            index = current - 1 + step if current else (0 if step > 0 else -1)
+            if new_page:
+                index = self.search_batch_start
+                if index >= count:
+                    return
+            self.reveal_commit(self._search_matches[index % count], from_search=True)
+
+    @staticmethod
+    def _find_commits(
+        manager: RepositoryManager, query: HistoryQuery, cursor: HistoryCursor | None,
+    ) -> HistoryPage:
+        root = manager.storage.workdir or manager.storage.path
+        return search_history(root, query, cursor)
+
+    def search_commits(self, query: str | HistoryQuery) -> list[str]:
+        """Search beyond the graph page. Async callers receive results via the signal."""
+        self.cancel_search()
+        self.search_query = HistoryQuery(text=query.strip()) if isinstance(query, str) else query
+        if not self.search_query.text and not self.search_query.has_filters:
             self.search_results_changed.emit([])
             return []
+        return self._read_search_page(None)
+
+    def load_more_search_results(self) -> list[str]:
+        """Continue the same pinned walk even if the previous page had no hits."""
+        if self._search_cursor is None or self._search_revealing:
+            return []
+        return self._read_search_page(self._search_cursor)
+
+    def _read_search_page(self, cursor: HistoryCursor | None) -> list[str]:
         if self._repo is None or not self._repo.is_open:
             self.search_results_changed.emit([])
             return []
-        try:
-            # R3.1 (P1) — was: ``self._repo.get_all_history(max_count=500)``
-            # which both truncated the result and used a linear
-            # ``for commit in history`` scan with no early break.
-            # The un-truncated walk is the documented behaviour
-            # (P2 above); the linear scan is already O(n) and
-            # fine — the historical bottleneck was the nested
-            # ``any(...)`` lookup in the layout engine, not the
-            # search.
-            history = self._repo.get_all_history(max_count=SEARCH_HISTORY_MAX_COUNT)
-        except GitError:
-            self.search_results_changed.emit([])
+        query = self.search_query
+        if self._async_enabled:
+            path = self._repo.path
+
+            def read() -> HistoryPage:
+                manager = RepositoryManager(path)
+                try:
+                    return GraphViewModel._find_commits(manager, query, cursor)
+                finally:
+                    manager.close()
+
+            self._search_loader.submit((path, query, cursor), read)
             return []
-        query_lower = query.lower()
-        results: list[str] = []
-        for commit in history:
-            if (query_lower in commit.sha.lower()
-                    or query_lower in commit.message.lower()
-                    or query_lower in commit.author_name.lower()):
-                results.append(commit.sha)
-        self.search_results_changed.emit(results)
-        return results
+        try:
+            page = self._find_commits(self._repo, query, cursor)
+        except GitError as exc:
+            self._on_search_failed(None, exc)
+            return []
+        self._on_search_finished(None, page)
+        return self._search_matches
+
+    def _on_search_finished(self, _key, page: HistoryPage) -> None:
+        self.search_batch_start = len(self._search_matches)
+        self._search_matches = [*self._search_matches, *page.matches]
+        self.search_scanned = page.scanned
+        self._search_cursor = page.next_cursor
+        self.search_results_changed.emit(self._search_matches)
+
+    def _on_search_failed(self, _key, error) -> None:
+        self.search_failed.emit()
+        self.error_occurred.emit(str(error))
 
     # ------------------------------------------------------------------
     # internals

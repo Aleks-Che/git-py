@@ -6,7 +6,7 @@ for data and to :class:`src.viewmodels.main_viewmodel.MainViewModel`
 for the mutating verb methods. It owns zero Git state and never
 talks to ``pygit2`` directly.
 
-Layout: a single :class:`QTreeWidget` with three top-level groups:
+Layout: a single :class:`QTreeWidget` with four top-level groups:
 
 * **Branches** (expandable, expanded by default)
     * **Local** — local branches; the current ``HEAD`` is rendered
@@ -14,6 +14,7 @@ Layout: a single :class:`QTreeWidget` with three top-level groups:
     * **Remote** — remote-tracking branches.
 * **Tags** — all tags.
 * **Stash** — stash entries (``stash@{0}`` … ``stash@{N}``).
+* **Worktrees** — lazy checkout inventory and manager.
 
 Every group row carries an explicit chevron icon
 (``QStyle.SP_ArrowRight`` when collapsed, ``QStyle.SP_ArrowDown``
@@ -46,7 +47,10 @@ the ViewModel forwards them to its ``error_occurred`` signal.
 """
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from html import escape
+from pathlib import Path
+
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -74,9 +78,10 @@ from src.ui.widgets.branch_drag import (
     branch_mime_data,
     read_branch_mime,
 )
-from src.utils.theme import DARK_THEME
+from src.utils.theme import Theme, current_theme, watch_theme
 from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.main_viewmodel import MainViewModel
+from src.viewmodels.revision_compare_viewmodel import RevisionCompareViewModel
 
 # Item data roles. ``UserRole`` is the canonical Qt role for app data;
 # we pick ``UserRole + 1`` for the kind discriminator so ``UserRole``
@@ -93,6 +98,8 @@ _KIND_LOCAL_BRANCH = "local_branch"
 _KIND_REMOTE_BRANCH = "remote_branch"
 _KIND_TAG = "tag"
 _KIND_STASH = "stash"
+_KIND_WORKTREE = "worktree"
+_KIND_SUBMODULE = "submodule"
 
 # Group header labels.
 _GROUP_BRANCHES = "Branches"
@@ -100,6 +107,8 @@ _GROUP_LOCAL = "Local"
 _GROUP_REMOTE = "Remote"
 _GROUP_TAGS = "Tags"
 _GROUP_STASH = "Stash"
+_GROUP_WORKTREES = "Worktrees"
+_GROUP_SUBMODULES = "Submodules"
 
 _PLACEHOLDER_TEXT = "No repository opened"
 
@@ -107,15 +116,25 @@ _PLACEHOLDER_TEXT = "No repository opened"
 class LeftPanel(QTreeWidget):
     """References tree (branches, tags, stash) bound to the two ViewModels."""
 
+    comparison_start_requested = Signal(str, str)
+    compare_branches_requested = Signal(str, str, str, str)
+    manage_worktrees_requested = Signal(str)
+    manage_submodules_requested = Signal(str)
+    reflog_requested = Signal(str)
+    add_worktree_requested = Signal(str, str)
+
     def __init__(
         self,
         view_model: BranchPanelViewModel,
         main_view_model: MainViewModel,
         parent=None,
+        *,
+        comparison: RevisionCompareViewModel | None = None,
     ) -> None:
         super().__init__(parent)
         self._vm = view_model
         self._main_vm = main_view_model
+        self._comparison = comparison
 
         self.setHeaderLabel("References")
         self.setUniformRowHeights(True)
@@ -137,11 +156,16 @@ class LeftPanel(QTreeWidget):
         self._group_remote: QTreeWidgetItem | None = None
         self._group_tags: QTreeWidgetItem | None = None
         self._group_stash: QTreeWidgetItem | None = None
+        self._group_worktrees: QTreeWidgetItem | None = None
+        main_view_model.worktrees.catalog_changed.connect(self._rebuild_worktrees)
+        self._group_submodules: QTreeWidgetItem | None = None
+        main_view_model.submodules.catalog_changed.connect(self._rebuild_submodules)
 
         self._vm.references_changed.connect(self._rebuild)
         self.itemDoubleClicked.connect(self._on_double_clicked)
         self.itemClicked.connect(self._on_item_clicked)
         self.customContextMenuRequested.connect(self._on_context_menu)
+        watch_theme(self._refresh_chevrons)
         self.itemExpanded.connect(self._on_group_toggled)
         self.itemCollapsed.connect(self._on_group_toggled)
 
@@ -174,6 +198,8 @@ class LeftPanel(QTreeWidget):
 
     def _rebuild(self) -> None:
         """Rebuild the whole tree from the current VM snapshot."""
+        self._group_worktrees = None
+        self._group_submodules = None
         self.clear()
         if self._vm.repository_manager() is None:
             placeholder = QTreeWidgetItem([_PLACEHOLDER_TEXT])
@@ -261,6 +287,16 @@ class LeftPanel(QTreeWidget):
         if not self._group_stash.childCount():
             self._group_stash.setDisabled(True)
 
+        if not self._vm.repository_manager().is_bare:
+            self._group_worktrees = QTreeWidgetItem([_GROUP_WORKTREES])
+            self._group_worktrees.setData(0, _ROLE_IS_GROUP, True)
+            self.addTopLevelItem(self._group_worktrees)
+            self._rebuild_worktrees()
+            self._group_submodules = QTreeWidgetItem([_GROUP_SUBMODULES])
+            self._group_submodules.setData(0, _ROLE_IS_GROUP, True)
+            self.addTopLevelItem(self._group_submodules)
+            self._rebuild_submodules()
+
         # Set expansion state and chevron icons. Order matters: each
         # group must already have its children attached, otherwise
         # ``_set_expand_icon`` would treat the row as a leaf and
@@ -277,6 +313,8 @@ class LeftPanel(QTreeWidget):
             (_GROUP_REMOTE, self._group_remote),
             (_GROUP_TAGS, self._group_tags),
             (_GROUP_STASH, self._group_stash),
+            (_GROUP_WORKTREES, self._group_worktrees),
+            (_GROUP_SUBMODULES, self._group_submodules),
         ]
         for label, group in groups_for_expansion:
             if group is None:
@@ -343,6 +381,14 @@ class LeftPanel(QTreeWidget):
                 leaf = group.child(i)
                 leaf.setFlags(leaf.flags() | Qt.ItemFlag.ItemIsDragEnabled)
 
+    def _refresh_chevrons(self, _theme: Theme) -> None:
+        for index in range(self.topLevelItemCount()):
+            group = self.topLevelItem(index)
+            self._set_expand_icon(group)
+            if group is self._group_branches:
+                for i in range(group.childCount()):
+                    self._set_expand_icon(group.child(i))
+
     def _set_expand_icon(self, item: QTreeWidgetItem) -> None:
         """Set the chevron icon on a group item from its expansion state.
 
@@ -380,7 +426,7 @@ class LeftPanel(QTreeWidget):
             return QIcon(source)
 
         image = source.toImage().convertToFormat(QImage.Format.Format_ARGB32)
-        text_color = QColor(DARK_THEME.text)
+        text_color = QColor(current_theme().text)
         r, g, b = text_color.red(), text_color.green(), text_color.blue()
 
         for y in range(image.height()):
@@ -390,6 +436,67 @@ class LeftPanel(QTreeWidget):
                     image.setPixel(x, y, (alpha << 24) | (r << 16) | (g << 8) | b)
 
         return QIcon(QPixmap.fromImage(image))
+
+    def _rebuild_submodules(self) -> None:
+        group = self._group_submodules
+        if group is None:
+            return
+        group.takeChildren()
+        manage = QTreeWidgetItem(["Manage submodules…"])
+        manage.setData(0, _ROLE_KIND, "manage_submodules")
+        group.addChild(manage)
+        for info in self._main_vm.submodules.items:
+            row = QTreeWidgetItem([f"{info.path} · {info.status}"])
+            row.setData(0, _ROLE_KIND, _KIND_SUBMODULE)
+            row.setData(0, _ROLE_NAME, info.path)
+            row.setToolTip(0, escape("\n".join(filter(None, (
+                info.path, info.display_url, info.index_sha, info.status, info.issue,
+            )))))
+            group.addChild(row)
+            if self._selected_kind == _KIND_SUBMODULE and self._selected_name == info.path:
+                row.setSelected(True)
+        self._set_expand_icon(group)
+
+    def _rebuild_worktrees(self) -> None:
+        group = self._group_worktrees
+        if group is None:
+            return
+        group.takeChildren()
+        manage = QTreeWidgetItem(["Manage worktrees…"])
+        manage.setData(0, _ROLE_KIND, "manage_worktrees")
+        group.addChild(manage)
+        vm = self._main_vm.worktrees
+        for info in vm.items:
+            revision = info.branch or f"Detached {info.sha[:8]}"
+            status = []
+            if info.is_current:
+                status.append("current")
+            elif vm.is_open(info):
+                status.append("open")
+            if not info.available:
+                status.append("missing" if info.missing else "unavailable")
+            elif info.operation:
+                status.append(info.operation)
+            elif info.dirty:
+                status.append(f"{info.count} changed")
+            else:
+                status.append("ignored" if info.ignored else "clean")
+            if info.locked:
+                status.append("locked")
+            label = " · ".join([revision, *status, Path(info.path).name])
+            row = QTreeWidgetItem([label])
+            row.setData(0, _ROLE_KIND, _KIND_WORKTREE)
+            row.setData(0, _ROLE_NAME, info.path)
+            row.setToolTip(0, escape("\n".join(filter(None, [
+                label, info.path, info.sha, info.error, info.lock_reason,
+            ]))))
+            font = row.font(0)
+            font.setBold(info.is_current)
+            row.setFont(0, font)
+            group.addChild(row)
+            if self._selected_kind == _KIND_WORKTREE and self._selected_name == info.path:
+                row.setSelected(True)
+        self._set_expand_icon(group)
 
     def _on_group_toggled(self, item: QTreeWidgetItem) -> None:
         """Refresh the chevron when a group row is expanded or collapsed.
@@ -409,6 +516,10 @@ class LeftPanel(QTreeWidget):
         # The label is stable (defined as ``_GROUP_*`` constants) and
         # the only rows that carry ``_ROLE_IS_GROUP``.
         label = item.text(0)
+        if label == _GROUP_WORKTREES:
+            self._main_vm.worktrees.set_expanded(item.isExpanded())
+        elif label == _GROUP_SUBMODULES:
+            self._main_vm.submodules.set_expanded(item.isExpanded())
         if item.isExpanded():
             self._expanded_groups.add(label)
         else:
@@ -450,6 +561,10 @@ class LeftPanel(QTreeWidget):
             self._handle_remote_double_click(name)
         elif kind == _KIND_TAG and name:
             self._main_vm.create_branch(name)
+        elif kind == _KIND_WORKTREE:
+            self.manage_worktrees_requested.emit(name)
+        elif kind == _KIND_SUBMODULE:
+            self.manage_submodules_requested.emit(name)
 
     def _handle_remote_double_click(self, remote_branch_name: str) -> None:
         """Switch to ``remote_branch_name`` — confirm if a local branch exists.
@@ -534,6 +649,12 @@ class LeftPanel(QTreeWidget):
             return
         if kind in (_KIND_LOCAL_BRANCH, _KIND_REMOTE_BRANCH, _KIND_TAG):
             self._focus_ref_on_graph(kind=kind, name=item.data(0, _ROLE_NAME))
+        elif kind == _KIND_WORKTREE:
+            self._main_vm.worktrees.focus(item.data(0, _ROLE_NAME))
+        elif kind == "manage_worktrees":
+            self.manage_worktrees_requested.emit("")
+        elif kind == "manage_submodules":
+            self.manage_submodules_requested.emit("")
 
     def _focus_ref_on_graph(self, *, kind: str, name: str | None) -> None:
         """Select the commit pointed to by *name* on the graph and scroll to it.
@@ -606,6 +727,21 @@ class LeftPanel(QTreeWidget):
         """
         kind = item.data(0, _ROLE_KIND)
         name = item.data(0, _ROLE_NAME)
+        if item is self._group_submodules or kind in (_KIND_SUBMODULE, "manage_submodules"):
+            manage = QAction("Manage submodules…", self)
+            repository = self._vm.repository_manager()
+            manage.setEnabled(not self._main_vm.is_busy())
+
+            def show_submodule() -> None:
+                if self._vm.repository_manager() is repository and not self._main_vm.is_busy():
+                    self.manage_submodules_requested.emit(name or "")
+
+            manage.triggered.connect(show_submodule)
+            return [manage]
+        if item is self._group_worktrees or kind in (_KIND_WORKTREE, "manage_worktrees"):
+            manage = QAction("Manage worktrees…", self)
+            manage.triggered.connect(lambda: self.manage_worktrees_requested.emit(name or ""))
+            return [manage]
         if not kind or not name:
             return []
         actions: list[QAction] = []
@@ -636,6 +772,55 @@ class LeftPanel(QTreeWidget):
             actions.append(drop)
         return actions
 
+    def _comparison_actions(self, ref: str) -> list[QAction]:
+        if self._comparison is None:
+            return []
+        tips = self._vm.branch_tips()
+        manager = self._vm.repository_manager()
+        if ref not in tips or manager is None:
+            return []
+        sha = tips[ref]
+
+        def select():
+            if manager is self._vm.repository_manager():
+                self.comparison_start_requested.emit(sha, ref)
+
+        start = QAction("Select for comparison", self)
+        start.triggered.connect(select)
+        actions = [start]
+        first = self._comparison.first_sha
+        first_ref = self._comparison.first_ref if first else ""
+        branch = self._vm.current_branch_name()
+        current = f"refs/heads/{branch}" if branch else None
+        if first and (first, first_ref) != (sha, ref):
+            label = f"Compare with selected ({first[:12]})"
+        elif current in tips and current != ref:
+            first, first_ref = tips[current], current
+            label = "Compare with current branch"
+        else:
+            return actions
+
+        def compare():
+            if manager is self._vm.repository_manager():
+                self.compare_branches_requested.emit(first, sha, first_ref, ref)
+
+        pair = QAction(label, self)
+        pair.triggered.connect(compare)
+        actions.append(pair)
+        return actions
+
+    def _reflog_action(self, ref: str) -> QAction:
+        action = QAction("View reflog…", self)
+        manager = self._main_vm.repository_manager()
+        action.setEnabled(manager is not None and not self._main_vm.is_busy())
+
+        def show_log():
+            if manager is self._main_vm.repository_manager():
+                self.reflog_requested.emit(ref)
+
+        action.triggered.connect(show_log)
+        return action
+
     def _local_branch_actions(self, name: str) -> list[QAction]:
         """Build the context-menu actions for a local branch leaf."""
         actions: list[QAction] = []
@@ -649,13 +834,15 @@ class LeftPanel(QTreeWidget):
 
         # ----- push / pull (current branch only) ------------------------
 
-        pull = QAction("Pull", self)
-        pull.triggered.connect(lambda: self._main_vm.pull_changes())
-        pull.setEnabled(is_current)
+        targets = self._main_vm.remote_targets()
+        labels = self._main_vm.remote_action_labels(targets)
+        pull = QAction(labels["pull"].replace("&", "&&") if is_current else "Pull", self)
+        pull.triggered.connect(lambda: self._main_vm.run_remote_action("pull", targets))
+        pull.setEnabled(is_current and mgr.cli is None)
         actions.append(pull)
 
-        push = QAction("Push", self)
-        push.triggered.connect(lambda: self._main_vm.push_changes())
+        push = QAction(labels["push"].replace("&", "&&") if is_current else "Push", self)
+        push.triggered.connect(lambda: self._main_vm.run_remote_action("push", targets))
         push.setEnabled(is_current)
         actions.append(push)
 
@@ -666,6 +853,8 @@ class LeftPanel(QTreeWidget):
         actions.append(checkout)
 
         actions.extend(self._merge_rebase_against_current(name))
+        actions.extend(self._comparison_actions(f"refs/heads/{name}"))
+        actions.append(self._reflog_action(f"refs/heads/{name}"))
 
         # ``Merge into…`` / ``Rebase onto…`` submenus mirroring the
         # graph drag-and-drop UX: a one-shot target picker so the user
@@ -692,24 +881,14 @@ class LeftPanel(QTreeWidget):
         rename.triggered.connect(lambda: self._prompt_rename(old_name=name))
         actions.append(rename)
 
-        delete = QAction(f"Delete {name}", self)
-        delete.triggered.connect(lambda: self._prompt_delete(name))
-        actions.append(delete)
+        can_delete = not is_current and name not in (
+            self._main_vm.graph_view_model().branch_worktrees()
+        )
+        actions.append(self._delete_action(name, enabled=can_delete))
 
         if upstream_name:
-            delete_remote = QAction(f"Delete {upstream_name}", self)
-            delete_remote.triggered.connect(
-                lambda checked=False, u=upstream_name: self._main_vm.delete_remote_branch(u),
-            )
-            actions.append(delete_remote)
-
-            delete_both = QAction(f"Delete {name} and {upstream_name}", self)
-            delete_both.triggered.connect(
-                lambda checked=False, n=name, u=upstream_name: (
-                    self._main_vm.delete_local_and_remote_branch(n, u)
-                ),
-            )
-            actions.append(delete_both)
+            actions.append(self._delete_action(None, upstream_name))
+            actions.append(self._delete_action(name, upstream_name, enabled=can_delete))
 
         actions.append(QAction(self))
         actions[-1].setSeparator(True)
@@ -746,6 +925,11 @@ class LeftPanel(QTreeWidget):
                 ),
             )
             actions.append(create_annotated)
+            worktree = QAction("Add worktree…", self)
+            worktree.triggered.connect(
+                lambda: self.add_worktree_requested.emit(name, target_sha),
+            )
+            actions.append(worktree)
 
         return actions
 
@@ -771,6 +955,8 @@ class LeftPanel(QTreeWidget):
             lambda n=name: self._handle_remote_double_click(n),
         )
         actions.append(checkout)
+        actions.extend(self._comparison_actions(f"refs/remotes/{name}"))
+        actions.append(self._reflog_action(f"refs/remotes/{name}"))
 
         # ``Merge into…`` / ``Rebase onto…`` submenus so the user can
         # merge a remote-tracking tip straight into any local branch
@@ -797,11 +983,7 @@ class LeftPanel(QTreeWidget):
 
         # ----- delete remote branch -------------------------------------
 
-        delete_remote = QAction(f"Delete {name}", self)
-        delete_remote.triggered.connect(
-            lambda checked=False, u=name: self._main_vm.delete_remote_branch(u),
-        )
-        actions.append(delete_remote)
+        actions.append(self._delete_action(None, name))
 
         actions.append(QAction(self))
         actions[-1].setSeparator(True)
@@ -1215,20 +1397,60 @@ class LeftPanel(QTreeWidget):
         except GitError as exc:
             QMessageBox.warning(self, "Rename Branch", str(exc))
 
-    def _prompt_delete(self, name: str) -> None:
+    def _delete_action(
+        self, local: str | None, remote: str | None = None, *, enabled: bool = True,
+    ) -> QAction:
+        label = " and ".join(name for name in (local, remote) if name)
+        action = QAction(f"Delete {label}", self)
+        manager = self._main_vm.repository_manager()
+        action.setEnabled(enabled and not (remote and remote.endswith("/HEAD")))
+
+        def prompt() -> None:
+            if manager is self._main_vm.repository_manager():
+                self._prompt_delete(local, remote)
+
+        action.triggered.connect(prompt)
+        return action
+
+    def _prompt_delete(self, name: str | None, remote: str | None = None) -> None:
+        manager = self._main_vm.repository_manager()
+        plan = self._main_vm.preview_branch_deletion(name, remote)
+        if plan is None:
+            return
+        lines = [
+            f"Delete the following in <b>{escape(plan.path)}</b>?",
+            f"Commits not merged into HEAD ({plan.head[:12]})",
+        ]
+        if plan.local:
+            tip = plan.local
+            lines.append(
+                f"Local <b>refs/heads/{escape(tip.name)}</b> ({tip.sha[:12]})"
+                f" — <b>{tip.unmerged}</b> unmerged"
+            )
+        if plan.remote:
+            target = plan.remote
+            tip = target.tracking
+            lines.append(
+                f"Server <b>{escape(target.remote)}</b> · <b>{escape(target.ref)}</b><br>"
+                f"Last known refs/remotes/{escape(tip.name)} ({tip.sha[:12]})"
+                f" — <b>{tip.unmerged}</b> unmerged"
+            )
+            if plan.local:
+                lines.append("The local branch is deleted first, even if the server refuses.")
+            lines.append("<b>Undo cannot restore a branch on the server.</b>")
+        if (plan.local and plan.local.unmerged) or (plan.remote and plan.remote.tracking.unmerged):
+            lines.append("<b>Unmerged commits may become unreachable.</b>")
         confirm = QMessageBox.question(
             self,
             "Delete Branch",
-            f"Delete branch {name!r}? This cannot be easily undone.",
+            "<p>" + "</p><p>".join(lines) + "</p>",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        try:
-            self._main_vm.delete_branch(name)
-        except GitError as exc:
-            QMessageBox.warning(self, "Delete Branch", str(exc))
+        if manager is self._main_vm.repository_manager():
+            self._main_vm.confirm_branch_deletion(plan)
 
     # ----- helpers: branch metadata -----------------------------------
 
@@ -1243,6 +1465,13 @@ class LeftPanel(QTreeWidget):
         if mgr is None:
             return None
         try:
+            if mgr.cli:
+                ref = mgr.cli.text(
+                    "for-each-ref", "--format=%(upstream)", f"refs/heads/{local_name}",
+                ).strip()
+                if ref.startswith("refs/remotes/"):
+                    return ref.removeprefix("refs/remotes/")
+                return None
             branch = mgr.repo.lookup_branch(local_name)
             if branch is None:
                 return None

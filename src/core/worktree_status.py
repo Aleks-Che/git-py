@@ -11,6 +11,7 @@ import pygit2
 from src.core.exceptions import GitError
 from src.core.repository import RepositoryManager
 from src.core.status import UNSTAGED_FLAGS
+from src.core.worktree_inventory import sibling_identity
 
 
 @dataclass(frozen=True)
@@ -28,6 +29,8 @@ class WorktreeChanges:
     branch: str | None
     head_sha: str | None
     count: int
+    root_id: tuple[int, int, int] | None = None
+    git_dir_id: tuple[int, int, int] | None = None
 
     @property
     def node_id(self) -> str:
@@ -104,6 +107,7 @@ def read_branch_worktrees(
     for path in _other_worktree_paths(manager, error_callback):
         sibling = RepositoryManager()
         try:
+            sibling_identity(manager, path)
             sibling.open(str(path))
             if sibling.cli:
                 _, branch = sibling.head_info()
@@ -130,21 +134,24 @@ def read_other_worktree_changes(
     for path in _other_worktree_paths(manager, error_callback):
         sibling = RepositoryManager()
         try:
+            root_id, git_dir_id = sibling_identity(manager, path)
             sibling.open(str(path))
             snapshot = read_worktree_status(sibling, None, False, watch_line_stats=False)
             count = len(sibling.get_status_from_raw(snapshot.raw_status))
             if count:
                 if sibling.cli:
                     head, branch = sibling.head_info()
-                    result.append(WorktreeChanges(path.as_posix(), None if branch == "HEAD"
-                                                  else branch, head, count))
-                    continue
-                repo = sibling.repo
-                head = None if repo.head_is_unborn else str(repo.head.target)
-                branch = None if repo.head_is_detached else repo.lookup_reference("HEAD").target
-                if branch and branch.startswith("refs/heads/"):
-                    branch = branch[len("refs/heads/"):]
-                result.append(WorktreeChanges(path.as_posix(), branch, head, count))
+                    if branch == "HEAD":
+                        branch = None
+                else:
+                    repo = sibling.repo
+                    head = None if repo.head_is_unborn else str(repo.head.target)
+                    branch = None if repo.head_is_detached else repo.lookup_reference("HEAD").target
+                    if branch and branch.startswith("refs/heads/"):
+                        branch = branch[len("refs/heads/"):]
+                result.append(WorktreeChanges(
+                    path.as_posix(), branch, head, count, root_id, git_dir_id,
+                ))
         except (GitError, pygit2.GitError, OSError, ValueError, KeyError) as exc:
             if error_callback:
                 error_callback(f"Cannot read worktree {path}: {exc}")
@@ -171,8 +178,36 @@ def read_conflict_state(manager: RepositoryManager) -> dict | None:
         if target == "HEAD":
             target = None
         context = {}
-        if is_rebase_in_progress(manager):
+        if (git_dir / "rebase-apply").is_dir():
+            from src.core.patch_series import read_patch_series
+
+            # The apply backend is shared by git am and ordinary rebase.
             operation = "rebase"
+            try:
+                series = read_patch_series(manager)
+                if series is not None:
+                    operation = "am"
+                    context["patch_series"] = series
+                elif (git_dir / "rebase-apply" / "applying").exists():
+                    operation = "am"
+                    context["patch_series_error"] = (
+                        "This series was started outside Git-Py. Finish it in the terminal."
+                    )
+            except GitError as exc:
+                operation = "am"
+                context["patch_series_error"] = str(exc)
+        elif is_rebase_in_progress(manager):
+            operation = "rebase"
+            from src.core.interactive_rebase import read_interactive_rebase
+
+            try:
+                session = read_interactive_rebase(manager)
+                if session is not None:
+                    context["interactive_rebase"] = session
+            except GitError as exc:
+                # Never downgrade a damaged owned plan to plain 'rebase
+                # --continue'. The sequencer still has an unverified todo.
+                context["interactive_rebase_error"] = str(exc)
         elif markers.get("MERGE_HEAD"):
             operation = "merge"
             context = {"source": markers["MERGE_HEAD"].splitlines()[0], "target": target}

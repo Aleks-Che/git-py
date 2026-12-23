@@ -4,7 +4,10 @@ from unittest.mock import Mock
 
 import pygit2
 import pytest
-from PySide6.QtWidgets import QMessageBox
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QColor, QKeySequence, QPalette
+from PySide6.QtWidgets import QApplication, QColorDialog, QMessageBox
+from src.ui.dialogs.interactive_rebase_dialog import InteractiveRebaseDialog
 from src.ui.dialogs.settings_dialog import SettingsDialog
 from src.ui.main_window import MainWindow
 from src.utils.config import (
@@ -12,6 +15,8 @@ from src.utils.config import (
     load_graph_column_widths,
     save_config,
 )
+from src.utils.theme import DARK_THEME, LIGHT_THEME, apply_theme, current_theme, theme_from_config
+from src.viewmodels.graph_viewmodel import WIP_SHA
 
 
 @pytest.fixture
@@ -27,8 +32,6 @@ def window_factory(qtbot, monkeypatch):
         window.show()
         qtbot.waitUntil(window.isVisible)
         # Process the constructor's deferred restore before any simulated input.
-        from PySide6.QtWidgets import QApplication
-
         QApplication.processEvents()
         return window
 
@@ -140,3 +143,188 @@ def test_malformed_fields_do_not_break_window_or_settings(window_factory, qtbot,
     dialog._on_accept()
     window.close()
     assert load_config(config_path)["author_name"] == "Fixed Name"
+
+
+@pytest.fixture
+def restore_interface(qapp):
+    theme, palette, style = current_theme(), qapp.palette(), qapp.styleSheet()
+    apply_theme(qapp, DARK_THEME)
+    yield
+    apply_theme(qapp, theme)
+    qapp.setStyleSheet(style)
+    qapp.setPalette(palette)
+
+
+def test_entry_point_applies_preferences_before_window(
+    qapp, tmp_path, monkeypatch, restore_interface,
+):
+    from src import main
+
+    path = tmp_path / "config.json"
+    save_config(path, {"theme": "light", "graph_font_size": 16})
+    expected = theme_from_config(load_config(path))
+    window = Mock()
+
+    def create_window(config_path):
+        assert path == config_path
+        assert current_theme() == expected
+        assert expected.bg in qapp.styleSheet()
+        return window
+
+    monkeypatch.setattr(main, "default_config_path", lambda: path)
+    monkeypatch.setattr(main, "QApplication", lambda _: qapp)
+    monkeypatch.setattr(main, "MainWindow", create_window)
+    monkeypatch.setattr(qapp, "exec", lambda: 0)
+    assert main.main() == 0
+    window.show.assert_called_once_with()
+
+
+def test_interface_settings_apply_to_open_window_and_survive_restart(
+    window_factory, qtbot, tmp_path, monkeypatch, restore_interface,
+):
+    path = tmp_path / "config.json"
+    repo = (tmp_path / "repo").as_posix()
+    pygit2.init_repository(repo, initial_head="main")
+    save_config(path, {
+        "future": [1], "hotkeys": {"extra": "F8"}, "recent_repos": [repo], "active_repo": repo,
+    })
+    window = window_factory(path)
+    main = window.main_view_model()
+    rebase = InteractiveRebaseDialog(main.interactive_rebase, window._config, window)
+    window._interactive_rebase_dialog = rebase
+    old_icon = window._search_icon.icon().cacheKey()
+    monkeypatch.setattr(QColorDialog, "getColor", lambda *_: QColor("#694FA0"))
+
+    def edit():
+        dialog = QApplication.activeModalWidget()
+        try:
+            assert isinstance(dialog, SettingsDialog)
+            appearance = dialog._appearance
+            dialog._tabs.setCurrentWidget(appearance)
+            for key, value in (
+                ("theme", "light"), ("graph_font_size", 15), ("diff_font_size", 14),
+                ("diff_split", True), ("image_diff_mode", "swipe"),
+            ):
+                field = appearance._fields[key]
+                field.setCurrentIndex(field.findData(value))
+            appearance._swatches[1].click()
+            dialog._tabs.setCurrentWidget(dialog._shortcuts)
+            for key, sequence in (
+                ("find_commits", "Alt+F3"), ("fetch", "Alt+F6"),
+                ("save_file", "Ctrl+Alt+S"), ("rebase_earlier", "Alt+F5"),
+            ):
+                dialog._shortcuts._editors[key].setKeySequence(QKeySequence(sequence))
+            assert current_theme() == DARK_THEME
+            assert not main.diff_preferences.split
+            dialog._on_accept()
+        finally:
+            if dialog.isVisible():
+                dialog.reject()
+
+    QTimer.singleShot(0, edit)
+    window._action_settings.trigger()
+    assert window._search_icon.icon().cacheKey() != old_icon
+    assert rebase._movements["rebase_earlier"][1].key() == QKeySequence("Alt+F5")
+
+    def check(view):
+        assert current_theme().name == "light"
+        assert current_theme().branch_colors[1] == "#694FA0"
+        assert view._graph_table.font().pointSize() == 15
+        assert view._diff_view._editor.font().pointSize() == 14
+        assert view.main_view_model().diff_preferences.split
+        assert view.main_view_model().diff_preferences.image_mode == "swipe"
+        assert view._action_find_commits.shortcut() == QKeySequence("Alt+F3")
+        assert "Alt+F6" in view._action_fetch.toolTip()
+        assert view._diff_view._save_shortcut.key() == QKeySequence("Ctrl+Alt+S")
+
+    check(window)
+    window.activateWindow()
+    qtbot.waitUntil(window.isActiveWindow)
+    assert window._action_find_commits.isEnabled()
+    with qtbot.waitSignal(window._action_find_commits.triggered, timeout=1000):
+        qtbot.keyClick(window, Qt.Key.Key_F3, Qt.KeyboardModifier.AltModifier)
+    assert window.close()
+    assert load_config(path)["future"] == [1]
+    assert load_config(path)["hotkeys"]["extra"] == "F8"
+    apply_theme(QApplication.instance(), DARK_THEME)
+    reopened = window_factory(path)
+    check(reopened)
+    assert reopened.close()
+
+
+def test_failed_settings_write_and_cancel_preserve_live_theme(
+    window_factory, tmp_path, monkeypatch, restore_interface,
+):
+    path = tmp_path / "config.json"
+    save_config(path, {"theme": "light"})
+    window = window_factory(path)
+    dialog = SettingsDialog(str(path), window)
+    dialog.settings_saved.connect(window._apply_interface_settings)
+    field = dialog._appearance._fields["theme"]
+    field.setCurrentIndex(field.findData("dark"))
+    dialog._shortcuts._editors["undo"].setKeySequence(QKeySequence("Alt+F8"))
+    warning = Mock()
+    monkeypatch.setattr(QMessageBox, "warning", warning)
+    monkeypatch.setattr("src.ui.dialogs.settings_dialog.save_config", Mock(side_effect=OSError()))
+    dialog._on_accept()
+    warning.assert_called_once()
+    dialog.reject()
+    assert current_theme().name == "light"
+    assert window._action_undo.shortcut() == QKeySequence("Ctrl+Z")
+    assert window.close()
+    assert load_config(path)["theme"] == "light"
+
+
+@pytest.mark.parametrize("first,second", [(DARK_THEME, LIGHT_THEME), (LIGHT_THEME, DARK_THEME)],
+                         ids=["dark-start", "light-start"])
+def test_window_palette_matches_painted_graph_and_wip_rows_on_start_and_toggle(
+    qapp, qtbot, window_factory, committed_repo, tmp_path, restore_interface, first, second,
+):
+    # Direct window construction can start with native Qt colours and a
+    # remembered theme, before anyone has actually installed the style.
+    apply_theme(qapp, first)
+    qapp.setStyleSheet("")
+    native = qapp.palette()
+    native.setColor(QPalette.ColorRole.Window, QColor(second.bg))
+    qapp.setPalette(native)
+    path = tmp_path / "theme.json"
+    save_config(path, {"theme": first.name})
+    window = window_factory(path)
+    work = tmp_path / "repo" / "hello.txt"
+    work.write_bytes(b"staged\n")
+    committed_repo.stage_file(work.name)
+    work.write_bytes(b"also unstaged\n")
+    window.set_repository(committed_repo)
+    vm = window.main_view_model()
+    vm.stop_worktree_refresh()
+    vm.set_selected_commit(WIP_SHA)
+    cp = window._right_panel._commit_input
+    qtbot.waitUntil(lambda: cp.isVisible() and cp._staged_list.count() == 1)
+
+    def pixel(widget, x, y):
+        image = widget.grab().toImage()
+        scale = image.devicePixelRatio()
+        return image.pixelColor(round(x * scale), round(y * scale))
+
+    def check(theme):
+        qapp.processEvents()
+        assert qapp.palette().color(QPalette.ColorRole.Window) == QColor(theme.bg)
+        assert qapp.styleSheet()
+        graph = window._graph_table
+        x = graph.width() - 45
+        assert pixel(graph, x, 4) == QColor(theme.graph_header)
+        assert pixel(graph, x, graph.height() - 35) == QColor(theme.bg)
+        for view in (cp._staged_list, cp._unstaged_list):
+            assert view.count() == 1
+            row = view.visualRect(view.model().index(0, 0))
+            assert pixel(view.viewport(), row.center().x(), row.center().y()) == QColor(theme.bg)
+
+    check(first)
+    for theme in (second, first):
+        dialog = SettingsDialog(str(path), window)
+        dialog.settings_saved.connect(window._apply_interface_settings)
+        field = dialog._appearance._fields["theme"]
+        field.setCurrentIndex(field.findData(theme.name))
+        dialog._on_accept()
+        check(theme)
+    window.close()

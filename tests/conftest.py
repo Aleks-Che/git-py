@@ -66,6 +66,85 @@ def committed_repo(tmp_git_repo: Path) -> RepositoryManager:
 
 
 @pytest.fixture
+def interactive_history(tmp_path, request):
+    """Dropping the common prerequisite makes the two remaining picks conflict."""
+    root = tmp_path / "linear history"
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], check=True, stdout=subprocess.PIPE,
+        ).stdout.decode("utf-8").strip()
+
+    root.mkdir()
+    git("init", "--object-format=" + getattr(request, "param", "sha1"), "-b", "main")
+    for key, value in (("user.name", "Test"), ("user.email", "test@example.com"),
+                       ("core.autocrlf", "false"), ("commit.gpgSign", "false")):
+        git("config", key, value)
+    for subject, names in (
+        ("initial", ("one", "two")), ("prerequisite", ("one", "two")),
+        ("modify one", ("one",)), ("modify two", ("two",)),
+    ):
+        for name in names:
+            (root / name).write_bytes((subject + "\n").encode())
+        git("add", "--", *names)
+        git("commit", "-m", subject)
+    return root, git
+
+
+@pytest.fixture
+def submodule_history(tmp_path, request):
+    """Uninitialized gitlink pinned one commit behind the local bare remote."""
+    root = tmp_path / "super project"
+    source = tmp_path / "library"
+    bare = tmp_path / "upstream library.git"
+    algorithm = "--object-format=" + getattr(request, "param", "sha1")
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], check=True, stdout=subprocess.PIPE,
+        ).stdout.decode("utf-8").strip()
+
+    root.mkdir()
+    source.mkdir()
+    for folder in (root, source):
+        git("-C", str(folder), "init", "-q", algorithm, "-b", "main")
+        for key, value in (("user.name", "Test"), ("user.email", "test@example.com"),
+                           ("core.autocrlf", "false"), ("commit.gpgSign", "false")):
+            git("-C", str(folder), "config", key, value)
+    commits = []
+    for text in ("one", "two"):
+        (source / "lib.txt").write_bytes((text + "\n").encode())
+        git("-C", str(source), "add", "lib.txt")
+        git("-C", str(source), "commit", "-qm", text)
+        commits.append(git("-C", str(source), "rev-parse", "HEAD"))
+    git("clone", "--bare", "-q", str(source), str(bare))
+    git("config", "-f", ".gitmodules", "submodule.deps/lib.path", "deps/lib")
+    git("config", "-f", ".gitmodules", "submodule.deps/lib.url", bare.as_posix())
+    git("add", ".gitmodules")
+    git("update-index", "--add", "--cacheinfo", "160000", commits[0], "deps/lib")
+    git("commit", "-qm", "Pin library")
+    return root, git, bare, *commits
+
+
+@pytest.fixture
+def patch_mailbox(interactive_history, tmp_path):
+    """Two independent mail commits that conflict on a different starting branch."""
+    from src.core.patches import export_patch
+
+    root, git = interactive_history
+    repo = RepositoryManager(str(root))
+    try:
+        mailbox = tmp_path / "входящие письма.mbox"
+        mailbox.write_bytes(export_patch(repo, "series", "HEAD~1", "HEAD"))
+    finally:
+        repo.close()
+    git("checkout", "-q", "-b", "recipient", "HEAD~3")
+    git("config", "user.name", "Recipient")
+    git("config", "user.email", "recipient@example.org")
+    return root, git, mailbox
+
+
+@pytest.fixture
 def linked_worktree(committed_repo, tmp_path):
     """A real linked checkout with a separate index on an agents-style branch."""
     branch = committed_repo.repo.create_branch(
@@ -91,6 +170,10 @@ def make_stale_index():
         repo.index.add(".gitattributes")
         for path in paths:
             (root / path).write_bytes(b"first\r\nsecond\r\n")
+            # Keep the CRLF stat entry older than the index. Otherwise the
+            # racily-clean safeguard can store size 0 and mask the stale size.
+            stamp = int(time.time()) - 10
+            os.utime(root / path, (stamp, stamp))
             repo.index.add(path)
         repo.index.write()
         signature = repo.head.peel().author

@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -57,18 +59,26 @@ def test_repo_bar_widget_no_saved_tab_index_attribute() -> None:
     )
 
 
-def test_diff_view_widget_do_scroll_rederives_cursor_per_tick() -> None:
-    """diff_view_widget._do_scroll should re-derive the cursor inside the
-    singleShot callback, NOT capture it in a closure (M23 — stale-cursor
-    fix).
-    """
-    src = (_REPO_ROOT / "src" / "ui" / "widgets" / "diff_view_widget.py").read_text()
-    # Look for the _do_scroll definition. Must NOT have a captured cursor.
-    pattern_fn = re.compile(r"def _do_scroll\(\)\s*->.*?\n(?:[ \t].*?\n)+", re.DOTALL)
-    fn_match = pattern_fn.search(src)
-    assert fn_match, "Could not locate _do_scroll in diff_view_widget.py."
-    fn_body = fn_match.group(0)
-    # Must contain doc = self._editor.document() — the re-derivation mark.
-    assert "doc.findBlockByLineNumber" in fn_body or "findBlock" in fn_body, (
-        f"_do_scroll must re-derive the block on tick. Got: {fn_body}"
-    )
+@pytest.mark.parametrize("split", [False, True])
+def test_diff_view_scroll_uses_current_document_on_tick(qtbot, split) -> None:
+    """M23. A pending centre-on-change must not use a cursor from the old patch."""
+    from src.ui.widgets.diff_view_widget import DiffViewMode, DiffViewWidget
+
+    view = DiffViewWidget()
+    qtbot.addWidget(view)
+    view.resize(720, 300)
+    view.show()
+    qtbot.waitExposed(view)
+    view.set_split_enabled(split)
+    view.set_view_mode(DiffViewMode.FULL_DOCUMENT)
+    view.set_diff("@@ -1 +1 @@\n" + " context\n" * 180 + "-old\n+obsolete\n")
+    assert view._center_timer.isActive()
+    view.set_diff("@@ -1 +1 @@\n" + " context\n" * 34 + "-now\n+current\n")
+    editor = view._split.right if split else view._editor
+    qtbot.waitUntil(lambda: not view._center_timer.isActive())
+    assert editor.textCursor().block().text() == ("+current" if split else "-now")
+    assert editor.viewport().rect().intersects(editor.cursorRect())
+    view.set_diff("@@ -1 +1 @@\n-old\n+gone\n")
+    view.clear()
+    assert not view._center_timer.isActive()
+    assert not editor.toPlainText()

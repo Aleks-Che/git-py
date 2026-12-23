@@ -44,9 +44,11 @@ read or written, so tests do not pollute the user's real config.
 """
 from __future__ import annotations
 
+from dataclasses import replace
+from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -62,19 +64,33 @@ from PySide6.QtWidgets import (
     QStatusBar,
     QTabWidget,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from src.core.diff_parser import DiffLineType, ParsedDiffLine
 from src.core.exceptions import GitError, RepositoryNotFoundError
+from src.core.history_query import HistoryQuery
 from src.core.repository import RepositoryManager
+from src.ui.dialogs.branch_compare_dialog import BranchCompareDialog
 from src.ui.dialogs.clone_dialog import CloneDialog
+from src.ui.dialogs.command_palette_dialog import CommandPaletteDialog
 from src.ui.dialogs.file_history_dialog import FileHistoryDialog
+from src.ui.dialogs.history_filter_dialog import HistoryFilterDialog
+from src.ui.dialogs.interactive_rebase_dialog import InteractiveRebaseDialog
 from src.ui.dialogs.open_or_clone_dialog import OpenOrCloneDialog
+from src.ui.dialogs.patch_dialog import PatchDialog
+from src.ui.dialogs.reflog_dialog import ReflogDialog
 from src.ui.dialogs.remote_manage_dialog import RemoteManageDialog
+from src.ui.dialogs.revision_compare_dialog import RevisionCompareDialog
 from src.ui.dialogs.settings_dialog import SettingsDialog
+from src.ui.dialogs.worktree_dialog import WorktreeDialog
+from src.ui.diff_preferences import bind_diff_preferences
 from src.ui.icons import toolbar_icon
 from src.ui.widgets.action_history_widget import ActionHistoryWidget
+from src.ui.widgets.commit_hooks_panel import CommitHooksPanel
+from src.ui.widgets.commit_panel import confirm_discard
 from src.ui.widgets.conflict_editor_widget import ConflictEditorWidget
 from src.ui.widgets.diff_view_widget import (
     DiffLineActionMode,
@@ -82,12 +98,13 @@ from src.ui.widgets.diff_view_widget import (
     DiffViewWidget,
 )
 from src.ui.widgets.graph_panel import GraphTableWidget
-from src.ui.widgets.image_view_widget import ImageViewWidget
+from src.ui.widgets.image_diff_widget import ImageDiffWidget
 from src.ui.widgets.left_panel import LeftPanel
 from src.ui.widgets.log_widget import LogWidget
 from src.ui.widgets.repo_bar_widget import RepoBarWidget
 from src.ui.widgets.right_panel import RightPanel
 from src.ui.widgets.search_bar import SearchBar
+from src.ui.widgets.submodule_panel import SubmoduleDialog
 from src.ui.widgets.terminal_widget import TerminalWidget
 from src.utils.config import (
     GRAPH_CONFIGS_KEY,
@@ -95,17 +112,19 @@ from src.utils.config import (
     load_config,
     load_diff_view_mode,
     load_graph_column_widths,
-    load_hotkey,
     load_splitter_sizes,
     load_window_size,
+    normalize_config,
     save_config,
     save_graph_column_widths,
 )
 from src.utils.debug_mode import debug_print
-from src.utils.image_preview import is_image_path
-from src.utils.theme import DARK_THEME
+from src.utils.image_preview import ImageDiff, is_image_path
+from src.utils.settings_transfer import SETTINGS_KEYS
+from src.utils.theme import Theme, apply_theme, current_theme, theme_from_config, watch_theme
 from src.viewmodels.main_viewmodel import MainViewModel
 from src.viewmodels.repo_tabs_viewmodel import RepoTabViewModel
+from src.viewmodels.revision_compare_viewmodel import RevisionCompareViewModel
 
 
 class MainWindow(QMainWindow):
@@ -141,8 +160,15 @@ class MainWindow(QMainWindow):
         )
         # Load config early so `_build_menu` reads hotkey preferences.
         self._config: dict[str, object] = (
-            load_config(self._config_path) if self._config_path is not None else {}
+            load_config(self._config_path)
+            if self._config_path is not None else normalize_config({})
         )
+        # current_theme() has a default even on a fresh, unstyled QApplication.
+        # Install both Qt and custom-paint colours before creating any panels.
+        if self._config_path is None:
+            self._config["theme"] = current_theme().name
+        theme = theme_from_config(self._config) if self._config_path else current_theme()
+        apply_theme(QApplication.instance(), theme)
         self._graph_layout_repo_path: str | None = None
         self._graph_layout_updates: dict[str, object] = {}
 
@@ -174,8 +200,24 @@ class MainWindow(QMainWindow):
         self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
         # Stage 7: search bar created early so the toolbar (next) can use it.
         self._search_bar = SearchBar(self)
+        self._search_filters: HistoryFilterDialog | None = None
+        self._search_active = False
+        graph = self._main_vm.graph_view_model()
+        # Text edits supersede pending work immediately, before the next debounce.
+        self._search_bar.textChanged.connect(graph.cancel_search)
         self._search_bar.search_requested.connect(self._on_search_commits)
+        self._search_bar.match_requested.connect(self._on_search_navigation)
+        self._search_bar.filters_requested.connect(self._show_search_filters)
+        self._search_bar.clear_requested.connect(self._reset_search)
+        self._search_bar.more_requested.connect(graph.load_more_search_results)
+        graph.search_loading_changed.connect(self._on_search_loading_changed)
+        graph.search_results_changed.connect(self._on_search_results)
+        graph.search_failed.connect(self._on_search_failed)
+        self._main_vm.selection_changed.connect(self._cancel_pending_search)
+        self._main_vm.repository_changed.connect(self._reset_search)
+        self._set_action_shortcuts()
         self._build_toolbar()
+        watch_theme(self._refresh_icons)
         self._build_central()
         self._default_graph_dividers = self._graph_table.divider_positions()
         self._build_status_bar()
@@ -185,6 +227,7 @@ class MainWindow(QMainWindow):
         # drive the same status-bar spinner but never touch the
         # mutation guard / toolbar state.
         self._main_vm.activity_changed.connect(self._on_activity_changed)
+        self._main_vm.submodules.state_changed.connect(self._update_activity_indicators)
         # Refresh the repository from disk when the application
         # becomes active (window restored from minimised, switched
         # back from another app, etc.) so commits / branch changes
@@ -225,8 +268,11 @@ class MainWindow(QMainWindow):
         """
         if not self._main_vm.commit_panel_view_model().file_editor.finish_editing():
             return
-        self._repo_manager = manager
+        self._cancel_pending_search()
         self._main_vm.set_repository(manager)
+        if self._main_vm.repository_manager() is not manager or self._main_vm.is_busy():
+            return
+        self._repo_manager = manager
         self._action_close.setEnabled(manager is not None)
 
     def _open_repository_async(self, manager: RepositoryManager) -> None:
@@ -241,9 +287,12 @@ class MainWindow(QMainWindow):
         debug_print("[repo] _open_repository_async start")
         if not self._main_vm.commit_panel_view_model().file_editor.finish_editing():
             return
-        self._repo_manager = manager
+        self._cancel_pending_search()
         debug_print("[repo] calling set_repository(refresh=False)...")
         self._main_vm.set_repository(manager, refresh=False)
+        if self._main_vm.repository_manager() is not manager or self._main_vm.is_busy():
+            return
+        self._repo_manager = manager
         debug_print("[repo] set_repository done, status:", manager.path)
         self._action_close.setEnabled(manager is not None)
         debug_print("[repo] calling load_repository_data...")
@@ -283,6 +332,9 @@ class MainWindow(QMainWindow):
         self._repo_bar.show_folder_requested.connect(self._on_show_repo_folder)
         self._repo_bar.copy_path_requested.connect(self._on_copy_repo_path)
         self._repo_tabs_vm.active_tab_changed.connect(self._on_tab_changed)
+        self._repo_tabs_vm.tabs_changed.connect(self._main_vm.worktrees.set_open_paths)
+        self._repo_tabs_vm.tabs_changed.connect(self._main_vm.submodules.set_open_paths)
+        self._repo_tabs_vm.tabs_changed.connect(self._main_vm.commit_panel_view_model().set_open_tabs)
         self._main_vm.open_worktree_requested.connect(self._repo_tabs_vm.add_tab)
 
     def _on_add_repository(self) -> None:
@@ -309,6 +361,7 @@ class MainWindow(QMainWindow):
         To avoid a signal feedback loop the ``active_tab_changed``
         signal is temporarily disconnected during the restoration.
         """
+        self._cancel_pending_search()
         if (
             self._main_vm.is_busy()
             or not self._main_vm.commit_panel_view_model().file_editor.finish_editing()
@@ -363,6 +416,16 @@ class MainWindow(QMainWindow):
         self._action_init.triggered.connect(self._open_init_dialog)
         file_menu.addAction(self._action_init)
 
+        self._action_worktrees = QAction("&Worktrees…", self)
+        self._action_worktrees.setEnabled(False)
+        self._action_worktrees.triggered.connect(lambda: self._show_worktrees())
+        file_menu.addAction(self._action_worktrees)
+        self._action_submodules = QAction("Submodules…", self)
+        self._action_submodules.setEnabled(False)
+        self._action_submodules.setToolTip("Inspect, compare, initialize or update submodules")
+        self._action_submodules.triggered.connect(lambda: self._show_submodules())
+        file_menu.addAction(self._action_submodules)
+
         self._action_settings = QAction("&Settings…", self)
         self._action_settings.triggered.connect(self._open_settings_dialog)
         file_menu.addAction(self._action_settings)
@@ -375,44 +438,67 @@ class MainWindow(QMainWindow):
 
         edit_menu = bar.addMenu("&Edit")
         self._action_undo = QAction("&Undo", self)
-        self._action_undo.setShortcut(
-            QKeySequence(load_hotkey(self._config, "undo", "Ctrl+Z")),
-        )
         self._action_undo.setEnabled(False)
         self._action_undo.triggered.connect(self._on_undo)
         edit_menu.addAction(self._action_undo)
 
         self._action_redo = QAction("&Redo", self)
-        self._action_redo.setShortcut(
-            QKeySequence(load_hotkey(self._config, "redo", "Ctrl+Y")),
-        )
         self._action_redo.setEnabled(False)
         self._action_redo.triggered.connect(self._on_redo)
         edit_menu.addAction(self._action_redo)
 
-        remote_menu = bar.addMenu("&Remote")
-        self._action_fetch = QAction("&Fetch from origin", self)
-        self._action_fetch.setShortcut(
-            QKeySequence(load_hotkey(self._config, "fetch", "Ctrl+Shift+F")),
+        edit_menu.addSeparator()
+        self._action_find_commits = QAction("Find &Commits", self)
+        self._action_find_commits.triggered.connect(self._focus_commit_search)
+        self._action_filter_history = QAction("Filter &History…", self)
+        self._action_filter_history.triggered.connect(self._show_search_filters)
+        self._action_compare_branches = QAction("Compare &Branches…", self)
+        self._action_compare_branches.triggered.connect(self._choose_branches)
+        self._action_amend = QAction("&Amend Last Commit…", self)
+        self._action_amend.triggered.connect(self._open_amend)
+        self._action_reflog = QAction("Reflog…", self)
+        self._action_reflog.setToolTip("View local ref changes and recover a commit as a branch")
+        self._action_reflog.triggered.connect(lambda: self._show_reflog())
+        self._action_interactive_rebase = QAction("Interactive Rebase…", self)
+        self._action_interactive_rebase.setToolTip(
+            "Reorder, combine, rename or drop commits on the current branch",
         )
+        self._action_interactive_rebase.triggered.connect(lambda: self._show_interactive_rebase())
+        self._action_bisect = QAction("Bisect…", self)
+        self._action_bisect.setToolTip("Find the first bad commit by testing revisions manually")
+        self._action_bisect.triggered.connect(lambda: self._show_bisect())
+        self._action_export_patch = QAction("Export Patch…", self)
+        self._action_export_patch.triggered.connect(self._export_current_patch)
+        self._action_apply_patch = QAction("Apply Patch…", self)
+        self._action_apply_patch.triggered.connect(lambda: self._show_patches("import"))
+        self._action_apply_series = QAction("Import Patch Series…", self)
+        self._action_apply_series.triggered.connect(lambda: self._show_patches("am"))
+        for action in self._history_actions():
+            action.setEnabled(False)
+            edit_menu.addAction(action)
+
+        remote_menu = bar.addMenu("&Remote")
+        self._action_fetch = QAction("&Fetch", self)
         self._action_fetch.setEnabled(False)
-        self._action_fetch.triggered.connect(lambda: self._main_vm.fetch_changes("origin"))
+        self._action_fetch.triggered.connect(
+            lambda: self._main_vm.run_remote_action("fetch", self._action_fetch.data()),
+        )
         remote_menu.addAction(self._action_fetch)
 
-        self._action_pull = QAction("&Pull from origin", self)
-        self._action_pull.setShortcut(
-            QKeySequence(load_hotkey(self._config, "pull", "Ctrl+Shift+P")),
-        )
+        self._action_pull = QAction("&Pull", self)
         self._action_pull.setEnabled(False)
-        self._action_pull.triggered.connect(lambda: self._main_vm.pull_changes("origin"))
+        self._action_pull.triggered.connect(
+            lambda: self._main_vm.run_remote_action("pull", self._action_pull.data()),
+        )
         remote_menu.addAction(self._action_pull)
 
-        self._action_push = QAction("&Push to origin", self)
-        self._action_push.setShortcut(
-            QKeySequence(load_hotkey(self._config, "push", "Ctrl+Shift+U")),
-        )
+        self._action_push = QAction("&Push", self)
         self._action_push.setEnabled(False)
-        self._action_push.triggered.connect(lambda: self._main_vm.push_changes("origin"))
+        self._action_push.triggered.connect(
+            lambda: self._main_vm.run_remote_action("push", self._action_push.data()),
+        )
+        self._main_vm.publication_requested.connect(self._open_publish_dialog)
+        self._main_vm.branch_published.connect(lambda text: self._status.showMessage(text, 9000))
         remote_menu.addAction(self._action_push)
 
         remote_menu.addSeparator()
@@ -423,22 +509,20 @@ class MainWindow(QMainWindow):
 
         stash_menu = bar.addMenu("&Stash")
         self._action_stash_push = QAction("&Stash Changes", self)
-        self._action_stash_push.setShortcut(
-            QKeySequence(load_hotkey(self._config, "stash_push", "Ctrl+Shift+S")),
-        )
         self._action_stash_push.setEnabled(False)
         self._action_stash_push.triggered.connect(self._on_stash_push)
         stash_menu.addAction(self._action_stash_push)
 
         self._action_stash_pop = QAction("Stash &Pop", self)
-        self._action_stash_pop.setShortcut(
-            QKeySequence(load_hotkey(self._config, "stash_pop", "Ctrl+Shift+O")),
-        )
         self._action_stash_pop.setEnabled(False)
         self._action_stash_pop.triggered.connect(self._on_stash_pop)
         stash_menu.addAction(self._action_stash_pop)
 
         view_menu = bar.addMenu("&View")
+        self._action_palette = QAction("Command &Palette…", self)
+        self._action_palette.triggered.connect(self._open_command_palette)
+        view_menu.addAction(self._action_palette)
+        view_menu.addSeparator()
         self._action_view_left_panel = QAction("Left Panel", self, checkable=True, checked=True)
         view_menu.addAction(self._action_view_left_panel)
 
@@ -460,6 +544,72 @@ class MainWindow(QMainWindow):
             self._update_undo_redo_actions,
         )
 
+    def _history_actions(self) -> tuple[QAction, ...]:
+        return (
+            self._action_find_commits, self._action_filter_history,
+            self._action_compare_branches, self._action_amend, self._action_reflog,
+            self._action_interactive_rebase, self._action_bisect, self._action_export_patch,
+            self._action_apply_patch, self._action_apply_series,
+        )
+
+    def _open_amend(self) -> None:
+        """A clean repository has no WIP row. Provide access to message-only amend."""
+        from src.viewmodels.graph_viewmodel import WIP_SHA
+
+        vm = self._main_vm
+        if vm.is_busy() or vm.conflict_state() is not None:
+            self._status.showMessage("Finish the current operation before amending.", 6000)
+            return
+        vm.set_selected_commit(WIP_SHA)
+        if vm.selected_commit_sha() == WIP_SHA:
+            vm.commit_panel_view_model().set_amend_mode(True)
+
+    def _focus_commit_search(self) -> None:
+        self.activateWindow()
+        self._search_bar.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self._search_bar.selectAll()
+
+    def _choose_branches(self) -> None:
+        vm = self._main_vm.branch_panel_view_model()
+        tips = vm.branch_tips()
+        if len(tips) < 2:
+            self._status.showMessage("Comparing branches requires two branch tips.", 6000)
+            return
+        dialog = BranchCompareDialog(tips, vm.current_branch_name(), self)
+        self._main_vm.repository_changed.connect(dialog.reject)
+        accepted = dialog.exec()
+        left, right, from_base = dialog.choice()
+        dialog.deleteLater()
+        if accepted:
+            self._compare_commits(tips[left], tips[right], left, right, from_base=from_base)
+
+    def _open_command_palette(self) -> None:
+        reason = "Operation in progress" if self._main_vm.is_busy() else "Open a repository"
+        if self._main_vm.conflict_state() or self._main_vm.command_processor().bisect_active:
+            reason = "Finish the current operation"
+        commands = [(action, reason) for action in self._history_actions()]
+        commands.extend([
+            (self._action_open, ""),
+            (self._action_clone, ""),
+            (self._action_init, ""),
+            (self._action_worktrees, reason),
+            (self._action_submodules, reason),
+            (self._action_manage_remotes, reason),
+            (self._action_fetch, reason),
+            (self._action_pull, reason if not self._repo_manager else "Pull unavailable"),
+            (self._action_push, reason),
+            (self._action_settings, ""),
+            (self._action_view_left_panel, ""),
+            (self._action_view_history, ""),
+            (self._action_view_terminal, ""),
+        ])
+        dialog = CommandPaletteDialog(commands, self)
+        self._main_vm.repository_changed.connect(dialog.reject)
+        selected = dialog.exec()
+        dialog.deleteLater()
+        if selected and dialog.chosen is not None:
+            dialog.chosen.trigger()
+
     # ----- View menu toggle handlers ------------------------------------
 
     def _on_view_terminal_toggled(self, visible: bool) -> None:
@@ -472,8 +622,24 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self._bottom_tabs.setTabVisible(idx, visible)
 
+    def _set_action_shortcuts(self) -> None:
+        for key, action in (
+            ("undo", self._action_undo), ("redo", self._action_redo),
+            ("find_commits", self._action_find_commits), ("command_palette", self._action_palette),
+            ("fetch", self._action_fetch), ("pull", self._action_pull), ("push", self._action_push),
+            ("stash_push", self._action_stash_push), ("stash_pop", self._action_stash_pop),
+        ):
+            action.setShortcut(QKeySequence(self._config["hotkeys"][key]))
+
+    def _refresh_icons(self, _theme: Theme) -> None:
+        for bar in (self._edit_toolbar, self._remote_toolbar, self._stash_toolbar):
+            for action in bar.actions():
+                self._apply_toolbar_icon(action, action.property("iconName"))
+        self._search_icon.setIcon(toolbar_icon("search"))
+
     def _apply_toolbar_icon(self, action: QAction, icon_name: str) -> None:
         """Give ``action`` a themed icon and a text + shortcut tooltip."""
+        action.setProperty("iconName", icon_name)
         action.setIcon(toolbar_icon(icon_name))
         text = action.text().replace("&", "")
         shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
@@ -526,8 +692,9 @@ class MainWindow(QMainWindow):
         # row by an expanding spacer and kept at a fixed compact width
         # instead of stretching across the whole window.
         self._search_bar.setMaximumHeight(28)
-        self._search_bar.setFixedWidth(320)
-        self._search_bar.addAction(
+        self._search_bar.setObjectName("commitSearch")
+        self._search_bar.setFixedWidth(398)
+        self._search_icon = self._search_bar.addAction(
             toolbar_icon("search"),
             QLineEdit.ActionPosition.LeadingPosition,
         )
@@ -539,6 +706,25 @@ class MainWindow(QMainWindow):
         search_toolbar.addWidget(spacer)
         search_toolbar.addWidget(self._search_bar)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, search_toolbar)
+        self._search_toolbar = search_toolbar
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().resizeEvent(event)
+        if not hasattr(self, "_search_toolbar"):
+            return
+        # A QLineEdit inside QToolBar disappears into the overflow menu if
+        # it cannot fit. Keep Find, More and filter controls keyboard accessible.
+        icons = sum(toolbar.sizeHint().width() for toolbar in (
+            self._edit_toolbar, self._remote_toolbar, self._stash_toolbar,
+        ))
+        width = event.size().width()
+        search = self._search_toolbar
+        wrap = width < icons + 340
+        self._search_bar.setFixedWidth(min(398, max(260, width - (0 if wrap else icons) - 24)))
+        if wrap and not self.toolBarBreak(search):
+            self.insertToolBarBreak(search)
+        elif not wrap and self.toolBarBreak(search):
+            self.removeToolBarBreak(search)
 
     def _update_undo_redo_actions(self) -> None:
         if hasattr(self, "_diff_view") and self._diff_view.is_editing():
@@ -563,12 +749,54 @@ class MainWindow(QMainWindow):
             self._main_vm.redo()
 
     def _build_central(self) -> None:
+        self._comparison = RevisionCompareViewModel(self)
         self._left_panel = LeftPanel(
             self._main_vm.branch_panel_view_model(),
             self._main_vm,
+            comparison=self._comparison,
         )
-        self._graph_table = GraphTableWidget(self._main_vm.graph_view_model())
+        self._left_panel.comparison_start_requested.connect(self._select_comparison_start)
+        self._reflog_dialog: ReflogDialog | None = None
+        self._interactive_rebase_dialog: InteractiveRebaseDialog | None = None
+        self._patch_dialog: PatchDialog | None = None
+        self._left_panel.reflog_requested.connect(self._show_reflog)
+        self._worktree_dialog: WorktreeDialog | None = None
+        self._submodule_dialog: SubmoduleDialog | None = None
+        self._submodule_comparison = RevisionCompareViewModel(self, submodule=True)
+        self._submodule_compare_dialog: RevisionCompareDialog | None = None
+        self._submodule_comparison.error_occurred.connect(self._main_vm.error_occurred)
+        self._main_vm.submodules.opened.connect(self._open_submodule)
+        self._main_vm.submodules.compared.connect(self._compare_submodule)
+        self._left_panel.manage_submodules_requested.connect(self._show_submodules)
+        self._pending_worktree_add: tuple[str | None, str] | None = None
+        self._left_panel.manage_worktrees_requested.connect(self._show_worktrees)
+        self._left_panel.add_worktree_requested.connect(
+            lambda branch, sha: self._show_worktrees(branch=branch, sha=sha),
+        )
+        self._left_panel.compare_branches_requested.connect(self._compare_commits)
+        self._compare_dialog: RevisionCompareDialog | None = None
+        self._graph_table = GraphTableWidget(
+            self._main_vm.graph_view_model(), comparison=self._comparison,
+            worktrees=self._main_vm.worktrees,
+        )
+        self._graph_table.comparison_start_requested.connect(self._select_comparison_start)
+        self._graph_table.compare_commits_requested.connect(self._compare_commits)
+        self._graph_table.compare_selected_requested.connect(self._compare_commits)
+        self._graph_table.compare_root_requested.connect(self._compare_root)
+        self._graph_table.compare_series_requested.connect(self._compare_series)
+        self._main_vm.branch_panel_view_model().references_changed.connect(
+            self._comparison.check_branches,
+        )
+        self._comparison.error_occurred.connect(self._on_error)
         self._right_panel = RightPanel(self._main_vm)
+        self._right_panel.preview_worktree_requested.connect(self._show_worktrees)
+        self._bisect_panel = self._right_panel.bisect_panel
+        self._bisect_panel.close_requested.connect(self._main_vm.bisect.close)
+        self._bisect_panel.worktrees_requested.connect(self._show_worktrees)
+        self._bisect_panel.refresh_requested.connect(self._main_vm.refresh_state)
+        self._bisect_panel.show_commit_requested.connect(
+            self._main_vm.graph_view_model().reveal_commit,
+        )
 
         # Wire the graph's commit_selected signal to the central
         # VM's select_commit verb. The graph widget already updates
@@ -579,6 +807,13 @@ class MainWindow(QMainWindow):
         # MainViewModel.select_commit.
         self._graph_table.commit_selected.connect(self._main_vm.select_commit)
         self._graph_table.open_worktree_requested.connect(self._main_vm.open_worktree)
+        self._graph_table.reflog_requested.connect(self._show_reflog)
+        self._graph_table.interactive_rebase_requested.connect(self._show_interactive_rebase)
+        self._graph_table.bisect_requested.connect(self._show_bisect)
+        self._graph_table.export_patch_requested.connect(self._show_patches)
+        self._graph_table.add_worktree_requested.connect(
+            lambda branch, sha: self._show_worktrees(branch=branch or None, sha=sha),
+        )
 
         # Wire context-menu actions from the graph table.
         self._graph_table.checkout_commit_requested.connect(
@@ -657,7 +892,7 @@ class MainWindow(QMainWindow):
         # working-tree status changes.
         self._main_vm.selection_changed.connect(self._update_stash_actions)
         self._main_vm.branch_panel_view_model().references_changed.connect(
-            self._update_stash_actions,
+            self._update_repo_actions,
         )
         self._main_vm.commit_panel_view_model().file_changes_changed.connect(
             self._update_stash_actions,
@@ -674,9 +909,14 @@ class MainWindow(QMainWindow):
         self._diff_view.setVisible(False)
 
         self._graph_stack = QStackedWidget(self)
+        # A hidden diff toolbar changes its size hint on first use. Keep the
+        # graph's minimum stable so restoring the splitter preserves both sidebars.
+        self._graph_stack.setMinimumWidth(300)
         self._graph_stack.addWidget(self._graph_table)  # index 0
         self._graph_stack.addWidget(self._diff_view)     # index 1
-        self._image_view = ImageViewWidget(self)
+        self._image_view = ImageDiffWidget(self)
+        bind_diff_preferences(self._main_vm.diff_preferences, self._diff_view, self._image_view)
+        self._diff_view.ignore_whitespace_changed.connect(self._sync_wip_filter)
         self._graph_stack.addWidget(self._image_view)    # index 2
         self._conflict_editor = ConflictEditorWidget(parent=self, config_path=self._config_path)
         self._graph_stack.addWidget(self._conflict_editor)
@@ -685,7 +925,8 @@ class MainWindow(QMainWindow):
         self._main_vm.busy_changed.connect(
             lambda busy: self._conflict_editor.setEnabled(not busy),
         )
-        self._main_vm.file_image_ready.connect(self._image_view.show_result)
+        self._main_vm.set_image_diff_enabled(True)
+        self._main_vm.image_diff_ready.connect(self._on_image_diff_ready)
 
         # The right panel lists conflicts; the centre holds the selected draft.
         self._conflict_panel = self._right_panel.conflict_panel
@@ -713,7 +954,7 @@ class MainWindow(QMainWindow):
         self._diff_view.file_text_changed.connect(editor_vm.set_text)
         self._diff_view.editor_history_changed.connect(self._update_undo_redo_actions)
         self._diff_view.set_save_shortcut(
-            QKeySequence(load_hotkey(self._config, "save_file", "Ctrl+S")),
+            QKeySequence(self._config["hotkeys"]["save_file"]),
         )
         editor_vm.text_loaded.connect(self._diff_view.set_file_text)
         editor_vm.state_changed.connect(self._sync_file_editor)
@@ -735,6 +976,15 @@ class MainWindow(QMainWindow):
         )
         self._diff_view.line_action_requested.connect(
             self._on_diff_line_action_requested,
+        )
+        self._diff_view.stage_selection_requested.connect(
+            lambda lines: self._apply_diff_selection("stage", lines),
+        )
+        self._diff_view.unstage_selection_requested.connect(
+            lambda lines: self._apply_diff_selection("unstage", lines),
+        )
+        self._diff_view.discard_selection_requested.connect(
+            lambda lines: self._apply_diff_selection("discard", lines),
         )
         self._diff_view.view_mode_changed.connect(self._on_diff_view_mode_changed)
 
@@ -782,7 +1032,8 @@ class MainWindow(QMainWindow):
         # (regression #2 for the same "right panel disappeared" bug).
         top.splitterMoved.connect(self._on_top_splitter_moved)
 
-        self._terminal = TerminalWidget(DARK_THEME, self)
+        self._terminal = TerminalWidget(current_theme(), self)
+        self._terminal.shell_active_changed.connect(self._main_vm.worktrees.set_terminal_active)
         self._terminal.setMaximumHeight(180)
         self._main_vm.repository_changed.connect(self._on_repo_path_for_terminal)
 
@@ -792,7 +1043,7 @@ class MainWindow(QMainWindow):
             self._log_widget.append_log,
         )
 
-        self._action_history = ActionHistoryWidget(DARK_THEME, self)
+        self._action_history = ActionHistoryWidget(current_theme(), self)
         self._action_history.setMaximumHeight(180)
         self._action_history.set_processor(self._main_vm.command_processor())
 
@@ -801,6 +1052,19 @@ class MainWindow(QMainWindow):
         self._bottom_tabs.addTab(self._terminal, "Terminal")
         self._bottom_tabs.addTab(self._log_widget, "Log")
         self._bottom_tabs.addTab(self._action_history, "History")
+        hooks = self._main_vm.commit_hooks
+        self._hook_panel = CommitHooksPanel(hooks, self._bottom_tabs)
+        self._hook_panel.hide()
+        hooks.changed.connect(self._show_hook_report)
+        hooks.settings_requested.connect(self._open_hook_settings)
+        self._bottom_tabs.setTabToolTip(
+            self._bottom_tabs.indexOf(self._action_history),
+            "Undo and Redo for this session. Use Reflog for earlier Git changes.",
+        )
+        self._reflog_button = QToolButton(self._bottom_tabs)
+        self._reflog_button.setDefaultAction(self._action_reflog)
+        self._reflog_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._bottom_tabs.setCornerWidget(self._reflog_button)
 
         # Wire View-menu toggle actions now that widgets exist.
         self._action_view_left_panel.toggled.connect(self._left_panel.setVisible)
@@ -819,6 +1083,11 @@ class MainWindow(QMainWindow):
     def _build_status_bar(self) -> None:
         self._status = QStatusBar(self)
         self._status.showMessage("No repository")
+        self._bisect_button = QToolButton(self._status)
+        self._bisect_button.setDefaultAction(self._action_bisect)
+        self._bisect_button.hide()
+        self._status.addPermanentWidget(self._bisect_button)
+        self._main_vm.bisect.state_changed.connect(self._update_bisect_action)
         # Indeterminate spinner shown while a long-running Git
         # operation (rebase, large merge) is running on a worker
         # thread. Hidden by default; ``_on_busy_changed`` toggles it.
@@ -864,6 +1133,9 @@ class MainWindow(QMainWindow):
         self._on_selected_file_changed(None)
 
     def _on_conflict_state_changed(self, _state: dict) -> None:
+        self._update_repo_actions()
+        if _state.get("in_progress") and self._interactive_rebase_dialog is not None:
+            self._interactive_rebase_dialog.close()
         editor = self._conflict_editor.viewmodel
         if (
             (editor.snapshot is not None
@@ -878,12 +1150,16 @@ class MainWindow(QMainWindow):
             self._main_vm.abort_merge()
         elif operation == "rebase":
             self._main_vm.abort_rebase()
+        elif operation == "am":
+            self._main_vm.abort_patch_series()
         elif operation == "revert":
             self._main_vm.abort_revert()
 
     # ----- diff view (replaces graph on file selection) ---------------
 
     def _on_commit_file_selected(self, path: str | None) -> None:
+        if path is not None:
+            self._cancel_pending_search()
         self._diff_view.set_history_available(path is not None)
         state = self._main_vm.conflict_state()
         if state and path in state["conflicting_paths"]:
@@ -905,6 +1181,8 @@ class MainWindow(QMainWindow):
         self._on_selected_file_changed(path)
 
     def _on_commit_detail_file_selected(self, path: str | None) -> None:
+        if path is not None:
+            self._cancel_pending_search()
         self._diff_view.set_history_available(path is not None)
         if path is None and self._graph_stack.currentWidget() is self._conflict_editor:
             return
@@ -913,7 +1191,164 @@ class MainWindow(QMainWindow):
         self._diff_view.set_line_action_mode(None)
         self._on_selected_file_changed(path)
 
+    def _select_comparison_start(self, sha: str, ref: str = "") -> None:
+        if self._compare_dialog is not None:
+            self._compare_dialog.close()
+        self._comparison.select_first(sha, ref)
+        if self._comparison.first_sha:
+            self._status.showMessage(
+                f"Selected {sha[:12]} · Ctrl+click a second commit to compare", 10000,
+            )
+
+    def _compare_commits(
+        self, left: str, right: str, left_ref: str = "", right_ref: str = "", *,
+        from_base: bool = False,
+    ) -> None:
+        self._cancel_pending_search()
+        self._comparison.select_first(left, left_ref)
+        if self._comparison.first_sha != left.lower():
+            return
+        self._comparison.compare_with(right, right_ref, from_base=from_base)
+        self._show_comparison()
+
+    def _compare_root(self, sha: str) -> None:
+        self._cancel_pending_search()
+        self._comparison.compare_root(sha)
+        self._show_comparison()
+
+    def _compare_series(self, shas: list[str], touched: bool) -> None:
+        self._cancel_pending_search()
+        self._comparison.compare_series(shas, touched)
+        self._show_comparison()
+
+    def _show_comparison(self) -> None:
+        if self._comparison.right is None:
+            return
+        if self._compare_dialog is None:
+            self._compare_dialog = RevisionCompareDialog(
+                self._comparison, self._config, self, preferences=self._main_vm.diff_preferences,
+            )
+            self._compare_dialog.export_patch_requested.connect(self._show_patches)
+            self._compare_dialog.gitlink_requested.connect(
+                self._main_vm.submodules.compare_gitlink,
+            )
+            self._update_activity_indicators()
+        self._compare_dialog.show()
+        self._compare_dialog.raise_()
+        self._compare_dialog.activateWindow()
+
+    def _export_current_patch(self) -> None:
+        import re
+
+        selected = self._main_vm.selected_commit_sha() or ""
+        if re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", selected):
+            self._show_patches("commit", selected)
+            return
+        panel = self._main_vm.commit_panel_view_model()
+        if panel.staged_files():
+            self._show_patches("staged")
+        elif panel.file_changes():
+            self._show_patches("unstaged")
+        else:
+            self._show_patches("commit", "HEAD")
+
+    def _show_patches(
+        self, source: str = "staged", first_sha: str = "", last_sha: str = "",
+    ) -> None:
+        action = {"import": self._action_apply_patch, "am": self._action_apply_series}.get(
+            source, self._action_export_patch,
+        )
+        if not action.isEnabled():
+            return
+        if self._patch_dialog is None:
+            self._patch_dialog = PatchDialog(self._main_vm.patches, self._config, self)
+        if not self._patch_dialog.prepare_open(source, first_sha, last_sha):
+            return
+        self._patch_dialog.show()
+        self._patch_dialog.raise_()
+        self._patch_dialog.activateWindow()
+
+    def _show_bisect(self, good: str = "", bad: str = "") -> None:
+        if (self._action_bisect.isEnabled()
+                and self._main_vm.commit_panel_view_model().file_editor.finish_editing()):
+            self._main_vm.bisect.open(good, bad)
+
+    def _update_bisect_action(self) -> None:
+        running = self._main_vm.command_processor().bisect_active
+        self._bisect_button.setVisible(running and not self._main_vm.bisect.active)
+        label = "Resume Bisect…" if running else "Bisect…"
+        if self._action_bisect.text() != label:
+            self._action_bisect.setText(label)
+            self._update_repo_actions()
+
+    def _show_interactive_rebase(self, first_sha: str = "") -> None:
+        if not self._action_interactive_rebase.isEnabled():
+            return
+        self._cancel_pending_search()
+        vm = self._main_vm.interactive_rebase
+        if self._interactive_rebase_dialog is None:
+            dialog = InteractiveRebaseDialog(vm, self._config, self)
+            self._interactive_rebase_dialog = dialog
+            dialog.finished.connect(vm.close)
+            vm.submitted.connect(dialog.accept)
+        if self._interactive_rebase_dialog.prepare_open(first_sha):
+            vm.open(first_sha)
+        self._interactive_rebase_dialog.show()
+        self._interactive_rebase_dialog.raise_()
+        self._interactive_rebase_dialog.activateWindow()
+
+    def _show_submodules(self, path: str = "") -> None:
+        if not self._action_submodules.isEnabled():
+            return
+        vm = self._main_vm.submodules
+        if self._submodule_dialog is None:
+            self._submodule_dialog = SubmoduleDialog(vm, self._config, self)
+        vm.open(path)
+        self._submodule_dialog.show()
+        self._submodule_dialog.raise_()
+        self._submodule_dialog.activateWindow()
+
+    def _open_submodule(self, path: str) -> None:
+        if not self._main_vm.commit_panel_view_model().file_editor.finish_editing():
+            return
+        if self._submodule_dialog is not None:
+            self._submodule_dialog.accept()
+        self._repo_tabs_vm.add_tab(path)
+
+    def _compare_submodule(self, path: str, left: str, right: str) -> None:
+        # A child comparison owns its own F02 session. Parent selection and
+        # export always refer to the parent repository.
+        vm = self._submodule_comparison
+        if self._submodule_compare_dialog is None:
+            self._submodule_compare_dialog = RevisionCompareDialog(
+                vm, self._config, self, preferences=self._main_vm.diff_preferences,
+            )
+        dialog = self._submodule_compare_dialog
+        dialog.setWindowTitle(f"Compare submodule · {path}")
+        vm.set_repository(path)
+        vm.select_first(left)
+        vm.compare_with(right)
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _show_reflog(self, ref: str = "HEAD") -> None:
+        if not self._action_reflog.isEnabled():
+            return
+        self._cancel_pending_search()
+        vm = self._main_vm.reflog
+        if self._reflog_dialog is None:
+            dialog = ReflogDialog(vm, self._config, self)
+            self._reflog_dialog = dialog
+            dialog.finished.connect(vm.close)
+            vm.revealed.connect(dialog.accept)
+        vm.open(ref)
+        self._reflog_dialog.show()
+        self._reflog_dialog.raise_()
+        self._reflog_dialog.activateWindow()
+
     def _show_file_history(self) -> None:
+        self._cancel_pending_search()
         if self._file_history_dialog is None:
             self._file_history_dialog = FileHistoryDialog(
                 self._main_vm.file_history, self._config, self,
@@ -940,9 +1375,32 @@ class MainWindow(QMainWindow):
         if self._file_history_dialog is not None:
             self._file_history_dialog.close()
 
+    def _sync_wip_filter(self) -> None:
+        self._main_vm.diff_preferences.set_wip_filtered(
+            self._diff_source is self._main_vm.commit_panel_view_model()
+            and self._diff_view.ignore_whitespace()
+            and self._graph_stack.currentWidget() is self._diff_view,
+        )
+
+    def _on_image_diff_ready(self, path: str, pair: ImageDiff | None, error: str) -> None:
+        source = self._diff_source
+        if (
+            self._graph_stack.currentWidget() is not self._image_view
+            or source is None or source.selected_file() != path
+        ):
+            return
+        if pair is None:
+            self._image_view.show_error(error or "Could not load the image comparison.")
+        else:
+            self._image_view.set_pair(pair)
+
     def _on_diff_line_action_requested(self, line) -> None:
         cp_vm = self._main_vm.commit_panel_view_model()
-        if cp_vm.file_editor.active:
+        if (
+            cp_vm.file_editor.active or self._diff_source is not cp_vm
+            or self._graph_stack.currentWidget() is not self._diff_view
+            or self._diff_view.ignore_whitespace() or self._diff_view.is_loading()
+        ):
             return
         path = cp_vm.selected_file()
         if path is None or not cp_vm.selected_file_supports_line_actions():
@@ -952,6 +1410,38 @@ class MainWindow(QMainWindow):
         else:
             self._main_vm.stage_diff_line(path, line)
 
+    def _apply_diff_selection(self, action: str, lines: tuple[ParsedDiffLine, ...]) -> None:
+        panel = self._main_vm.commit_panel_view_model()
+        snapshot = panel.selection_snapshot
+        view = self._diff_view
+        if (
+            self._diff_source is not panel or self._graph_stack.currentWidget() is not view
+            or panel.file_editor.active or self._main_vm.is_busy() or not lines
+            or snapshot is None or view.selection_action_mode() != (
+                "unstage" if action == "unstage" else "stage"
+            )
+        ):
+            return
+        if action == "stage":
+            self._main_vm.stage_selection(snapshot, lines)
+        elif action == "unstage":
+            self._main_vm.unstage_selection(snapshot, lines)
+        elif action == "discard":
+            added = sum(row.line_type == DiffLineType.ADDITION for row in lines)
+            removed = len(lines) - added
+            answer = QMessageBox.question(
+                self, "Discard unstaged lines",
+                f"Discard these changes in <b>{escape(snapshot.path)}</b>?<br><br>"
+                f"Added lines to remove: {added}<br>Deleted lines to restore: {removed}"
+                "<br><br>Staged changes will stay in the index. "
+                "You can undo this while the file remains unchanged.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            # The dialog runs a nested event loop. Keep the original snapshot and scope.
+            if answer == QMessageBox.StandardButton.Yes and self._diff_source is panel:
+                self._main_vm.discard_selection(snapshot, lines)
+
     def _sync_file_editor(self) -> None:
         editor = self._main_vm.commit_panel_view_model().file_editor
         self._diff_view.set_edit_state(editor.active, editor.dirty, editor.loading, editor.blocked)
@@ -959,6 +1449,7 @@ class MainWindow(QMainWindow):
     def _on_file_edit_requested(self, active: bool) -> None:
         panel = self._main_vm.commit_panel_view_model()
         if active and self._diff_source is panel:
+            self._cancel_pending_search()
             panel.begin_file_editing()
         elif not active:
             panel.finish_file_editing()
@@ -995,6 +1486,8 @@ class MainWindow(QMainWindow):
         self._image_view.clear()
         self._requesting_full_document = False
         self._diff_view.clear()
+        if path is None or is_image_path(path):
+            self._diff_view.set_ignore_whitespace(False)
         self._diff_view.set_loading(path is not None and not is_image_path(path))
         if path is not None:
             if self._top_splitter is not None and self._left_panel.isVisible():
@@ -1010,11 +1503,12 @@ class MainWindow(QMainWindow):
                 and self._last_normal_splitter_sizes is not None
             ):
                 saved = self._last_normal_splitter_sizes
-                # Pin the right panel at its cached width; let the
-                # graph absorb the left panel's old width.
-                self._top_splitter.setSizes(
-                    [0, saved[1] + saved[0], saved[2]],
-                )
+                # The hidden handle frees space as well. Include it in the
+                # centre's share or Qt grows the right panel on the next tick.
+                splitter = self._top_splitter
+                splitter.refresh()
+                available = splitter.contentsRect().width() - splitter.handleWidth()
+                splitter.setSizes([0, max(0, available - saved[2]), saved[2]])
         else:
             self._graph_stack.setCurrentIndex(0)
             self._diff_view.setVisible(False)
@@ -1024,6 +1518,7 @@ class MainWindow(QMainWindow):
                 and self._last_normal_splitter_sizes is not None
             ):
                 self._top_splitter.setSizes(self._last_normal_splitter_sizes)
+        self._sync_wip_filter()
 
     def _on_diff_ready(self, text: str) -> None:
         """Display the computed diff text in the diff view.
@@ -1059,6 +1554,16 @@ class MainWindow(QMainWindow):
         self._requesting_full_document = False
         self._diff_view.set_loading(False)
         self._diff_view.set_diff_pair(changes_only, full_document)
+        if source is self._main_vm.commit_panel_view_model():
+            snapshot = source.selection_snapshot
+            if snapshot is not None:
+                mode = DiffLineActionMode.UNSTAGE if snapshot.staged else DiffLineActionMode.STAGE
+                self._diff_view.set_line_action_mode(mode)
+            elif changes_only:
+                self._diff_view.set_line_action_mode(None)
+                self._diff_view.set_selection_action_mode(
+                    None, "Line actions require a tracked text modification in a SHA-1 repository.",
+                )
         # Selecting another file while already in FULL_DOCUMENT mode
         # arrives with an empty full-document slot — fetch it now so
         # the view does not stay blank.
@@ -1219,7 +1724,7 @@ class MainWindow(QMainWindow):
 
     def _on_discard_changes(self, sha: str) -> None:
         """Discard all uncommitted changes (from graph WIP context menu)."""
-        self._main_vm.discard_changes()
+        confirm_discard(self, self._main_vm)
 
     def _on_stash_push_graph(self, sha: str) -> None:
         """Push WIP onto the stash list (from graph WIP context menu).
@@ -1593,6 +2098,9 @@ class MainWindow(QMainWindow):
         those zeroed-out values and instead fall back to the last
         sizes we observed while the panel was visible.
         """
+        if self._protect_checkout() or self._main_vm.patches.saving:
+            event.ignore()
+            return
         if not self._main_vm.commit_panel_view_model().file_editor.finish_editing():
             event.ignore()
             return
@@ -1620,6 +2128,19 @@ class MainWindow(QMainWindow):
             config["splitter_sizes"] = splitter_sizes
             if self._file_history_dialog is not None:
                 self._file_history_dialog.save_layout(config)
+            if self._compare_dialog is not None:
+                self._compare_dialog.save_layout(config)
+            if self._worktree_dialog is not None:
+                self._worktree_dialog.save_layout(config)
+            if self._submodule_dialog is not None:
+                self._submodule_dialog.save_layout(config)
+            if self._reflog_dialog is not None:
+                self._reflog_dialog.save_layout(config)
+            if self._interactive_rebase_dialog is not None:
+                self._interactive_rebase_dialog.save_layout(config)
+            if self._patch_dialog is not None:
+                self._patch_dialog.save_layout(config)
+            self._main_vm.diff_preferences.save_to(config)
             # Persist the active diff-view mode so the next launch
             # restores whichever view (Changes only / Full document)
             # the user was last using. See
@@ -1655,12 +2176,22 @@ class MainWindow(QMainWindow):
                     return
         self._diff_source = None
         self._main_vm.commit_panel_view_model().cancel_diff_loading()
+        self._main_vm.commit_panel_view_model().cancel_amend()
         self._main_vm.file_history.reset()
+        self._comparison.close()
+        self._reset_search()
         self._main_vm.graph_view_model().cancel_reveal()
         self._main_vm.cancel_commit_file_diff()
         self._diff_view.set_loading(False)
         self._main_vm.set_auto_fetch_enabled(False)
         self._main_vm.stop_worktree_refresh()
+        self._main_vm.worktrees.close()
+        self._main_vm.submodules.close()
+        self._submodule_comparison.close()
+        self._main_vm.reflog.close()
+        self._main_vm.interactive_rebase.close()
+        self._main_vm.bisect.close()
+        self._main_vm.patches.close()
         self._main_vm.release_repository_handles()
         self._terminal.close()
         super().closeEvent(event)
@@ -1682,6 +2213,39 @@ class MainWindow(QMainWindow):
         if state == Qt.ApplicationState.ApplicationActive:
             self._main_vm.refresh_state()
 
+    def _show_worktrees(
+        self, path: str = "", *, branch: str | None = None, sha: str = "",
+    ) -> None:
+        if not self._action_worktrees.isEnabled():
+            return
+        vm = self._main_vm.worktrees
+        if self._worktree_dialog is None:
+            dialog = WorktreeDialog(vm, self._config, self)
+            self._worktree_dialog = dialog
+            dialog.finished.connect(self._worktrees_closed)
+            vm.opened.connect(self._accept_worktrees)
+            vm.state_changed.connect(self._schedule_worktree_add)
+        self._pending_worktree_add = (branch, sha) if sha else None
+        vm.refresh(path)
+        self._worktree_dialog.open()
+
+    def _accept_worktrees(self) -> None:
+        if self._worktree_dialog.isVisible():
+            self._worktree_dialog.accept()
+
+    def _worktrees_closed(self) -> None:
+        self._pending_worktree_add = None
+        self._main_vm.worktrees.close()
+
+    def _schedule_worktree_add(self) -> None:
+        if self._pending_worktree_add and not self._main_vm.worktrees.busy:
+            QTimer.singleShot(0, self._offer_worktree_add)
+
+    def _offer_worktree_add(self) -> None:
+        pending, self._pending_worktree_add = self._pending_worktree_add, None
+        if pending and self._worktree_dialog.isVisible() and self._main_vm.worktrees.items:
+            self._worktree_dialog.show_add(*pending)
+
     def _on_repo_path_for_terminal(self, path: str | None) -> None:
         """Start / stop the embedded terminal when the repo changes.
 
@@ -1691,22 +2255,136 @@ class MainWindow(QMainWindow):
         """
         self._terminal.set_repo_path(path)
 
-    def _on_search_commits(self, query: str) -> None:
-        """Run the commit search and highlight results in the graph.
+    def _show_search_filters(self) -> None:
+        if self._search_filters is not None:
+            self._search_filters.raise_()
+            return
+        self._cancel_pending_search()
+        graph = self._main_vm.graph_view_model()
+        branches = self._main_vm.branch_panel_view_model()
+        refs = sorted(branches.branch_tips())
+        refs.extend(f"refs/tags/{tag.name}" for tag in branches.tags())
+        query = replace(graph.search_query, text=self._search_bar.text().strip())
+        dialog = HistoryFilterDialog(
+            query, refs, self._config.get("history_search_presets", {}), self,
+        )
+        self._search_filters = dialog
+        dialog.preset_changed.connect(self._save_search_preset)
+        dialog.finished.connect(self._finish_search_filters)
+        dialog.open()
 
-        Delegates to :meth:`GraphViewModel.search_commits`; on a
-        non-empty result selects the first match so the user lands
-        directly on it and the right panel shows its details. The
-        search bar already debounces at 300 ms, so the handler
-        does not add another delay.
-        """
-        gv = self._main_vm.graph_view_model()
-        results = gv.search_commits(query)
-        if results and self._graph_table is not None:
-            # Select the first match — the selection ring in the
-            # graph serves as the visual highlight.
-            self._main_vm.set_selected_commit(results[0])
-            self._graph_table.scroll_to_commit(results[0])
+    def _save_search_preset(self, name: str, query: HistoryQuery | None) -> None:
+        dialog = self._search_filters
+        if dialog is None:
+            return
+        config = load_config(self._config_path) if self._config_path else self._config
+        presets = dict(config.get("history_search_presets", {}))
+        if query is None:
+            presets.pop(name, None)
+        else:
+            presets[name] = query.to_dict()
+        if self._config_path:
+            try:
+                save_config(self._config_path, {**config, "history_search_presets": presets})
+            except OSError as exc:
+                dialog.show_feedback(f"Could not save presets: {exc}")
+                return
+        self._config["history_search_presets"] = presets
+        dialog.set_presets(presets, name if query else "")
+        dialog.show_feedback("Preset saved." if query else "Preset deleted.")
+
+    def _finish_search_filters(self, result: int) -> None:
+        dialog, self._search_filters = self._search_filters, None
+        if dialog is None:
+            return
+        dialog.deleteLater()
+        if result != HistoryFilterDialog.DialogCode.Accepted:
+            return
+        query = dialog.query()
+        if not query.text and not query.has_filters:
+            self._reset_search()
+            return
+        fields = [
+            query.author, query.path, " ".join(query.refs),
+            f"From {query.since}" if query.since else "",
+            f"To {query.until}" if query.until else "",
+        ]
+        self._search_bar.set_search_text(query.text)
+        self._search_bar.set_filters(" · ".join(filter(None, fields)))
+        self._main_vm.graph_view_model().search_commits(query)
+
+    def _on_search_commits(self, text: str) -> None:
+        graph = self._main_vm.graph_view_model()
+        if self._search_active and graph.search_query.text == text.strip():
+            return
+        graph.search_commits(replace(graph.search_query, text=text.strip()))
+
+    def _on_search_loading_changed(self, active: bool) -> None:
+        self._search_active = active
+        self._search_bar.show_status("Searching…" if active else "")
+        self._update_activity_indicators()
+
+    def _on_search_results(self, matches: list[str]) -> None:
+        graph = self._main_vm.graph_view_model()
+        self._update_search_position()
+        if len(matches) > graph.search_batch_start:
+            self._on_search_navigation(1, first=True)
+
+    def _update_search_position(self) -> None:
+        graph = self._main_vm.graph_view_model()
+        self._search_bar.show_position(
+            *graph.search_position(self._main_vm.selected_commit_sha()),
+            scanned=graph.search_scanned, more=graph.search_has_more,
+            limit=graph.search_query.limit,
+        )
+
+    def _on_search_failed(self) -> None:
+        graph = self._main_vm.graph_view_model()
+        self._search_bar.show_status("Search failed", more=graph.search_has_more)
+
+    def _on_search_navigation(self, step: int, *, first: bool = False) -> None:
+        if self._main_vm.is_busy():
+            return
+        if not self._main_vm.commit_panel_view_model().file_editor.finish_editing():
+            return
+        current = None if first else self._main_vm.selected_commit_sha()
+        self._main_vm.graph_view_model().reveal_search_match(current, step, new_page=first)
+
+    def _cancel_pending_search(self) -> None:
+        """A newer navigation wins. Keep completed matches for manual next/previous."""
+        self._search_bar.cancel_pending()
+        graph = self._main_vm.graph_view_model()
+        graph.cancel_search(keep_matches=True)
+        if graph.search_scanned:
+            self._update_search_position()
+
+    def _reset_search(self) -> None:
+        if self._search_filters is not None:
+            self._search_filters.reject()
+        self._main_vm.graph_view_model().reset_search()
+        self._search_bar.set_filters()
+        self._search_bar.set_search_text("")
+
+    def _show_hook_report(self) -> None:
+        hooks = self._main_vm.commit_hooks
+        report = hooks.report
+        tab = self._bottom_tabs.indexOf(self._hook_panel)
+        if report is None:
+            if tab >= 0:
+                self._bottom_tabs.removeTab(tab)
+            return
+        if tab < 0:
+            self._bottom_tabs.addTab(self._hook_panel, "Git hooks")
+        if hooks.active:
+            self._dismiss_toast()
+        self._bottom_tabs.setCurrentWidget(self._hook_panel)
+        self._status.showMessage(report.title, 0 if hooks.active else 10000)
+
+    def _protect_checkout(self) -> bool:
+        vm = self._main_vm
+        return (vm.commit_hooks.active or vm.worktrees.mutating or vm.reflog.mutating
+                or vm.interactive_rebase_mutating
+                or vm.patch_mutating or vm.bisect_mutating or vm.submodules.mutating)
 
     def _on_busy_changed(self, busy: bool) -> None:
         """Show / hide the spinner and toggle the re-entrancy guard.
@@ -1714,9 +2392,15 @@ class MainWindow(QMainWindow):
         On busy=False, re-evaluate undo/redo from the command processor and
         re-enable close if a repo is open (R2.3 / R2.6 M13).
         """
-        self._busy_spinner.setVisible(busy or self._activity_active)
+        self._update_activity_indicators(busy)
+        protect = busy and self._protect_checkout()
+        self._terminal.setDisabled(protect)
+        self._repo_bar.setDisabled(protect)
+        if self._main_vm.interactive_rebase_mutating or self._main_vm.patch_mutating:
+            self._conflict_panel.setDisabled(busy)
         if busy:
-            self._status.showMessage("Working…")
+            hooks = self._main_vm.commit_hooks
+            self._status.showMessage(hooks.report.title if hooks.active else "Working…")
         else:
             # Restore enabled state for undo/redo based on actual
             # command-processor state; close action is enabled only if
@@ -1735,6 +2419,9 @@ class MainWindow(QMainWindow):
             self._action_undo,
             self._action_redo,
             self._action_close,
+            self._action_worktrees,
+            self._action_submodules,
+            *self._history_actions(),
             *remote_actions,
             self._action_stash_push,
             self._action_stash_pop,
@@ -1753,12 +2440,36 @@ class MainWindow(QMainWindow):
         commit-detail or file-diff load must not disable the toolbar.
         """
         self._activity_active = active
-        self._busy_spinner.setVisible(active or self._main_vm.is_busy())
+        self._update_activity_indicators()
+
+    def _update_activity_indicators(self, busy: bool | None = None) -> None:
+        if busy is None:
+            busy = self._main_vm.is_busy()
+        modules = self._main_vm.submodules
+        self._busy_spinner.setVisible(
+            busy or self._activity_active or self._search_active or modules.loading,
+        )
+        if self._compare_dialog is not None:
+            enabled = modules.available and not (busy or modules.busy)
+            self._compare_dialog.set_gitlink_enabled(enabled)
 
     def _on_error(self, message: str) -> None:
         """Show error in the status bar and as a toast popup."""
         self._status.showMessage(f"Error: {message}", 8000)
+        # A toast in this corner would cover the hook report and its Cancel button.
+        hooks = self._main_vm.commit_hooks
+        if hooks.active or (hooks.report and hooks.report.title == message):
+            return
         self._show_toast(message)
+
+    def _dismiss_toast(self) -> None:
+        if getattr(self, "_toast_label", None) is not None:
+            try:
+                self._toast_label.hide()
+                self._toast_label.deleteLater()
+            except RuntimeError:
+                pass
+            self._toast_label = None
 
     def _show_toast(self, message: str) -> None:
         """Display a short-lived notification in the bottom-right corner.
@@ -1774,13 +2485,7 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QEvent, QObject, QTimer
         from PySide6.QtWidgets import QPushButton, QWidget
 
-        if hasattr(self, "_toast_label") and self._toast_label is not None:
-            try:
-                self._toast_label.hide()
-                self._toast_label.deleteLater()
-            except RuntimeError:
-                pass
-            self._toast_label = None
+        self._dismiss_toast()
 
         toast_timeout_ms = 12_000
 
@@ -1890,6 +2595,22 @@ class MainWindow(QMainWindow):
         self._graph_table.set_divider_positions(positions)
 
     def _on_repository_changed(self, path: str | None) -> None:
+        if self._interactive_rebase_dialog and self._interactive_rebase_dialog.isVisible():
+            self._interactive_rebase_dialog.close()
+        if self._patch_dialog and self._patch_dialog.isVisible():
+            self._patch_dialog.close()
+        if self._reflog_dialog is not None and self._reflog_dialog.isVisible():
+            self._reflog_dialog.close()
+        if self._worktree_dialog is not None and self._worktree_dialog.isVisible():
+            self._worktree_dialog.close()
+        if self._submodule_dialog is not None and self._submodule_dialog.isVisible():
+            self._submodule_dialog.close()
+        if self._submodule_compare_dialog is not None:
+            self._submodule_compare_dialog.close()
+        self._submodule_comparison.set_repository(None)
+        if self._compare_dialog is not None:
+            self._compare_dialog.close()
+        self._comparison.set_repository(path)
         if self._file_history_dialog is not None:
             self._file_history_dialog.close()
         self._restore_graph_layout(path)
@@ -1910,13 +2631,41 @@ class MainWindow(QMainWindow):
         manager = self._main_vm.repository_manager()
         repo_open = manager is not None and manager.is_open
         busy = self._main_vm.is_busy()
-        for action in (
-            self._action_fetch,
-            self._action_push,
-            self._action_manage_remotes,
-        ):
+        paused = self._main_vm.command_processor().sequence_active
+        self._action_worktrees.setEnabled(repo_open and not manager.is_bare and not busy
+                                         and not paused)
+        self._action_submodules.setEnabled(repo_open and not manager.is_bare and not busy)
+        for action in self._history_actions():
             action.setEnabled(repo_open and not busy)
-        self._action_pull.setEnabled(repo_open and not busy and manager.cli is None)
+        self._action_interactive_rebase.setEnabled(
+            repo_open and not busy and not manager.is_bare and not self._main_vm.conflict_state()
+            and not paused,
+        )
+        self._action_bisect.setEnabled(
+            repo_open and not busy and not manager.is_bare and not self._main_vm.conflict_state(),
+        )
+        self._action_export_patch.setEnabled(repo_open and not busy and not manager.is_bare)
+        for action in (self._action_apply_patch, self._action_apply_series):
+            action.setEnabled(self._action_interactive_rebase.isEnabled() and not paused)
+        if paused:
+            self._action_amend.setEnabled(False)
+        targets = self._main_vm.remote_targets()
+        labels = self._main_vm.remote_action_labels(targets)
+        for key, action in (
+            ("fetch", self._action_fetch),
+            ("pull", self._action_pull),
+            ("push", self._action_push),
+        ):
+            label = labels[key]
+            action.setData(targets)
+            action.setText("&" + label.replace("&", "&&"))
+            shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
+            tip = f"{label} ({shortcut})" if shortcut else label
+            action.setToolTip(tip)
+            action.setStatusTip(tip)
+            action.setEnabled(repo_open and not busy and not paused
+                              and (key != "pull" or manager.cli is None))
+        self._action_manage_remotes.setEnabled(repo_open and not busy and not paused)
         self._update_stash_actions()
 
     def _update_stash_actions(self) -> None:
@@ -1942,7 +2691,8 @@ class MainWindow(QMainWindow):
         manager = self._main_vm.repository_manager()
         repo_open = manager is not None and manager.is_open
         busy = self._main_vm.is_busy()
-        if not repo_open or busy or manager.cli:
+        if (not repo_open or busy or manager.cli
+                or self._main_vm.command_processor().sequence_active):
             self._action_stash_push.setEnabled(False)
             self._action_stash_pop.setEnabled(False)
             return
@@ -2020,13 +2770,63 @@ class MainWindow(QMainWindow):
             return
         self._open_repository_async(manager)
 
-    def _open_settings_dialog(self) -> None:
+    def _open_hook_settings(self) -> None:
+        self._open_settings_dialog(show_hooks=True)
+
+    def _open_settings_dialog(self, *, show_hooks: bool = False) -> None:
         """Show the :class:`SettingsDialog` (modal)."""
+        interface = {k: self._config[k] for k in SETTINGS_KEYS} if not self._config_path else {}
+        self._main_vm.diff_preferences.save_to(interface)
+        interface["diff_view_mode"] = (
+            "full_document" if self._diff_view.view_mode() == DiffViewMode.FULL_DOCUMENT
+            else "changes_only"
+        )
+        hooks = self._main_vm.commit_hooks
         dialog = SettingsDialog(
             config_path=str(self._config_path) if self._config_path else None,
-            parent=self,
+            parent=self, interface=interface, repo_path=hooks.workdir,
+            hook_settings=hooks.settings if self._config_path is None else None,
         )
-        dialog.exec()
+        if show_hooks:
+            dialog.show_hook_settings()
+        dialog.commit_hooks_saved.connect(hooks.configure)
+        dialog.settings_saved.connect(self._apply_interface_settings)
+        try:
+            dialog.exec()
+        finally:
+            dialog.deleteLater()
+
+    def _apply_interface_settings(self, interface: dict) -> None:
+        """A cancelled draft or failed write never reaches the live views."""
+        self._config.update(interface)
+        theme = theme_from_config(self._config)
+        self._set_action_shortcuts()
+        unchanged = current_theme() == theme
+        apply_theme(QApplication.instance(), theme)
+        if unchanged:
+            self._refresh_icons(theme)
+        self._diff_view.set_save_shortcut(QKeySequence(interface["hotkeys"]["save_file"]))
+        if self._interactive_rebase_dialog is not None:
+            self._interactive_rebase_dialog.set_shortcuts(interface["hotkeys"])
+        self._main_vm.diff_preferences.set_split(interface["diff_split"])
+        self._main_vm.diff_preferences.set_image_mode(interface["image_diff_mode"])
+        self._diff_view.set_view_mode(
+            DiffViewMode.FULL_DOCUMENT if interface["diff_view_mode"] == "full_document"
+            else DiffViewMode.CHANGES_ONLY,
+        )
+        self._update_repo_actions()
+
+    def _open_publish_dialog(self, request) -> None:
+        from src.ui.dialogs.publish_branch_dialog import PublishBranchDialog
+
+        dialog = PublishBranchDialog(request, self)
+        self._main_vm.repository_changed.connect(dialog.reject)
+        try:
+            if dialog.exec() == PublishBranchDialog.DialogCode.Accepted:
+                remote, branch, track = dialog.selection()
+                self._main_vm.publish_branch(request, remote, branch, set_upstream=track)
+        finally:
+            dialog.deleteLater()
 
     def _open_remote_manage_dialog(self) -> None:
         """Show the :class:`RemoteManageDialog`; reflect changes via the VM.

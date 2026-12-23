@@ -27,8 +27,7 @@ re-paint the selection ring when the layout is rebuilt.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-from hashlib import md5
+from dataclasses import dataclass, replace
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import (
@@ -52,21 +51,23 @@ from PySide6.QtWidgets import (
     QGraphicsView,
 )
 
-from src.utils.theme import DARK_THEME, Theme
+from src.core.graph_v2 import _pick_branch_color
+from src.ui.widgets.graph_panel import (
+    _cell_color,
+    _checkmark_path,
+    _graph_font,
+    _icon_pen,
+    _monitor_path,
+    _row_color,
+)
+from src.utils.avatar import make_avatar_pixmap
+from src.utils.theme import DARK_THEME, Theme, contrast_text, current_theme, watch_theme
 from src.viewmodels.graph_viewmodel import GraphViewModel
 
 
 @dataclass(frozen=True)
 class RenderConfig:
-    """Visual constants for the graph widget.
-
-    Spatial dimensions are stable across themes; **colours** default
-    to :data:`src.utils.theme.DARK_THEME` so the scene background
-    matches the surrounding :class:`QGraphicsView` (which is styled
-    by the QSS in :mod:`src.utils.theme`). Stage 9 will introduce
-    user-customisable colours; for now the graph respects whatever
-    theme the rest of the app uses.
-    """
+    """Geometry and colours used by the graphics scene."""
 
     lane_width: int = 30
     lane_offset: int = 30
@@ -92,14 +93,7 @@ class RenderConfig:
 
 
 def _config_for_theme(theme: Theme | None) -> RenderConfig:
-    """Return a :class:`RenderConfig` whose colour fields come from ``theme``.
-
-    ``None`` falls back to :data:`DARK_THEME` — the historical default
-    that kept the graph looking the same as before the global
-    theming pass. Spatial constants are unchanged.
-    """
-    if theme is None:
-        return RenderConfig()
+    theme = theme or current_theme()
     return RenderConfig(
         background_color=theme.bg,
         text_color=theme.text,
@@ -109,14 +103,6 @@ def _config_for_theme(theme: Theme | None) -> RenderConfig:
         edge_color=theme.graph_edge,
         wip_color=theme.graph_wip,
     )
-
-
-def _icon_pen(color: QColor, width: float) -> QPen:
-    """Thin rounded-line pen for checkmarks and monitor glyphs."""
-    pen = QPen(color, width)
-    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-    return pen
 
 
 class GraphWidget(QGraphicsView):
@@ -130,8 +116,7 @@ class GraphWidget(QGraphicsView):
     The optional ``theme`` keyword lets the caller supply a
     :class:`src.utils.theme.Theme`; the scene background, text
     colours, edge colour, selection ring and WIP node colour are all
-    pulled from it. Omitting ``theme`` (the historical default) is
-    equivalent to passing :data:`DARK_THEME`.
+    pulled from it. By default the current application theme is used.
     """
 
     def __init__(
@@ -143,7 +128,9 @@ class GraphWidget(QGraphicsView):
     ) -> None:
         super().__init__(parent)
         self._view_model = view_model
-        self._cfg = _config_for_theme(theme)
+        self._base_font = self.font()
+        self._theme = theme or current_theme()
+        self._cfg = self._configure_graph(self._theme)
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
         self.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -164,9 +151,37 @@ class GraphWidget(QGraphicsView):
         self._shortcut_copy = QShortcut("Ctrl+Shift+C", self)
         self._shortcut_copy.activated.connect(self._copy_structure)
 
-        # Pull the current state (in case the ViewModel emitted
-        # before the widget was wired up — common during tests).
         self._on_graph_updated([])
+        watch_theme(self._apply_theme)
+
+    def _configure_graph(self, theme: Theme) -> RenderConfig:
+        self.setFont(_graph_font(self._base_font, theme))
+        cfg = _config_for_theme(theme)
+        height = self.fontMetrics().height()
+        return replace(
+            cfg, row_height=max(cfg.row_height, height * 2 + 8),
+            ref_chip_height=max(cfg.ref_chip_height, height + 2),
+        )
+
+    def _apply_theme(self, theme: Theme) -> None:
+        vertical, horizontal = self.verticalScrollBar(), self.horizontalScrollBar()
+        top = vertical.value() / self._cfg.row_height
+        at_start = vertical.value() == vertical.minimum()
+        at_end = vertical.value() == vertical.maximum()
+        left = horizontal.value()
+        self._theme = theme
+        self._cfg = self._configure_graph(theme)
+        self.setBackgroundBrush(QColor(self._cfg.background_color))
+        # Scene items own brushes and fonts. Rebuild from the cached rows,
+        # retaining both the selection and the search highlights.
+        self._on_graph_updated(self._rows)
+        if at_start:
+            vertical.setValue(vertical.minimum())
+        elif at_end:
+            vertical.setValue(vertical.maximum())
+        else:
+            vertical.setValue(round(top * self._cfg.row_height))
+        horizontal.setValue(left)
 
     # ----- public API ---------------------------------------------------
 
@@ -214,7 +229,16 @@ class GraphWidget(QGraphicsView):
             self._draw_placeholder("No commits to display")
             return
 
-        # Pass 1: connecting lines (drawn behind nodes).
+        # Measure actual chips first, including commits with multiple refs.
+        # Their rightmost edge determines where the lanes can safely start.
+        label_width = RenderConfig.branch_label_width
+        for row in rows:
+            chips = self._draw_branch_labels(row, self._row_y(row["row"]))
+            if chips:
+                label_width = max(label_width, round(chips[-1].sceneBoundingRect().right()))
+        self._cfg = replace(self._cfg, branch_label_width=label_width)
+
+        # Connecting lines are drawn behind nodes.
         row_by_sha: dict[str, dict] = {r["sha"]: r for r in rows}
         for row in rows:
             for parent_sha in row["parents"]:
@@ -242,6 +266,7 @@ class GraphWidget(QGraphicsView):
 
     def _draw_placeholder(self, message: str) -> None:
         text = QGraphicsSimpleTextItem(message)
+        text.setFont(self.font())
         text.setBrush(QColor(self._cfg.dim_text_color))
         self._scene.addItem(text)
         self._placeholder = text
@@ -272,13 +297,12 @@ class GraphWidget(QGraphicsView):
         x = self._lane_x(row["lane"])
         y = self._row_y(row["row"])
         is_wip = row["sha"] == "WIP"
+        color = _row_color(row, self._theme)
         if is_wip:
-            color = QColor(self._cfg.wip_color)
             radius = self._cfg.wip_node_radius
             pen = QPen(color, 1, Qt.PenStyle.SolidLine)
             brush = QBrush(QColor(self._cfg.background_color))
         else:
-            color = QColor(row["color"])
             radius = self._cfg.node_radius
             pen = QPen(QColor(self._cfg.background_color), 1)
             brush = QBrush(color)
@@ -310,14 +334,6 @@ class GraphWidget(QGraphicsView):
             av_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
             self._scene.addItem(av_item)
 
-        # Branch labels drawn in the column to the left of the graph.
-        # Branches (with their ``is_head`` / ``is_remote`` flags) are
-        # rendered here so the user sees the branch name next to the
-        # commit it points at. When a branch is also the currently
-        # checked-out one, a checkmark is drawn to its left; local
-        # branches get a small monitor glyph to their right.
-        self._draw_branch_labels(row, y)
-
         # Ref chips (HEAD / tag) — drawn just above the subject.
         # Branches are no longer listed here; they live in the left
         # column. ``HEAD`` is suppressed whenever an ``is_head``
@@ -344,13 +360,13 @@ class GraphWidget(QGraphicsView):
         subject_color = QColor(self._cfg.dim_text_color) if is_wip else QColor(self._cfg.text_color)
         subject_item.setBrush(subject_color)
         subject_item.setFont(self.font())
-        subject_item.setPos(text_x, y - subject_item.boundingRect().height() / 2)
+        subject_item.setPos(text_x, y - subject_item.boundingRect().height())
         self._scene.addItem(subject_item)
 
         sha_item = QGraphicsSimpleTextItem(row["short_sha"])
         sha_item.setBrush(QColor(self._cfg.dim_text_color))
         sha_item.setFont(self.font())
-        sha_item.setPos(text_x, y + 4)
+        sha_item.setPos(text_x, y + 1)
         self._scene.addItem(sha_item)
 
     def _draw_branch_labels(self, row: dict, y: float) -> list[QGraphicsItem]:
@@ -384,8 +400,6 @@ class GraphWidget(QGraphicsView):
         pad = 5
         gap = 3
         avatar_size = icon_size + 4
-        commit_color = QColor(row["color"])
-        chip_text_color = QColor("#FFFFFF")
 
         fm = self.fontMetrics()
         avatar = self._avatar_for(
@@ -410,9 +424,10 @@ class GraphWidget(QGraphicsView):
             reserved = pad * 2 + (icon_size + gap if is_head else 0) + \
                        (gap + icon_size if not is_remote else 0) + \
                        gap + avatar_size
-            max_text_w = self._cfg.branch_label_width - column_margin - reserved
-            if max_text_w < 20:
-                max_text_w = 60
+            max_text_w = max(
+                RenderConfig.branch_label_width - column_margin - reserved,
+                fm.horizontalAdvance("M") * 8,
+            )
             if fm.horizontalAdvance(display) > max_text_w:
                 display = fm.elidedText(
                     display, Qt.TextElideMode.ElideRight, max_text_w,
@@ -429,16 +444,17 @@ class GraphWidget(QGraphicsView):
                 content_w += gap + icon_size
             content_w += gap + avatar_size + pad
 
-            # Высота подложки ветки = диаметр ноды коммита
-            chip_h = self._cfg.node_radius * 2
+            chip_h = max(self._cfg.node_radius * 2, fm.height() + 4)
             chip_center_y = chip_h / 2
+            branch_color = _cell_color(_pick_branch_color(branch["name"]), self._theme)
+            chip_text_color = QColor(contrast_text(branch_color))
 
             # Rounded-rect chip.
             chip_path = QPainterPath()
             chip_path.addRoundedRect(QRectF(0, 0, content_w, chip_h), 4, 4)
             chip = QGraphicsPathItem(chip_path)
-            chip.setBrush(QBrush(commit_color))
-            chip.setPen(QPen(commit_color, 0))
+            chip.setBrush(QBrush(branch_color))
+            chip.setPen(QPen(branch_color, 0))
             chip.setPos(cursor_x, y - chip_center_y)
             self._scene.addItem(chip)
             items.append(chip)
@@ -447,7 +463,7 @@ class GraphWidget(QGraphicsView):
 
             # Checkmark.
             if is_head:
-                ck = self._make_icon_checkmark(icon_size)
+                ck = QGraphicsPathItem(_checkmark_path(icon_size))
                 ck.setBrush(QBrush(Qt.BrushStyle.NoBrush))
                 ck.setPen(_icon_pen(chip_text_color, 1.6))
                 ck.setParentItem(chip)
@@ -468,7 +484,7 @@ class GraphWidget(QGraphicsView):
 
             # Monitor icon for local branches.
             if not is_remote:
-                mn = self._make_icon_monitor(icon_size)
+                mn = QGraphicsPathItem(_monitor_path(icon_size))
                 mn.setBrush(QBrush(Qt.BrushStyle.NoBrush))
                 mn.setPen(_icon_pen(chip_text_color, 1.2))
                 mn.setParentItem(chip)
@@ -485,41 +501,7 @@ class GraphWidget(QGraphicsView):
         self._branch_label_items[row["sha"]] = items
         return items
 
-    # ----- icon helpers (unparented, local coords) ---------------------
-
-    @staticmethod
-    def _make_icon_checkmark(size: int) -> QGraphicsPathItem:
-        """Checkmark path in local ``(0, 0) .. (size, size)`` coords."""
-        path = QPainterPath()
-        path.moveTo(0, size * 0.55)
-        path.lineTo(size * 0.32, size * 0.92)
-        path.lineTo(size, size * 0.08)
-        return QGraphicsPathItem(path)
-
-    @staticmethod
-    def _make_icon_monitor(size: int) -> QGraphicsPathItem:
-        """Monitor glyph path in local ``(0, 0) .. (size, size)`` coords."""
-        path = QPainterPath()
-        screen_h = size * 0.7
-        path.addRoundedRect(QRectF(0, 0, size, screen_h), 1.2, 1.2)
-        nx = size / 2
-        ntop = screen_h
-        nbot = screen_h + size * 0.18
-        path.moveTo(nx, ntop)
-        path.lineTo(nx, nbot)
-        base_h = size * 0.32
-        path.moveTo(nx - base_h, nbot)
-        path.lineTo(nx + base_h, nbot)
-        return QGraphicsPathItem(path)
-
     # ----- avatars ------------------------------------------------------
-
-    # A small palette of semi-transparent colours for user-avatar circles.
-    # Picked to look distinct from the 12 branch palette colours.
-    _AVATAR_COLORS: tuple[str, ...] = (
-        "#C44A2B", "#B85C8C", "#9A6E3A", "#5B7FA5",
-        "#8B5CF6", "#3B82A0", "#D97706", "#6D8EA0",
-    )
 
     def _avatar_for(
         self, seed: str, size: int = 14, *, shape: str = "square",
@@ -533,82 +515,30 @@ class GraphWidget(QGraphicsView):
             seed = "?"
         cache_key = f"{seed}_{size}_{shape}"
         if cache_key not in self._avatar_cache:
-            h_bytes = md5(seed.encode()).digest()  # noqa: S324
-            fg = QColor(self._AVATAR_COLORS[h_bytes[0] % len(self._AVATAR_COLORS)])
-            bg = QColor("#F4F4F4")
-
-            # 5×5 symmetric grid — left 3 columns from hash, right 2
-            # are the horizontal mirror.
-            grid = [[False] * 5 for _ in range(5)]
-            bits = int.from_bytes(h_bytes[3:6], "big")
-            for row in range(5):
-                for col in range(3):
-                    if bits & (1 << (row * 3 + col)):
-                        grid[row][col] = True
-                        grid[row][4 - col] = True
-
-            cell = size / 5.0
-            pix = QPixmap(size, size)
-            pix.fill(Qt.GlobalColor.transparent)
-            painter = QPainter(pix)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-            # Clip to the requested shape.
-            clip = QPainterPath()
-            margin = 1.0
-            d = size - margin * 2
-            if shape == "circle":
-                clip.addEllipse(QRectF(margin, margin, d, d))
-            else:
-                clip.addRoundedRect(QRectF(margin, margin, d, d), 3, 3)
-            painter.setClipPath(clip)
-
-            # Background.
-            painter.setBrush(QBrush(bg))
-            painter.setPen(QPen(Qt.PenStyle.NoPen))
-            painter.drawRect(QRectF(0, 0, size, size))
-
-            # Filled cells.
-            painter.setBrush(QBrush(fg))
-            for row in range(5):
-                for col in range(5):
-                    if grid[row][col]:
-                        painter.drawRect(
-                            QRectF(col * cell, row * cell, cell, cell),
-                        )
-
-            # Outline.
-            painter.setClipping(False)
-            outline = QPen(fg.darker(120), 1)
-            painter.setPen(outline)
-            painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
-            if shape == "circle":
-                painter.drawEllipse(QRectF(margin, margin, d, d))
-            else:
-                painter.drawRoundedRect(QRectF(margin, margin, d, d), 3, 3)
-
-            painter.end()
-            self._avatar_cache[cache_key] = pix
+            self._avatar_cache[cache_key] = make_avatar_pixmap(
+                seed, size, shape=shape, inner_border=shape != "circle",
+            )
         return self._avatar_cache[cache_key]
 
     def _draw_ref_chip(
         self, label: str, x: float, y: float, color: QColor,
     ) -> QGraphicsRectItem:
         text = QGraphicsSimpleTextItem(label)
-        text.setBrush(QColor(self._cfg.text_color))
+        text.setBrush(QColor(contrast_text(color)))
         text.setFont(self.font())
         # First lay out the text to measure it, then place the chip.
         chip_padding = self._cfg.ref_chip_padding
         chip_height = self._cfg.ref_chip_height
         width = text.boundingRect().width() + chip_padding * 2
-        chip = QGraphicsRectItem(QRectF(x, y, width, chip_height))
+        chip = QGraphicsRectItem(QRectF(0, 0, width, chip_height))
+        chip.setPos(x, y)
         chip.setBrush(QBrush(color))
         chip.setPen(QPen(color, 0))
         self._scene.addItem(chip)
         text.setParentItem(chip)
         text.setPos(
             (width - text.boundingRect().width()) / 2,
-            (chip_height - text.boundingRect().height()) / 2 + 2,
+            (chip_height - text.boundingRect().height()) / 2,
         )
         return chip
 
@@ -661,11 +591,11 @@ class GraphWidget(QGraphicsView):
         elif parent["sha"] == child["parents"][0]:
             # First parent, same lineage or a branch-off: the child's
             # branch colour is the one that defines this edge.
-            edge_color = QColor(child["color"])
+            edge_color = _row_color(child, self._theme)
         else:
             # Merge from a different branch: the parent's colour
             # represents the branch being merged in.
-            edge_color = QColor(parent["color"])
+            edge_color = _row_color(parent, self._theme)
         pen = QPen(edge_color, self._cfg.edge_width)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         item = QGraphicsPathItem(path)
@@ -691,7 +621,8 @@ class GraphWidget(QGraphicsView):
             parents = ", ".join(p[:7] for p in row.get("parents", [])) or "(root)"
             lines.append(
                 f"Row {row['row']:>3} | {row['sha'][:12]:>12} | lane {row['lane']} | "
-                f"{row['color']} | refs={row.get('refs', [])!r} | parents={parents}\n"
+                f"{_row_color(row, self._theme).name()} | "
+                f"refs={row.get('refs', [])!r} | parents={parents}\n"
                 f"{branch_block}"
             )
         text = "\n".join(lines)
@@ -712,7 +643,9 @@ class GraphWidget(QGraphicsView):
                     QPen(QColor(self._cfg.selection_color), self._cfg.selection_ring_width),
                 )
             elif sha in self._highlighted_shas:
-                node.setPen(QPen(QColor("#A3BE8C"), 2))
+                node.setPen(QPen(QColor(self._theme.success), 2))
+            elif sha == "WIP":
+                node.setPen(QPen(QColor(self._cfg.wip_color), 1))
             else:
                 node.setPen(QPen(QColor(self._cfg.background_color), 1))
 

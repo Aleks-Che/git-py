@@ -25,7 +25,11 @@ def _click_gutter(qtbot, editor, block):
     editor.setTextCursor(QTextCursor(editor.document().findBlockByNumber(block)))
     editor.ensureCursorVisible()
     cursor_rect = editor.cursorRect()
-    qtbot.mouseMove(editor.viewport(), QPoint(cursor_rect.x() + 50, cursor_rect.center().y()))
+    # At high DPI the right pane can be outside the offscreen desktop.
+    # Deliver through the actual window so Qt still hit-tests the viewport.
+    window = editor.window()
+    point = QPoint(cursor_rect.x() + 50, cursor_rect.center().y())
+    qtbot.mouseMove(window.windowHandle(), editor.viewport().mapTo(window, point))
     assert editor._line_number_area._hovered_block == block
     rect = editor._line_number_area.action_rect_for_block(block)
     qtbot.mouseClick(editor._line_number_area, Qt.MouseButton.LeftButton, pos=rect.center())
@@ -33,6 +37,8 @@ def _click_gutter(qtbot, editor, block):
 
 def test_hover_plus_minus_and_readd(qtbot, tmp_path):
     dialog = _dialog(qtbot, tmp_path)
+    # Wait for the scaled splitter geometry before mapping the first mouse move.
+    qtbot.waitExposed(dialog)
     assert dialog._splitter.orientation() == Qt.Orientation.Vertical
     assert dialog._sources.count() == 2
     assert not dialog._button_box.button(dialog._button_box.StandardButton.Ok).isEnabled()

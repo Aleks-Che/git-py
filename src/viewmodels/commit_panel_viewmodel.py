@@ -27,16 +27,23 @@ files and prepares data. The actual commit is created by
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
 import pygit2
 from PySide6.QtCore import QObject, QThreadPool, Signal, Slot
 
+from src.core.amend import AmendPreview, preview_amend
 from src.core.exceptions import GitError
-from src.core.file_diff import read_workdir_file_diff, workdir_file_diff
+from src.core.file_diff import workdir_file_diff
 from src.core.line_stats import PanelLineStats, read_panel_line_stats
 from src.core.models import FileChange, FileStatus
+from src.core.partial_patch import (
+    SelectionSnapshot,
+    capture_selection_snapshot,
+    read_selection_diff,
+)
 from src.core.repository import RepositoryManager
 from src.core.staged_diff import read_staged_snapshot, staged_identity
 from src.core.status import STAGED_FLAGS, UNSTAGED_FLAGS
@@ -48,6 +55,22 @@ from src.utils.image_preview import is_image_path
 from src.utils.latest_worker import LatestWorker
 from src.viewmodels.commands import CommandProcessor
 from src.viewmodels.file_editor_viewmodel import FileEditorViewModel
+
+
+@dataclass(frozen=True)
+class AmendRequest:
+    """Exactly the target, staged contents and message presented for confirmation."""
+
+    preview: AmendPreview
+    message: str
+
+
+def _read_amend_preview(path: str) -> AmendPreview:
+    repo = RepositoryManager(path)
+    try:
+        return preview_amend(repo)
+    finally:
+        repo.close()
 
 
 def _generate_message(path: str, identity: str, settings: AISettings) -> CommitMessage:
@@ -78,6 +101,9 @@ class CommitPanelViewModel(QObject):
     """Emitted with the new selected path (or ``None``)."""
 
     diff_loading_changed = Signal(bool)
+    amend_changed = Signal()
+    amend_loading_changed = Signal(bool)
+    amend_confirmation_requested = Signal(object)
 
     diff_ready = Signal(str)
     """Emitted with the unified-diff text for the selected file."""
@@ -118,13 +144,24 @@ class CommitPanelViewModel(QObject):
         super().__init__(parent)
         self._config_path = config_path
         self._async_enabled = async_enabled
-        self.file_editor = FileEditorViewModel(
-            command_processor if command_processor is not None else CommandProcessor(self),
-            self, async_enabled=async_enabled,
+        self._amend_loader = LatestWorker(self)
+        self._amend_loader.finished.connect(self._amend_loaded)
+        self._amend_loader.failed.connect(self._amend_failed)
+        self._amend_loader.busy_changed.connect(self._set_amend_loading)
+        self.amend_loading = False
+        self.amend_preview: AmendPreview | None = None
+        self._ordinary_draft = ("", "")
+        self._tab_drafts: dict[Path, tuple[str, str]] = {}
+        self._processor = (
+            command_processor if command_processor is not None else CommandProcessor(self)
         )
+        self.file_editor = FileEditorViewModel(self._processor, self, async_enabled=async_enabled)
         self.file_editor.error_occurred.connect(self.error_occurred)
         self.file_editor.saved.connect(self.refresh_status)
         self.file_editor.editing_finished.connect(self.refresh_selected_diff)
+        self._editor_busy = False
+        self._processor.stack_changed.connect(self._sync_editor_block)
+        self._sync_editor_block()
         self._diff_loader = LatestWorker(self)
         self._diff_loader.busy_changed.connect(self.diff_loading_changed)
         self._diff_loader.finished.connect(self._on_diff_loaded)
@@ -149,6 +186,7 @@ class CommitPanelViewModel(QObject):
         self._selected_file: str | None = None
         self._selected_file_staged: bool = False
         self._current_diff: str | None = None
+        self.selection_snapshot: SelectionSnapshot | None = None
         self._commit_summary: str = ""
         self._commit_description: str = ""
         # R3.2 (P5): batch-mode flag for the stage_all / unstage_all
@@ -175,6 +213,10 @@ class CommitPanelViewModel(QObject):
     def staged_paths_set(self) -> set[str]:
         """Return the staged paths as a set (fast ``in`` lookups)."""
         return set(self._staged_files)
+
+    def status_flags(self, path: str) -> int:
+        """Combined index and worktree flags from the currently displayed status."""
+        return self._raw_status.get(path, 0)
 
     def unstaged_paths(self) -> list[str]:
         """Return paths with working-tree changes not recorded in the index."""
@@ -275,6 +317,12 @@ class CommitPanelViewModel(QObject):
 
     # ----- repository binding -----------------------------------------
 
+    def set_open_tabs(self, paths: list[str]) -> None:
+        """Only live tabs retain their ordinary commit draft, in memory."""
+        self._tab_drafts = {
+            path: self._tab_drafts.get(path, ("", "")) for path in map(Path, paths)
+        }
+
     def set_repository(
         self,
         manager: RepositoryManager | None,
@@ -283,9 +331,8 @@ class CommitPanelViewModel(QObject):
     ) -> None:
         """Bind (or unbind) the repository the panel reads from.
 
-        On every bind the message fields and the file selection are
-        cleared and the status is refreshed. ``manager=None`` is the
-        close path: the panel becomes empty.
+        Clear the file selection and restore only the new tab's ordinary
+        draft. Untabbed bindings and closed tabs start with empty fields.
 
         Pass ``refresh=False`` to defer the status re-read so the
         caller can batch it inside a background worker.
@@ -293,6 +340,11 @@ class CommitPanelViewModel(QObject):
         if not self.file_editor.finish_editing():
             return
         self.cancel_diff_loading()
+        self.cancel_amend()
+        if self._repo and self._repo.path and Path(self._repo.path) in self._tab_drafts:
+            self._tab_drafts[Path(self._repo.path)] = self._commit_summary, self._commit_description
+        path = Path(manager.path) if manager and manager.path else None
+        draft = self._tab_drafts.get(path, ("", "")) if path is not None else ("", "")
         self._stats_loader.invalidate()
         self._set_line_stats(PanelLineStats())
         self._repo = manager
@@ -301,18 +353,104 @@ class CommitPanelViewModel(QObject):
         self._selected_file = None
         self._selected_file_staged = False
         self._current_diff = None
-        self._commit_summary = ""
-        self._commit_description = ""
+        self._commit_summary, self._commit_description = draft
         self.selected_file_changed.emit(None)
         self.diff_ready.emit("")
         self.diff_pair_ready.emit("", "")
-        self.commit_summary_changed.emit("")
-        self.commit_description_changed.emit("")
-        self.commit_message_changed.emit("")
+        self.commit_summary_changed.emit(self._commit_summary)
+        self.commit_description_changed.emit(self._commit_description)
+        self.commit_message_changed.emit(self.combined_commit_message())
         if refresh:
             self.refresh_status()
 
     # ----- verb methods ------------------------------------------------
+
+    def cancel_amend(self) -> None:
+        """Restore the normal draft both on cancellation and after a successful amend."""
+        self._amend_loader.invalidate()
+        if self.amend_preview is not None:
+            self.amend_preview = None
+            self._set_draft(*self._ordinary_draft)
+            self._ordinary_draft = ("", "")
+        self.amend_changed.emit()
+
+    def _set_draft(self, summary: str, description: str) -> None:
+        self._commit_summary, self._commit_description = summary, description
+        self.commit_summary_changed.emit(summary)
+        self.commit_description_changed.emit(description)
+        self.commit_message_changed.emit(self.combined_commit_message())
+        self.generation_status_changed.emit("")
+
+    def set_amend_mode(self, enabled: bool) -> None:
+        if not enabled:
+            self.cancel_amend()
+        elif self.amend_preview is None:
+            self._load_amend(confirm=False)
+
+    def prepare_amend(self) -> None:
+        """Re-read staging after editing. Never silently retarget a different HEAD."""
+        if self.amend_preview is not None and self.has_commit_input():
+            self._load_amend(confirm=True)
+
+    def _load_amend(self, *, confirm: bool) -> None:
+        if self.amend_loading:
+            return
+        if self._repo is None or not self._repo.is_open or self.is_generating:
+            self.amend_changed.emit()
+            self.error_occurred.emit("Open a repository and finish message generation first.")
+            return
+        if self._async_enabled:
+            self._amend_loader.submit(confirm, partial(_read_amend_preview, self._repo.path))
+            return
+        try:
+            preview = preview_amend(self._repo)
+        except GitError as exc:
+            self._amend_failed(confirm, exc)
+        else:
+            self._amend_loaded(confirm, preview)
+
+    @Slot(bool)
+    def _set_amend_loading(self, loading: bool) -> None:
+        self.amend_loading = loading
+        self.amend_loading_changed.emit(loading)
+
+    @Slot(object, object)
+    def _amend_failed(self, _confirm: bool, error: Exception) -> None:
+        self.amend_changed.emit()
+        self.error_occurred.emit(str(error))
+
+    @staticmethod
+    def _split_message(message: str) -> tuple[str, str]:
+        summary, _, rest = message.rstrip("\n").partition("\n")
+        return summary, rest.removeprefix("\n")
+
+    @Slot(object, object)
+    def _amend_loaded(self, confirm: bool, preview: AmendPreview) -> None:
+        if not confirm:
+            self._ordinary_draft = (self._commit_summary, self._commit_description)
+            self.amend_preview = preview
+            self._set_draft(*self._split_message(preview.message))
+            self.amend_changed.emit()
+            return
+        target = self.amend_preview
+        if target is None:
+            return
+        if (target.repo_path, target.sha, target.branch) != (
+            preview.repo_path, preview.sha, preview.branch,
+        ):
+            self.error_occurred.emit("HEAD changed. Turn Amend off and on to review the new tip.")
+            return
+        self.amend_preview = preview
+        self.amend_changed.emit()
+        self.amend_confirmation_requested.emit(AmendRequest(preview, self.amend_message()))
+
+    def amend_message(self) -> str:
+        """Preserve unconventional spacing when only staged content changed."""
+        if self.amend_preview is not None:
+            original = self.amend_preview.message
+            if self._split_message(original) == (self._commit_summary, self._commit_description):
+                return original
+        return self.combined_commit_message()
 
     @property
     def is_generating(self) -> bool:
@@ -484,6 +622,20 @@ class CommitPanelViewModel(QObject):
         self._set_line_stats(None)
         self.error_occurred.emit(str(error))
 
+    def _index_blocked(self, *, batch: bool = False) -> bool:
+        if self._editor_busy:
+            self.error_occurred.emit("Wait for the current operation before changing the index.")
+            return True
+        # MainViewModel already checked Git's live markers before the batch.
+        # A standalone click can precede the next background status refresh.
+        blocked = (
+            self._processor.bisect_active if batch
+            else self._processor.bisect_in_progress(self._repo)
+        )
+        if blocked:
+            self.error_occurred.emit("Finish or reset the active bisect first.")
+        return blocked
+
     def stage_file(self, path: str) -> None:
         """Add ``path`` to the index (``git add <path>``).
 
@@ -503,6 +655,8 @@ class CommitPanelViewModel(QObject):
         batch owner is responsible for the trailing refresh.
         """
         if self._repo is None or not self._repo.is_open:
+            return
+        if self._index_blocked(batch=self._batch_refresh):
             return
         try:
             self._repo.stage_file(path)
@@ -587,6 +741,8 @@ class CommitPanelViewModel(QObject):
         """
         if self._repo is None or not self._repo.is_open:
             return
+        if self._index_blocked(batch=self._batch_refresh):
+            return
         from src.core.operations import unstage_changes
 
         try:
@@ -614,8 +770,19 @@ class CommitPanelViewModel(QObject):
         self._compute_and_emit_diff(path)
         return True
 
+    def set_editor_busy(self, busy: bool) -> None:
+        self._editor_busy = busy
+        self._sync_editor_block()
+
+    def _sync_editor_block(self) -> None:
+        # A finished worker must not enable an editor that cannot save during bisect.
+        blocked = self._editor_busy or self._processor.bisect_active
+        if self.file_editor.blocked != blocked:
+            self.file_editor.set_blocked(blocked)
+
     def begin_file_editing(self) -> None:
-        if self._repo is None or self._selected_file is None or not self._repo.storage.workdir:
+        if (self._repo is None or not self._repo.is_open or self._selected_file is None
+                or not self._repo.storage.workdir or self._index_blocked()):
             return
         config = load_config(self._config_path or default_config_path())
         self.cancel_diff_loading()
@@ -766,6 +933,7 @@ class CommitPanelViewModel(QObject):
 
     def cancel_diff_loading(self) -> None:
         self._diff_loader.invalidate()
+        self.selection_snapshot = None
         self._current_diff_path = None
         self._full_document_requested = False
 
@@ -798,24 +966,37 @@ class CommitPanelViewModel(QObject):
         key = (path, context_lines)
         if self._async_enabled:
             self._diff_loader.submit(key, partial(
-                read_workdir_file_diff, self._repo.path, path,
+                read_selection_diff, self._repo.path, path,
                 self._current_diff_staged, context_lines,
             ))
             return
         try:
             text = self.build_diff_text(path, self._current_diff_staged, context_lines)
+            snapshot = capture_selection_snapshot(
+                self._repo, path, self._current_diff_staged, context_lines, text,
+            )
         except GitError as exc:
             self._on_diff_failed(key, exc)
         else:
-            self._on_diff_loaded(key, text)
+            self._on_diff_loaded(key, (text, snapshot))
 
     @Slot(object, object)
-    def _on_diff_loaded(self, key: tuple, text: str) -> None:
+    def _on_diff_loaded(
+        self, key: tuple, result: tuple[str, SelectionSnapshot | None],
+    ) -> None:
         _, context_lines = key
+        text, snapshot = result
         if context_lines == _FULL_DOCUMENT_CONTEXT_LINES:
             self._full_document_requested = False
+            if self.selection_snapshot is not None and (
+                snapshot is None or not self.selection_snapshot.same_source(snapshot)
+            ):
+                self.selection_snapshot = None
+                self._on_diff_failed(key, GitError("The file changed. Reload the diff."))
+                return
             self.diff_pair_ready.emit(self._current_diff or "", text)
         else:
+            self.selection_snapshot = snapshot
             self._current_diff = text
             self.diff_ready.emit(text)
             self.diff_pair_ready.emit(text, "")

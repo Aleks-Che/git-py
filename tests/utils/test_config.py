@@ -14,10 +14,12 @@ import json
 from pathlib import Path
 
 import pytest
+from src.core.graph_v2 import BRANCH_PALETTE
 from src.utils.config import (
     _DEFAULT_CONFIG,
     load_config,
     load_push_timeout,
+    normalize_config,
     save_config,
 )
 
@@ -189,6 +191,20 @@ def test_load_config_with_invalid_json_returns_defaults(tmp_path: Path) -> None:
     ("window_size", [2**40, 800]),
     ("diff_view_mode", []),
     ("diff_view_mode", {}),
+    ("theme", "unknown"),
+    ("theme", []),
+    ("branch_colors", None),
+    ("branch_colors", "#001122"),
+    ("branch_colors", list(BRANCH_PALETTE[:-1])),
+    ("branch_colors", [*BRANCH_PALETTE[:-1], "#11223344"]),
+    ("branch_colors", [*BRANCH_PALETTE[:-1], "#0x0011"]),
+    ("branch_colors", [*BRANCH_PALETTE[:-1], {}]),
+    ("diff_font_size", 25),
+    ("diff_font_size", 7),
+    ("graph_font_size", -1),
+    ("graph_font_size", False),
+    ("graph_font_size", 9.0),
+    ("graph_font_size", "12"),
     ("recent_repos", "repo"),
     ("active_repo", []),
     ("ai", []),
@@ -221,6 +237,47 @@ def test_config_keeps_valid_paths_and_nested_extension_keys(tmp_path):
     assert config["hotkeys"]["custom"] == "Alt+X"
     save_config(target, config)
     assert load_config(target)["future"] == {"enabled": True}
+
+
+@pytest.mark.parametrize("size", [0, 8, 24])
+def test_appearance_round_trip_and_old_defaults(tmp_path, size):
+    path = tmp_path / "config.json"
+    save_config(path, {"theme": "light"})
+    old = load_config(path)
+    assert old["theme"] == "light"
+    assert old["branch_colors"] == []
+    assert old["graph_font_size"] == old["diff_font_size"] == 0
+    old["branch_colors"] = [*BRANCH_PALETTE[:-1], "#aBcD39"]
+    old["graph_font_size"] = old["diff_font_size"] = size
+    save_config(path, old)
+    assert load_config(path) == old
+
+
+def test_broken_bindings_recover_by_action_and_preserve_extensions(tmp_path):
+    path = tmp_path / "config.json"
+    save_config(path, {"hotkeys": {
+        "undo": "Ctrl+Y",  # collision with redo after restoring the latter
+        "redo": "Ctrl+K, Alt+D",
+        "save_file": "Ctrl+O",
+        "push": "Ctrl+NoSuchKey",
+        "pull": "Alt+Shift",
+        "stash_pop": "a",
+        "fetch": "alt+ctrl+f8",
+        "custom": {"bindings": ["F9"]},
+    }})
+    repaired = load_config(path)
+    expected = dict(_DEFAULT_CONFIG["hotkeys"])
+    expected.update(fetch="Ctrl+Alt+F8", custom={"bindings": ["F9"]})
+    assert repaired["hotkeys"] == expected
+    save_config(path, repaired)
+    assert load_config(path)["hotkeys"] == expected
+    assert normalize_config({})["hotkeys"] == _DEFAULT_CONFIG["hotkeys"]
+
+
+def test_excessively_nested_local_json_falls_back_to_defaults(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text('{"future":' + "[" * 2000 + "]" * 2000 + "}")
+    assert load_config(path) == normalize_config({})
 
 
 @pytest.mark.parametrize("interval", [0, -10])

@@ -30,6 +30,7 @@ import time
 from collections import Counter
 from enum import Enum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
 import pygit2
@@ -41,6 +42,7 @@ from src.core.diff_parser import (
     filter_staged_diff_lines,
     parse_diff_lines,
 )
+from src.core.discard import DiscardScope, DiscardSnapshot, discard_files
 from src.core.exceptions import (
     AuthError,
     DirtyWorkTreeError,
@@ -52,6 +54,7 @@ from src.core.exceptions import (
     RebaseConflictError,
     StashSaveError,
 )
+from src.core.file_diff import MAX_PATCH_CONTEXT, extract_file_patch
 from src.core.models import BranchAttribution, CommitInfo, RemoteInfo
 from src.core.repository import RepositoryManager, unwrap
 
@@ -59,7 +62,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
-_FULL_DIFF_CONTEXT_LINES = 2**31 - 1
 DEFAULT_PUSH_TIMEOUT_SECONDS = 30 * 60
 
 
@@ -153,7 +155,13 @@ def commit_changes(
             sign = "+" if signature.offset >= 0 else "-"
             env[prefix + "DATE"] = f"@{signature.time} {sign}{minutes // 60:02}{minutes % 60:02}"
         args = ["--all"] if stage_all else []
-        repo.cli.git("commit", *args, "--allow-empty", "-m", message, env=env)
+        # The SHA-256 fallback uses Git even when the worktree has no hook
+        # grant. Keep that path equivalent to the native create_commit.
+        with TemporaryDirectory() as empty:
+            repo.cli.git(
+                "-c", f"core.hooksPath={Path(empty).as_posix()}", "commit", *args,
+                "--allow-empty", "--file=-", input_data=message.encode("utf-8"), env=env,
+            )
         return repo.head_commit
     with unwrap(repo) as r:
         try:
@@ -215,7 +223,7 @@ def create_branch(
                 raise InvalidRefError(f"Unknown target revision: {target_sha!r}") from exc
         try:
             r.create_branch(name, target_obj)
-        except pygit2.GitError as exc:
+        except (pygit2.GitError, pygit2.AlreadyExistsError, ValueError, OSError) as exc:
             raise GitError(f"Failed to create branch {name!r}: {exc}") from exc
     return name
 
@@ -224,30 +232,37 @@ def delete_branch(
     repo: RepositoryManager | pygit2.Repository,
     name: str,
     force: bool = False,
-) -> None:
-    """Delete local branch ``name``.
+    *,
+    expected_sha: str | None = None,
+) -> str:
+    """Delete a local branch and return its old tip for Undo.
 
-    If ``force`` is ``False``, refuse to delete the branch the working
-    tree is currently on.
+    Force acknowledges commits outside HEAD, never an occupied branch
+    or a branch that moved after confirmation.
     """
+    from src.core.branch_deletion import inspect_local_branch
+
+    tip = inspect_local_branch(repo, name)
+    if expected_sha is not None and expected_sha != tip.sha:
+        raise GitError(f"Branch {name!r} changed. Review it again before deleting.")
+    if tip.unmerged and not force:
+        raise GitError(f"Branch {name!r} has {tip.unmerged} commit(s) not merged into HEAD.")
     if isinstance(repo, RepositoryManager) and repo.cli:
-        repo.cli.git("branch", "-D" if force else "-d", "--", name)
-        return
+        # -d would check the upstream instead of the HEAD shown in the dialog.
+        # -D still rejects branches checked out in any worktree.
+        repo.cli.git("branch", "-D", "--", name)
+        return tip.sha
     with unwrap(repo) as r:
         try:
             branch = r.lookup_branch(name)
-        except (KeyError, ValueError) as exc:
-            raise InvalidRefError(f"Unknown branch: {name!r}") from exc
-        if branch is None:
-            raise InvalidRefError(f"Unknown branch: {name!r}")
-        if branch.is_head() and not force:
-            raise GitError(
-                f"Cannot delete the current branch {name!r} (pass force=True to override).",
-            )
-        try:
-            r.branches.delete(name)
-        except pygit2.GitError as exc:
+            if branch is None or str(branch.target) != tip.sha:
+                raise GitError(f"Branch {name!r} changed before deletion.")
+            if branch.is_checked_out():
+                raise GitError(f"Cannot delete checked out branch {name!r}.")
+            branch.delete()
+        except (pygit2.GitError, KeyError, ValueError) as exc:
             raise GitError(f"Failed to delete branch {name!r}: {exc}") from exc
+    return tip.sha
 
 
 def checkout_branch(
@@ -580,6 +595,8 @@ def merge_branch(
     target: str | None = None,
     message: str | None = None,
     no_ff: bool = False,
+    *,
+    previous_merge_oid: str | None = None,
 ) -> bool:
     """Merge ``source`` (branch name, SHA, or ref) into the current HEAD.
 
@@ -742,14 +759,17 @@ def merge_branch(
         # commit would just look like a fast-forward.
         try:
             merge_msg = message or f"Merge {source} into {target_name}"
-            merge_oid = r.create_commit(
-                "HEAD",
-                _now_signature(),
-                _now_signature(),
-                merge_msg,
-                tree_oid,
-                [head_oid, source_oid],
-            )
+            # Redo can run seconds later. Reuse an identical merge instead
+            # of changing its identity just because the clock advanced.
+            previous = r.get(previous_merge_oid) if previous_merge_oid else None
+            parents = [head_oid, source_oid]
+            if (isinstance(previous, pygit2.Commit) and previous.parent_ids == parents
+                    and previous.tree_id == tree_oid and previous.message == merge_msg):
+                merge_oid = previous.id
+            else:
+                merge_oid = r.create_commit(
+                    "HEAD", _now_signature(), _now_signature(), merge_msg, tree_oid, parents,
+                )
             ref = r.lookup_reference(f"refs/heads/{target_name}")
             ref.set_target(merge_oid)
             r.checkout_head(
@@ -1079,11 +1099,30 @@ def abort_merge(repo: RepositoryManager | pygit2.Repository) -> None:
         )
 
 
+def _require_plain_rebase(repo: RepositoryManager | pygit2.Repository) -> None:
+    """Keep legacy commands from bypassing the interactive plan checks."""
+    from src.core.interactive_rebase import STATE_FILENAME
+    from src.core.rebase_editor import OWNER
+
+    directory = _git_dir(repo)
+    if (directory / "rebase-apply").is_dir():
+        from src.core.patch_series import STATE_FILENAME as SERIES_STATE
+
+        if any(os.path.lexists(directory / name) for name in (
+            SERIES_STATE, "rebase-apply/git-py-series-owner", "rebase-apply/applying",
+        )):
+            raise GitError("Finish or abort the patch series before running a rebase command.")
+    marker = directory / STATE_FILENAME
+    if os.path.lexists(marker) or os.path.lexists(marker.parent / OWNER):
+        raise GitError("Refresh the interactive rebase before continuing or aborting.")
+
+
 def abort_rebase(repo: RepositoryManager | pygit2.Repository) -> None:
     """Abort the in-progress rebase via ``git rebase --abort``."""
     with unwrap(repo) as r:
         if not is_rebase_in_progress(r):
             raise GitError("No rebase in progress.")
+        _require_plain_rebase(r)
         completed = _run_git_in_workdir(r, ["rebase", "--abort"])
     if completed.returncode != 0:
         raise GitError(
@@ -1188,6 +1227,7 @@ def complete_rebase_continue(
     with unwrap(repo) as r:
         if not is_rebase_in_progress(r):
             raise GitError("No rebase in progress.")
+        _require_plain_rebase(r)
         if r.workdir is None:
             raise GitError("Cannot continue a rebase in a bare repository.")
         env = {**os.environ, "GIT_EDITOR": "true"}
@@ -1745,6 +1785,7 @@ def commit_file_diff_text(
     worker-owned :class:`RepositoryManager` — libgit2 repositories are
     not thread-safe.
     """
+    context_lines = min(context_lines, MAX_PATCH_CONTEXT)
     if isinstance(repo, RepositoryManager) and repo.cli:
         return repo.cli.commit_diff(sha, [f"-U{context_lines}"], [path]).decode("utf-8", "replace")
     with unwrap(repo) as r:
@@ -1763,8 +1804,6 @@ def commit_file_diff_text(
             diff = r.diff(parent_tree, obj.tree, context_lines=context_lines)
         except (pygit2.GitError, KeyError, ValueError) as exc:
             raise GitError(f"Failed to diff {sha!r}: {exc}") from exc
-        from src.core.file_diff import extract_file_patch
-
         return extract_file_patch(diff, path)
 
 
@@ -2108,7 +2147,7 @@ def _resolve_stage_source_line(
     if resolved is not None:
         return resolved
     full_source_patch = _patch_text_for_path(
-        repo.diff("HEAD", context_lines=_FULL_DIFF_CONTEXT_LINES),
+        repo.diff("HEAD", context_lines=MAX_PATCH_CONTEXT),
         path,
     )
     return _resolve_filtered_diff_line(line, full_source_patch, staged_patch)
@@ -2305,7 +2344,15 @@ def reset(
     if mode not in modes:
         raise GitError(f"Invalid reset mode: {mode!r}. Use one of {sorted(modes)}.")
     if isinstance(repo, RepositoryManager) and repo.cli:
-        repo.cli.git("reset", f"--{mode}", repo.cli.resolve(target), "--")
+        if mode == "soft":
+            # Undo of a non-hook commit must also skip reference-transaction.
+            with TemporaryDirectory() as empty:
+                repo.cli.git(
+                    "-c", f"core.hooksPath={Path(empty).as_posix()}", "reset", "--soft",
+                    repo.cli.resolve(target), "--",
+                )
+        else:
+            repo.cli.git("reset", f"--{mode}", repo.cli.resolve(target), "--")
         return
     with unwrap(repo) as r:
         try:
@@ -3188,7 +3235,7 @@ def _push_via_cli(
 
 def pull(
     repo: RepositoryManager | pygit2.Repository,
-    remote_name: str = "origin",
+    remote_name: str | None = None,
     refspec: str | None = None,
     callbacks: pygit2.RemoteCallbacks | None = None,
     ssh_key_path: str | None = None,
@@ -3198,24 +3245,48 @@ def pull(
     Returns ``True`` for a real merge, ``False`` for up-to-date/fast-forward.
     Raises :class:`GitError` when the current branch has no configured upstream.
     """
+    from src.core.remote_targets import remote_targets
+
     with unwrap(repo) as r:
         if r.head_is_unborn:
             return False
-        branch_name = r.head.shorthand
-        local_branch = r.branches.local.get(branch_name)
-        upstream_ref = local_branch.upstream if local_branch is not None else None
-        if upstream_ref is None:
-            raise GitError(
-                f"No upstream branch configured for {branch_name}. Set upstream with git branch "
-                "--set-upstream-to or configure remote tracking."
-            )
+        before = (r.head.name, r.head.target)
+    target = remote_targets(repo)
+    if not target.branch:
+        raise GitError("Check out a local branch before pulling.")
+    if not target.fetch or not target.upstream:
+        raise GitError(
+            f"No upstream branch configured for {target.branch}. Set upstream with git branch "
+            "--set-upstream-to or configure remote tracking."
+        )
+    source = f"refs/heads/{target.upstream}"
+    tracking = f"refs/remotes/{target.fetch}/{target.upstream}"
+    mapping = f"{source}:{tracking}"
+    if (
+        remote_name not in (None, target.fetch)
+        or refspec not in (None, source, target.upstream, mapping, "+" + mapping)
+    ):
+        raise GitError(f"Pull must fetch the configured upstream {target.fetch}/{target.upstream}.")
     fetch(
-        repo, remote_name, [refspec] if refspec else None,
+        repo, target.fetch, ["+" + mapping],
         callbacks=callbacks, ssh_key_path=ssh_key_path,
     )
     with unwrap(repo) as r:
-        upstream_ref = r.lookup_reference(upstream_ref.name)
-    return merge_branch(repo, str(upstream_ref.target))
+        try:
+            if r.head_is_unborn or (r.head.name, r.head.target) != before:
+                raise GitError("HEAD changed while fetching. Pull stopped before merging.")
+            current = remote_targets(repo)
+            if current != target:
+                raise GitError("Upstream changed while fetching. Pull stopped before merging.")
+            # A missing server ref can leave a stale remote-tracking ref behind.
+            # Require the SHA from this exact fetch before merging it.
+            oid = str(r.lookup_reference(tracking).target)
+            fetched = (Path(r.path) / "FETCH_HEAD").read_bytes().splitlines()
+            if not fetched or fetched[0].split(b"\t")[0] != oid.encode("ascii"):
+                raise GitError(f"Fetch did not update {tracking}. Nothing was merged.")
+        except (pygit2.GitError, OSError, KeyError, ValueError) as exc:
+            raise GitError(f"Cannot verify the fetched branch {tracking}: {exc}") from exc
+    return merge_branch(repo, oid)
 
 
 # ----- tags ----------------------------------------------------------------
@@ -3296,31 +3367,15 @@ def discard_changes(
 
 def discard_file(
     repo: RepositoryManager | pygit2.Repository,
-    path: str,
-) -> None:
-    """Discard the uncommitted changes of a single file, restoring it from HEAD.
-
-    Works for both tracked (``git checkout HEAD -- <path>``) and untracked
-    (delete from disk + index) files. Raises :class:`GitError` on failure.
-    """
-    with unwrap(repo) as r:
-        if r.is_bare or r.head_is_unborn:
-            if r.is_bare:
-                raise GitError("Cannot discard a file in a bare repository.")
-            raise GitError("Cannot discard a file: HEAD has no commits yet.")
-        workdir = r.workdir
-        if workdir is None:
-            raise GitError("Cannot discard a file: no working directory.")
-        in_index = path in r.index
-    full_path = Path(workdir) / path
-    if not full_path.exists() and not in_index:
-        return  # nothing to discard
-    completed = _run_git_in_workdir(r, ["checkout", "HEAD", "--", path], timeout=30.0)
-    if completed.returncode != 0:
-        raise GitError(
-            f"Failed to discard {path!r}: "
-            f"{completed.stderr.strip() or completed.stdout.strip()}",
-        )
+    path: str | Sequence[str],
+    *,
+    max_backup_bytes: int = 1024 * 1024,
+    expected_head: str | None = None,
+    scope: DiscardScope | None = None,
+) -> DiscardSnapshot | None:
+    """Restore one or more files to HEAD, returning the bounded undo snapshot."""
+    paths = (path,) if isinstance(path, str) else tuple(dict.fromkeys(path))
+    return discard_files(repo, paths, max_backup_bytes, expected_head, scope)
 
 
 def add_to_gitignore(

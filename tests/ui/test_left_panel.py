@@ -775,7 +775,7 @@ def test_context_menu_delete_invokes_main_vm(
     panel.show()
     vm.set_repository(committed_repo)
 
-    captured: list[str] = []
+    captured: list[tuple[str, str]] = []
     monkeypatch.setattr(
         QMessageBox, "question",
         staticmethod(
@@ -783,10 +783,11 @@ def test_context_menu_delete_invokes_main_vm(
         ),
     )
     monkeypatch.setattr(
-        vm, "delete_branch", lambda name, force=False: captured.append(name),
+        vm, "delete_branch",
+        lambda name, force=False, expected_sha=None: captured.append((name, expected_sha)),
     )
     panel._prompt_delete("doomed")  # noqa: SLF001
-    assert captured == ["doomed"]
+    assert captured == [("doomed", committed_repo.head_commit.sha)]
 
 
 def test_context_menu_has_merge_and_rebase_actions(

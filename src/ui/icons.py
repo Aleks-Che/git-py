@@ -22,13 +22,11 @@ from collections.abc import Callable
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 
+from src.utils.theme import current_theme
+
 _ICON_SIZE = 16
 _DPR = 2
 _STROKE = 1.5
-
-_COLOR_NORMAL = "#D4D4D4"
-_COLOR_DISABLED = "#6A6A6A"
-_COLOR_ACTIVE = "#1F8AD2"
 
 DrawFn = Callable[[QPainter], None]
 
@@ -142,7 +140,7 @@ def _draw_sparkles(p: QPainter) -> None:
 def spinner_icon(angle: int) -> QIcon:
     """An animated progress arc on the same high-DPI grid as toolbar icons."""
     return QIcon(_render(lambda p: p.drawArc(QRectF(3, 3, 10, 10), angle * 16, 270 * 16),
-                         _COLOR_ACTIVE))
+                         current_theme().accent_hover))
 
 
 _DRAWERS: dict[str, DrawFn] = {
@@ -158,7 +156,7 @@ _DRAWERS: dict[str, DrawFn] = {
     "copy": _draw_copy,
 }
 
-_CACHE: dict[str, QIcon] = {}
+_CACHE: dict[tuple[str, ...], QIcon] = {}
 
 
 def _render(draw: DrawFn, color: str) -> QPixmap:
@@ -179,14 +177,16 @@ def _render(draw: DrawFn, color: str) -> QPixmap:
 
 def toolbar_icon(name: str) -> QIcon:
     """Return the themed :class:`QIcon` for ``name`` (see ``_DRAWERS``)."""
-    icon = _CACHE.get(name)
+    theme = current_theme()
+    key = (name, theme.text, theme.text_disabled, theme.accent_hover)
+    icon = _CACHE.get(key)
     if icon is None:
         draw = _DRAWERS[name]
         icon = QIcon()
-        icon.addPixmap(_render(draw, _COLOR_NORMAL), QIcon.Mode.Normal, QIcon.State.Off)
-        icon.addPixmap(_render(draw, _COLOR_DISABLED), QIcon.Mode.Disabled, QIcon.State.Off)
-        icon.addPixmap(_render(draw, _COLOR_ACTIVE), QIcon.Mode.Active, QIcon.State.Off)
-        _CACHE[name] = icon
+        icon.addPixmap(_render(draw, theme.text), QIcon.Mode.Normal, QIcon.State.Off)
+        icon.addPixmap(_render(draw, theme.text_disabled), QIcon.Mode.Disabled, QIcon.State.Off)
+        icon.addPixmap(_render(draw, theme.accent_hover), QIcon.Mode.Active, QIcon.State.Off)
+        _CACHE[key] = icon
     return icon
 
 

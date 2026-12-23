@@ -532,7 +532,7 @@ def test_revert_undo_preserves_detached_head(
 
 
 def test_processor_pushes_merge_then_three_way_undo(
-    committed_repo: RepositoryManager,
+    committed_repo: RepositoryManager, monkeypatch,
 ) -> None:
     """A real-world sequence: merge, then undo. The undo stack
     unwinds in reverse."""
@@ -544,8 +544,14 @@ def test_processor_pushes_merge_then_three_way_undo(
     assert new_head != main_tip
     proc.undo()
     assert committed_repo.head_commit.sha == main_tip
-    # Redo brings back the merge.
-    proc.redo()
+    # A later redo must preserve the exact merge, including its timestamp.
+    import pygit2
+    from src.core import operations
+
+    original = committed_repo.repo[new_head].committer
+    later = pygit2.Signature(original.name, original.email, original.time + 60, original.offset)
+    monkeypatch.setattr(operations, "_now_signature", lambda: later)
+    assert proc.redo()
     assert committed_repo.head_commit.sha == new_head
 
 
