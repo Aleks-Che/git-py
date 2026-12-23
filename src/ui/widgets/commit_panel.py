@@ -118,7 +118,7 @@ def confirm_discard(
 # ---------------------------------------------------------------------------
 
 
-def _trash_icon(size: int = 14) -> QIcon:
+def _trash_icon(theme: Theme, size: int = 14) -> QIcon:
     """Paint a simple trash-can icon onto a QPixmap and return a QIcon."""
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
@@ -137,7 +137,7 @@ def _trash_icon(size: int = 14) -> QIcon:
     body_w = max(4, w - margin * 2 - 2)
 
     painter.setPen(Qt.PenStyle.NoPen)
-    painter.setBrush(QColor(255, 255, 255))
+    painter.setBrush(QColor(theme.discard.text))
 
     body_x = (w - body_w) // 2
     painter.drawRoundedRect(QRect(body_x, body_y, body_w, body_h), 1, 1)
@@ -152,7 +152,7 @@ def _trash_icon(size: int = 14) -> QIcon:
     painter.drawRect(QRect(handle_x, handle_y, handle_w, handle_h))
 
     # vertical lines inside the body
-    painter.setPen(QColor(80, 80, 80))
+    painter.setPen(QColor(theme.discard.bg if theme.name == "light" else "#505050"))
     line_margin = 3
     for lx in (body_x + line_margin, body_x + body_w // 2, body_x + body_w - line_margin - 1):
         painter.drawLine(lx, body_y + 2, lx, body_y + body_h - 2)
@@ -180,7 +180,8 @@ class CommitPanel(QWidget):
         self._refresh_all()
         watch_theme(self._apply_theme)
 
-    def _apply_theme(self, _theme: Theme) -> None:
+    def _apply_theme(self, theme: Theme) -> None:
+        self._discard_all_button.setIcon(_trash_icon(theme))
         self._refresh_line_stats()
         if not self._generation_timer.isActive():
             self._generate_action.setIcon(toolbar_icon("sparkles"))
@@ -191,7 +192,7 @@ class CommitPanel(QWidget):
         # --- Discard All Changes button ---------------------------------
         self._discard_all_button = QPushButton("Discard All Tracked", self)
         self._discard_all_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._discard_all_button.setIcon(_trash_icon())
+        self._discard_all_button.setIcon(_trash_icon(current_theme()))
         self._discard_all_button.setProperty("role", "discard")
         self._discard_all_button.setEnabled(False)
         self._discard_all_button.clicked.connect(self._on_discard_all_clicked)

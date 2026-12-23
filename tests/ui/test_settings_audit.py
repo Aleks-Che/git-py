@@ -300,6 +300,7 @@ def test_window_palette_matches_painted_graph_and_wip_rows_on_start_and_toggle(
     vm.set_selected_commit(WIP_SHA)
     cp = window._right_panel._commit_input
     qtbot.waitUntil(lambda: cp.isVisible() and cp._staged_list.count() == 1)
+    cp._summary.setText("Check theme colours")
 
     def pixel(widget, x, y):
         image = widget.grab().toImage()
@@ -318,6 +319,16 @@ def test_window_palette_matches_painted_graph_and_wip_rows_on_start_and_toggle(
             assert view.count() == 1
             row = view.visualRect(view.model().index(0, 0))
             assert pixel(view.viewport(), row.center().x(), row.center().y()) == QColor(theme.bg)
+        for button, fill in (
+            (cp._stage_all_button, theme.stage.bg),
+            (cp._commit_button, theme.commit_bg),
+            (cp._unstage_all_button, theme.discard.bg),
+            (cp._discard_all_button, theme.discard.bg),
+        ):
+            assert button.isEnabled()
+            assert pixel(button, 5, button.height() // 2) == QColor(fill)
+        icon = cp._discard_all_button.icon().pixmap(14, 14).toImage()
+        assert icon.pixelColor(icon.width() // 2, 2) == QColor(theme.discard.text)
 
     check(first)
     for theme in (second, first):

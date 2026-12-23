@@ -13,6 +13,24 @@ from src.core.graph_v2 import BRANCH_PALETTE
 
 
 @dataclass(frozen=True)
+class ActionColors:
+    """Colours shared by the commit panel's buttons and painted file actions."""
+
+    bg: str
+    hover: str
+    pressed: str
+    border: str
+    text: str
+    row_fills: tuple[str, str] | None = None
+
+    def file_action(self, hovered: bool) -> tuple[str, str]:
+        if self.row_fills:
+            fill = self.row_fills[1 if hovered else 0]
+            return fill, contrast_text(fill)
+        return (self.hover if hovered else self.bg), self.text
+
+
+@dataclass(frozen=True)
 class Theme:
     """Immutable rendering parameters. Font sizes of zero keep platform defaults."""
 
@@ -67,9 +85,19 @@ class Theme:
     scrollbar: str
     path_added: str
     path_removed: str
+    stage: ActionColors
+    discard: ActionColors
+    commit_bg: str
     branch_colors: tuple[str, ...] = BRANCH_PALETTE
     graph_font_size: int = 0
     diff_font_size: int = 0
+
+    def ref_colors(self, lane: QColor) -> tuple[QColor, str]:
+        """Tint the built-in light labels while keeping custom and dark fills exact."""
+        if self.name == "light" and lane.name().upper() in _LIGHT_LANES:
+            fill = QColor(*(round(255 * 0.66 + v * 0.34) for v in lane.getRgb()[:3]))
+            return fill, lane.darker(200).name()
+        return lane, contrast_text(lane)
 
 
 # VS Code Dark+ inspired palette, extended with a few GitKraken-flavoured
@@ -109,6 +137,22 @@ DARK_THEME = Theme(
     bg_added_strong="#226F3A", bg_removed_strong="#893039", bg_info_strong="#234F73",
     diff_added_text="#ACE5AC", diff_removed_text="#E5ACAC", diff_info_text="#8CBED2",
     scrollbar="#595B62", path_added="#7CE38B", path_removed="#F08A7E",
+    stage=ActionColors("#19763B", "#116632", "#116632", "#19763B", "#FFFFFF",
+                       row_fills=("#3FB950", "#46C75A")),
+    discard=ActionColors("#B43137", "#99262C", "#99262C", "#B43137", "#FFFFFF",
+                         row_fills=("#E8685A", "#ED7A6E")),
+    commit_bg="#19763B",
+)
+
+
+# Same slot order as BRANCH_PALETTE. Lines and node rings need enough colour
+# to stand out on white, even at the thinnest graph zoom.
+_LIGHT_LANES = (
+    "#29A362", "#5189ED", "#E26261", "#CB831B", "#926CEC", "#169DAA", "#D75A9C", "#4D9D88",
+    "#DE7328", "#8490A2", "#A17CD3", "#5C9B2B", "#819A2A", "#3E97DC", "#CF6863", "#B88A08",
+    "#AB65D5", "#1C9FBF", "#F15589", "#719C62", "#C7784D", "#738BAA", "#BB76CC", "#39A745",
+    "#248FA4", "#E67254", "#B08C46", "#6F81EB", "#359CC9", "#BC884C", "#C75F7D", "#DE774F",
+    "#9D9347", "#16A381", "#D85CBB", "#BA775B", "#238EDD", "#9D82CC", "#CA7C58", "#689F36",
 )
 
 
@@ -119,17 +163,18 @@ LIGHT_THEME = Theme(
     bg_selected_inactive="#DAE6F3", border="#BFCBDC", border_focus="#115DA4",
     text="#192639", text_dim="#465870", text_disabled="#697584", text_on_accent="#FFFFFF",
     accent="#145FA3", accent_hover="#0D518E", accent_pressed="#0A4374",
-    graph_selection="#073F76", graph_edge="#97A8BB", graph_wip="#52657E",
-    graph_stash="#986010", graph_header="#E7EDF5", graph_hover="#EFF5FC",
+    graph_selection="#367ECC", graph_edge="#97A8BB", graph_wip="#748AA5",
+    graph_stash="#BB8525", graph_header="#E7EDF5", graph_hover="#EFF5FC",
     graph_selected="#D4E7FB", link="#105598", success="#146537", danger="#A62A36",
     warning="#834908", bg_added="#DEF5E6", bg_removed="#FDE6E5", bg_changed="#FFF0CF",
     bg_info="#E1EEFC", bg_added_strong="#9BE2B5", bg_removed_strong="#FFBCBC",
     bg_info_strong="#A8D4FA", diff_added_text="#124B2D", diff_removed_text="#772028",
     diff_info_text="#234763", scrollbar="#97A9BF",
     path_added="#0F6330", path_removed="#A32936",
-    # Preserve the lane identities, with deeper colours for the palest lanes.
-    branch_colors=tuple(QColor(c).darker(125).name().upper() if QColor(c).lightness() > 137
-                        else c for c in BRANCH_PALETTE),
+    stage=ActionColors("#C5F2D9", "#94E7B8", "#72DCA3", "#71C99A", "#105937"),
+    discard=ActionColors("#FFD6D8", "#FFC0C3", "#FFB0B7", "#F39CA2", "#932733"),
+    commit_bg="#A8EFC7",
+    branch_colors=_LIGHT_LANES,
 )
 
 _THEMES = {"dark": DARK_THEME, "light": LIGHT_THEME}
@@ -554,17 +599,24 @@ QPushButton[role="stage"], QPushButton[role="discard"] {{
 }}
 QPushButton#commitChanges {{ padding: 8px 14px; font-size: 12px; }}
 QPushButton[role="stage"]:enabled {{
-    background-color: #19763B;
-    color: {text_on_accent};
-    border-color: #19763B;
+    background-color: {stage.bg};
+    color: {stage.text};
+    border-color: {stage.border};
 }}
-QPushButton[role="stage"]:enabled:hover {{ background-color: #116632; }}
+QPushButton#commitChanges:enabled {{ background-color: {commit_bg}; }}
+QPushButton#commitChanges:enabled:hover,
+QPushButton[role="stage"]:enabled:hover {{ background-color: {stage.hover}; }}
+QPushButton#commitChanges:enabled:pressed,
+QPushButton[role="stage"]:enabled:pressed {{ background-color: {stage.pressed}; }}
 QPushButton[role="discard"]:enabled {{
-    background-color: #B43137;
-    color: {text_on_accent};
-    border-color: #B43137;
+    background-color: {discard.bg};
+    color: {discard.text};
+    border-color: {discard.border};
 }}
-QPushButton[role="discard"]:enabled:hover {{ background-color: #99262C; }}
+QPushButton[role="discard"]:enabled:hover {{ background-color: {discard.hover}; }}
+QPushButton[role="discard"]:enabled:pressed {{ background-color: {discard.pressed}; }}
+QPushButton[role="stage"]:enabled:focus,
+QPushButton[role="discard"]:enabled:focus {{ border-color: {border_focus}; }}
 
 QWidget#commit-block {{
     background-color: {bg_panel};

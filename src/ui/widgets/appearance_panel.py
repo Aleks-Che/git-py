@@ -117,8 +117,9 @@ class _PreviewWidget(QFrame):
         for label in (self._lane, self._chip, self._subject):
             label.setFont(graph)
         self._lane.setStyleSheet(f"color: {color};")
+        fill, fg = theme.ref_colors(QColor(color))
         self._chip.setStyleSheet(
-            f"color: {contrast_text(color)}; background: {color};"
+            f"color: {fg}; background: {fill.name()};"
             "border-radius: 3px; padding: 1px 6px;",
         )
         self._subject.setStyleSheet(f"color: {theme.text};")

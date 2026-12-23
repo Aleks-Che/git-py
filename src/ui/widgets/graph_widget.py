@@ -61,7 +61,7 @@ from src.ui.widgets.graph_panel import (
     _row_color,
 )
 from src.utils.avatar import make_avatar_pixmap
-from src.utils.theme import DARK_THEME, Theme, contrast_text, current_theme, watch_theme
+from src.utils.theme import DARK_THEME, Theme, current_theme, watch_theme
 from src.viewmodels.graph_viewmodel import GraphViewModel
 
 
@@ -446,8 +446,9 @@ class GraphWidget(QGraphicsView):
 
             chip_h = max(self._cfg.node_radius * 2, fm.height() + 4)
             chip_center_y = chip_h / 2
-            branch_color = _cell_color(_pick_branch_color(branch["name"]), self._theme)
-            chip_text_color = QColor(contrast_text(branch_color))
+            lane = _cell_color(_pick_branch_color(branch["name"]), self._theme)
+            branch_color, fg = self._theme.ref_colors(lane)
+            chip_text_color = QColor(fg)
 
             # Rounded-rect chip.
             chip_path = QPainterPath()
@@ -524,7 +525,8 @@ class GraphWidget(QGraphicsView):
         self, label: str, x: float, y: float, color: QColor,
     ) -> QGraphicsRectItem:
         text = QGraphicsSimpleTextItem(label)
-        text.setBrush(QColor(contrast_text(color)))
+        fill, fg = self._theme.ref_colors(color)
+        text.setBrush(QColor(fg))
         text.setFont(self.font())
         # First lay out the text to measure it, then place the chip.
         chip_padding = self._cfg.ref_chip_padding
@@ -532,8 +534,8 @@ class GraphWidget(QGraphicsView):
         width = text.boundingRect().width() + chip_padding * 2
         chip = QGraphicsRectItem(QRectF(0, 0, width, chip_height))
         chip.setPos(x, y)
-        chip.setBrush(QBrush(color))
-        chip.setPen(QPen(color, 0))
+        chip.setBrush(QBrush(fill))
+        chip.setPen(QPen(fill, 0))
         self._scene.addItem(chip)
         text.setParentItem(chip)
         text.setPos(

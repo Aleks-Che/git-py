@@ -30,6 +30,7 @@ import pygit2
 import pytest
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QApplication
+from src.core.graph_v2 import BRANCH_PALETTE
 from src.core.repository import RepositoryManager
 from src.ui.widgets.graph_widget import GraphWidget
 from src.utils.theme import (
@@ -196,9 +197,31 @@ def test_text_and_branch_labels_have_readable_contrast(theme):
         (theme.diff_info_text, theme.bg_info),
     ]
     pairs.extend((contrast_text(c), c) for c in (*theme.branch_colors, "#FFFFFF", "#000000"))
+    pairs.append((theme.stage.text, theme.commit_bg))
+    for action in (theme.stage, theme.discard):
+        pairs.extend((action.text, bg) for bg in (action.bg, action.hover, action.pressed))
+        for hover in (False, True):
+            fill, text = action.file_action(hover)
+            pairs.append((text, fill))
+    for lane in theme.branch_colors:
+        fill, text = theme.ref_colors(QColor(lane))
+        pairs.append((text, fill))
+        if theme is LIGHT_THEME:
+            assert (luminance(theme.bg) + 0.05) / (luminance(lane) + 0.05) >= 3
     for text, background in pairs:
         low, high = sorted([luminance(text), luminance(background)])
         assert (high + 0.05) / (low + 0.05) >= 4.5, (text, background)
+
+
+def test_light_graph_and_commit_actions_use_pastels_and_preserve_dark_palette():
+    assert DARK_THEME.branch_colors == BRANCH_PALETTE
+    assert len(set(LIGHT_THEME.branch_colors)) == len(BRANCH_PALETTE)
+    fills = [LIGHT_THEME.ref_colors(QColor(c))[0] for c in LIGHT_THEME.branch_colors]
+    assert len({c.name() for c in fills}) == len(BRANCH_PALETTE)
+    for action in (LIGHT_THEME.stage, LIGHT_THEME.discard):
+        fills.extend(QColor(c) for c in (action.bg, action.hover, action.pressed))
+    fills.append(QColor(LIGHT_THEME.commit_bg))
+    assert all(c.lightnessF() > 0.62 for c in fills)
 
 
 def test_apply_theme_sets_stylesheet_on_qapp(qtbot) -> None:

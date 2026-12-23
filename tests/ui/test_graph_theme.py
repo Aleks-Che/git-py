@@ -67,6 +67,28 @@ def _pixel(image, x, y):
     return image.pixelColor(round(x * scale), round(y * scale))
 
 
+def test_light_branch_tag_and_popup_share_a_paler_fill_than_the_lane(qtbot, qapp):
+    table = _graph(qtbot, GraphTableWidget, _rows())
+    table.set_divider_positions([280, 500])
+    apply_theme(qapp, LIGHT_THEME)
+    image = table.grab().toImage()
+    cfg = table._cfg
+    chip = table._branch_chip_rects[("0", "main")]["rect"]
+    x = table._column_left_x()
+    y = table._row_y(0) + cfg.row_height / 2
+    lane = QColor(LIGHT_THEME.branch_colors[_MAIN])
+    fill, _ = LIGHT_THEME.ref_colors(lane)
+    assert fill.lightness() > lane.lightness()
+    assert _pixel(image, x, y + cfg.row_height / 2) == lane
+    assert _pixel(image, chip.left() + 3, y) == fill
+    assert _pixel(image, x + cfg.node_radius + 6, y) == fill
+    table._show_branch_popup("0", chip)
+    rows = table._branch_popup.findChildren(BranchStackPopup._Row)
+    main = next(row for row in rows if row._branch["name"] == "main")
+    assert main.palette().color(QPalette.ColorRole.Window) == fill
+    table._hide_branch_popup()
+
+
 def test_table_repaints_visible_graph_without_mutating_the_layout(qtbot, qapp):
     rows = _rows()
     expected = deepcopy(rows)

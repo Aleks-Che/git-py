@@ -95,7 +95,7 @@ from src.ui.widgets.branch_drag import (
     read_branch_mime,
 )
 from src.utils.avatar import make_avatar_pixmap
-from src.utils.theme import DARK_THEME, Theme, contrast_text, current_theme, watch_theme
+from src.utils.theme import DARK_THEME, Theme, current_theme, watch_theme
 from src.viewmodels.graph_viewmodel import GraphViewModel
 from src.viewmodels.revision_compare_viewmodel import RevisionCompareViewModel
 from src.viewmodels.worktree_viewmodel import WorktreeViewModel
@@ -2370,12 +2370,15 @@ class GraphTableWidget(QWidget):
             chip_path.addRoundedRect(cursor_x, chip_top, content_w, chip_h, 4, 4)
             if is_primary:
                 if is_remote_only:
+                    content_color = QColor(self._theme.text)
                     pen = QPen(branch_color, 1.5)
                     painter.setPen(pen)
                     painter.setBrush(QBrush(Qt.BrushStyle.NoBrush))
                     painter.drawPath(chip_path)
                 else:
-                    painter.fillPath(chip_path, QBrush(branch_color))
+                    fill, fg = self._theme.ref_colors(branch_color)
+                    content_color = QColor(fg)
+                    painter.fillPath(chip_path, QBrush(fill))
             else:
                 painter.setPen(Qt.PenStyle.NoPen)  # cache only
 
@@ -2418,9 +2421,6 @@ class GraphTableWidget(QWidget):
             if is_primary:
                 inner_x = cursor_x + pad
                 inner_cy = y_center
-                content_color = QColor(
-                    self._theme.text if is_remote_only else contrast_text(branch_color)
-                )
 
                 if is_head:
                     ck = _checkmark_path(icon_size)
@@ -2623,8 +2623,9 @@ class GraphTableWidget(QWidget):
         h = self._cfg.ref_chip_height
         chip_path = QPainterPath()
         chip_path.addRoundedRect(x, y, w, h, 3, 3)
-        painter.fillPath(chip_path, QBrush(color))
-        painter.setPen(QPen(QColor(contrast_text(color))))
+        fill, fg = self._theme.ref_colors(color)
+        painter.fillPath(chip_path, QBrush(fill))
+        painter.setPen(QPen(QColor(fg)))
         painter.setFont(self.font())
         painter.drawText(QRect(int(x), int(y), w, h), Qt.AlignmentFlag.AlignCenter, label)
         return w, h
@@ -4135,8 +4136,7 @@ class BranchStackPopup(QFrame):
             for label in self.findChildren(QLabel):
                 label.setFont(self.font())
             index = _pick_branch_color(self._branch.get("name", ""))
-            bg = _cell_color(index, theme)
-            fg = contrast_text(bg)
+            bg, fg = theme.ref_colors(_cell_color(index, theme))
             self.setStyleSheet(
                 f"QFrame {{ background-color: {bg.name()}; border-radius: 4px; }}"
                 f"QLabel {{ background-color: transparent; color: {fg}; font-weight: bold; }}"

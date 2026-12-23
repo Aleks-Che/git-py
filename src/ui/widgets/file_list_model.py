@@ -244,16 +244,15 @@ class FileListDelegate(QStyledItemDelegate):
 
         is_button_hovered = is_row_hovered and self._button_row == index.row()
 
-        if self._staged:
-            btn_color = QColor("#ED7A6E") if is_button_hovered else QColor("#E8685A")
-        else:
-            btn_color = QColor("#46C75A") if is_button_hovered else QColor("#3FB950")
+        theme = current_theme()
+        action = theme.discard if self._staged else theme.stage
+        fill, text = action.file_action(is_button_hovered)
 
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(btn_color))
+        painter.setBrush(QBrush(QColor(fill)))
         painter.drawRoundedRect(btn_rect, 4, 4)
 
-        painter.setPen(QColor(contrast_text(btn_color)))
+        painter.setPen(QColor(text))
         painter.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
         symbol = "−" if self._staged else "+"
         text_rect = btn_rect.translated(0, -3)
