@@ -62,6 +62,7 @@ from PySide6.QtWidgets import (
 
 from src.core.models import FileChange
 from src.ui.icons import spinner_icon, toolbar_icon
+from src.ui.widgets.diff_view_widget import ADDITION_FG, DELETION_FG
 from src.ui.widgets.file_list_model import (
     FileChangeRole,
     FileListDelegate,
@@ -209,6 +210,9 @@ class CommitPanel(QWidget):
             self._unstaged_expander.sizePolicy().verticalPolicy(),
         )
         unstaged_header_row.addWidget(self._unstaged_expander, stretch=1)
+        self._unstaged_line_stats = QLabel(self)
+        self._unstaged_line_stats.setToolTip("Lines added and removed in unstaged files")
+        unstaged_header_row.addWidget(self._unstaged_line_stats)
         unstaged_header_row.addWidget(self._stage_all_button)
 
         self._unstaged_list = FileListView(
@@ -252,6 +256,9 @@ class CommitPanel(QWidget):
             self._staged_expander.sizePolicy().verticalPolicy(),
         )
         staged_header_row.addWidget(self._staged_expander, stretch=1)
+        self._staged_line_stats = QLabel(self)
+        self._staged_line_stats.setToolTip("Lines added and removed in staged files")
+        staged_header_row.addWidget(self._staged_line_stats)
         staged_header_row.addWidget(self._unstage_all_button)
 
         self._staged_list = FileListView(
@@ -334,6 +341,7 @@ class CommitPanel(QWidget):
         self._description.textChanged.connect(self._on_description_changed)
         self._vm.file_changes_changed.connect(self._refresh_file_lists)
         self._vm.staged_files_changed.connect(self._refresh_file_lists)
+        self._vm.line_stats_changed.connect(self._refresh_line_stats)
         self._vm.commit_summary_changed.connect(self._on_summary_from_vm)
         self._vm.commit_description_changed.connect(self._on_description_from_vm)
         self._vm.commit_message_changed.connect(self._refresh_commit_button)
@@ -384,7 +392,24 @@ class CommitPanel(QWidget):
     def _refresh_all(self) -> None:
         """Populate every section from the current VM state."""
         self._refresh_file_lists()
+        self._refresh_line_stats()
         self._refresh_commit_button()
+
+    def _refresh_line_stats(self) -> None:
+        stats = self._vm.line_stats
+        for label, counts in (
+            (self._unstaged_line_stats, stats.unstaged if stats else None),
+            (self._staged_line_stats, stats.staged if stats else None),
+        ):
+            label.setVisible(counts != (0, 0))
+            if counts is None:
+                label.setText("—")
+                continue
+            added, removed = counts
+            label.setText(
+                f'<span style="color: {ADDITION_FG.name()}">+{added}</span> | '
+                f'<span style="color: {DELETION_FG.name()}">-{removed}</span>'
+            )
 
     def _refresh_file_lists(self) -> None:
         """Rebuild the Unstaged / Staged lists from the VM."""

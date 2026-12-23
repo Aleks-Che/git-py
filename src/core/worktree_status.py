@@ -10,12 +10,14 @@ import pygit2
 
 from src.core.exceptions import GitError
 from src.core.repository import RepositoryManager
+from src.core.status import UNSTAGED_FLAGS
 
 
 @dataclass(frozen=True)
 class WorktreeStatus:
     raw_status: dict[str, int]
     selected_version: tuple | None
+    line_stats_version: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,12 @@ def _other_worktree_paths(
     error_callback: Callable[[str], None] | None = None,
 ) -> list[Path]:
     """List existing sibling checkouts, including the primary from a linked one."""
+    if manager.cli:
+        output = manager.cli.git("worktree", "list", "--porcelain", "-z")
+        current = Path(manager.cli.workdir or manager.cli.path).resolve()
+        paths = [Path(os.fsdecode(field[9:])) for field in output.split(b"\0")
+                 if field.startswith(b"worktree ")]
+        return [path for path in paths if path.resolve() != current and (path / ".git").exists()]
     primary = RepositoryManager()
     try:
         current = Path(manager.repo.workdir).resolve() if manager.repo.workdir else None
@@ -97,6 +105,11 @@ def read_branch_worktrees(
         sibling = RepositoryManager()
         try:
             sibling.open(str(path))
+            if sibling.cli:
+                _, branch = sibling.head_info()
+                if branch and branch != "HEAD":
+                    result[branch] = path.as_posix()
+                continue
             target = sibling.repo.lookup_reference("HEAD").target
             if isinstance(target, str) and target.startswith("refs/heads/"):
                 result[target[len("refs/heads/"):]] = path.as_posix()
@@ -118,9 +131,14 @@ def read_other_worktree_changes(
         sibling = RepositoryManager()
         try:
             sibling.open(str(path))
-            snapshot = read_worktree_status(sibling, None, False)
+            snapshot = read_worktree_status(sibling, None, False, watch_line_stats=False)
             count = len(sibling.get_status_from_raw(snapshot.raw_status))
             if count:
+                if sibling.cli:
+                    head, branch = sibling.head_info()
+                    result.append(WorktreeChanges(path.as_posix(), None if branch == "HEAD"
+                                                  else branch, head, count))
+                    continue
                 repo = sibling.repo
                 head = None if repo.head_is_unborn else str(repo.head.target)
                 branch = None if repo.head_is_detached else repo.lookup_reference("HEAD").target
@@ -140,8 +158,7 @@ def read_conflict_state(manager: RepositoryManager) -> dict | None:
     from src.core.operations import conflicting_paths, is_rebase_in_progress
 
     try:
-        repo = manager.repo
-        git_dir = Path(repo.path)
+        git_dir = Path(manager.storage.path)
         markers = {}
         for name in ("MERGE_HEAD", "REBASE_HEAD", "REVERT_HEAD", "CHERRY_PICK_HEAD",
                      "rebase-merge/msgnum", "rebase-apply/next"):
@@ -150,8 +167,9 @@ def read_conflict_state(manager: RepositoryManager) -> dict | None:
             except FileNotFoundError:
                 pass
         paths = conflicting_paths(manager)
-        target = None if repo.head_is_unborn or repo.head_is_detached else repo.head.shorthand
-        head = None if repo.head_is_unborn else str(repo.head.target)
+        head, target = manager.head_info()
+        if target == "HEAD":
+            target = None
         context = {}
         if is_rebase_in_progress(manager):
             operation = "rebase"
@@ -175,25 +193,37 @@ def read_conflict_state(manager: RepositoryManager) -> dict | None:
         raise GitError(f"Cannot read Git operation state: {exc}") from exc
 
 
+def _file_version(path: Path) -> tuple | None:
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_ctime_ns, info.st_size, info.st_ino
+
+
 def read_worktree_status(
-    manager: RepositoryManager, selected_path: str | None, staged: bool,
+    manager: RepositoryManager, selected_path: str | None, staged: bool, *,
+    watch_line_stats: bool = True,
 ) -> WorktreeStatus:
     """Read status and the selected file's version without changing staged content."""
     try:
-        repo = manager.repo
-        index = repo.index
-        if not repo.head_is_unborn and not (Path(repo.path) / "index").exists():
+        repo = manager.storage
+        head, _ = manager.head_info()
+        if head and not (Path(repo.path) / "index").exists():
             raise GitError("Git index does not exist.")
-        index.read(force=True)
+        if not manager.cli:
+            repo.index.read(force=True)
         raw_status = manager.get_raw_status()
         version = None
         if selected_path is not None:
-            try:
-                entry = index[selected_path]
-                indexed = (str(entry.id), entry.mode)
-            except KeyError:
-                indexed = None
-            head = None if repo.head_is_unborn else str(repo.head.target)
+            if manager.cli:
+                indexed = manager.cli.git("ls-files", "--stage", "-z", "--", selected_path)
+            else:
+                try:
+                    entry = repo.index[selected_path]
+                    indexed = (str(entry.id), entry.mode)
+                except KeyError:
+                    indexed = None
             disk = None
             if not staged and repo.workdir:
                 try:
@@ -202,6 +232,15 @@ def read_worktree_status(
                 except FileNotFoundError:
                     pass
             version = (selected_path, staged, head, indexed, disk)
-        return WorktreeStatus(raw_status, version)
+        line_version = None
+        if watch_line_stats and raw_status and repo.workdir:
+            root = Path(repo.workdir)
+            # A second edit can change the total without changing any status flag.
+            files = tuple(
+                (path, _file_version(root / path))
+                for path, flag in raw_status.items() if flag & UNSTAGED_FLAGS
+            )
+            line_version = (head, _file_version(Path(repo.path) / "index"), files)
+        return WorktreeStatus(raw_status, version, line_version)
     except (pygit2.GitError, OSError, KeyError, ValueError) as exc:
         raise GitError(f"Cannot read working-tree status: {exc}") from exc

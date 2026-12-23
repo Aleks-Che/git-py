@@ -6,6 +6,8 @@ from pathlib import Path
 import pygit2
 import pytest
 from src.core.exceptions import GitError, GitNotInstalledError
+from src.core.line_stats import PanelLineStats, read_panel_line_stats
+from src.core.repository import RepositoryManager
 from src.core.status import _parse_status
 
 
@@ -28,6 +30,46 @@ def test_paths_are_not_split_on_whitespace_quotes_or_arrows():
     names = [" space.txt", "строка\nс табом\t.txt", 'quote".txt', "a -> b.txt"]
     data = b"".join(f"?? {name}\0".encode() for name in names)
     assert _parse_status(data) == dict.fromkeys(names, pygit2.GIT_STATUS_WT_NEW)
+
+
+@pytest.mark.parametrize("repo_fixture", ["tmp_git_repo", "repo256"])
+def test_line_stats_for_unborn_partial_and_binary_files(request, repo_fixture):
+    root = request.getfixturevalue(repo_fixture)
+    manager = RepositoryManager(str(root))
+    try:
+        git_dir = manager.storage.path
+        name = "new [1] файл.txt"
+        target = root / name
+        target.write_bytes(b"old\n" * 343)
+        subprocess.run(["git", "-C", str(root), "add", "--", name], check=True)
+        index_file = Path(git_dir) / "index"
+        before = index_file.read_bytes()
+        target.write_bytes(b"new\n" * 5041)
+        (root / "plain.txt").write_bytes(b"line without LF")
+        (root / "empty").touch()
+        (root / "image").write_bytes(b"binary\0\n")
+        (root / "asset.dat").write_bytes(b"opaque\ndata")
+        (root / "forced.txt").write_bytes(b"one\0line")
+        (Path(git_dir) / "info" / "attributes").write_bytes(b"*.dat -diff\nforced.txt diff\n")
+        (Path(git_dir) / "info" / "exclude").write_bytes(b"ignored.txt\n")
+        (root / "ignored.txt").write_bytes(b"ignored\n")
+        assert read_panel_line_stats(
+            git_dir, str(root), manager.get_raw_status(),
+        ) == PanelLineStats(unstaged=(5043, 343), staged=(343, 0))
+        assert index_file.read_bytes() == before
+    finally:
+        manager.close()
+
+
+def test_line_stats_for_staged_rename_and_intent_to_add(committed_repo):
+    root = Path(committed_repo.path)
+    subprocess.run(["git", "-C", str(root), "mv", "hello.txt", "moved.txt"], check=True)
+    new = "pending.txt"
+    (root / new).write_bytes(b"first\nsecond")
+    subprocess.run(["git", "-C", str(root), "add", "-N", new], check=True)
+    stats = read_panel_line_stats(committed_repo.storage.path, str(root),
+                                  committed_repo.get_raw_status())
+    assert stats == PanelLineStats(unstaged=(2, 0), staged=(0, 0))
 
 
 @pytest.mark.parametrize("data", [b"?? missing terminator", b"??\0", b"ZZ bad\0", b"??!bad\0"])

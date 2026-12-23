@@ -12,15 +12,18 @@ from pathlib import Path
 
 import pygit2
 from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, Qt
-from PySide6.QtGui import QColor, QImage, QPainter
+from PySide6.QtGui import QColor, QImage, QPainter, QTextDocument
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QStyleOptionViewItem
 from src.core.diff_parser import DiffLineType, parse_diff_lines
 from src.core.models import FileChange, FileStatus
 from src.core.repository import RepositoryManager
 from src.ui.widgets.commit_panel import CommitPanel, FileListView
+from src.ui.widgets.diff_view_widget import ADDITION_FG, DELETION_FG
 from src.ui.widgets.file_list_model import FileListDelegate, FileListModel
 from src.viewmodels.main_viewmodel import MainViewModel
+
+from tests.ui import displayed_label_text
 
 
 def _make_repo_with_change(path: Path) -> RepositoryManager:
@@ -101,6 +104,8 @@ def test_panel_headers_show_counts(qtbot, tmp_git_repo: Path) -> None:
 
     assert panel._unstaged_expander.text().strip() == "Unstaged Files (2)"
     assert panel._staged_expander.text().strip() == "Staged Files (0)"
+    assert displayed_label_text(panel._unstaged_line_stats) == "+2 | -1"
+    assert panel._staged_line_stats.isHidden()
 
 
 def test_panel_headers_update_after_staging(qtbot, tmp_git_repo: Path) -> None:
@@ -114,6 +119,27 @@ def test_panel_headers_update_after_staging(qtbot, tmp_git_repo: Path) -> None:
     vm.stage_file("f.txt")
     assert panel._unstaged_expander.text().strip() == "Unstaged Files (1)"
     assert panel._staged_expander.text().strip() == "Staged Files (1)"
+    assert displayed_label_text(panel._unstaged_line_stats) == "+1 | -0"
+    assert displayed_label_text(panel._staged_line_stats) == "+1 | -1"
+    for label, removed in ((panel._unstaged_line_stats, "-0"), (panel._staged_line_stats, "-1")):
+        doc = QTextDocument()
+        doc.setHtml(label.text())
+        assert doc.find("+1").charFormat().foreground().color() == ADDITION_FG
+        assert doc.find(removed).charFormat().foreground().color() == DELETION_FG
+        assert doc.find("|").charFormat().foreground().style() == Qt.BrushStyle.NoBrush
+
+
+def test_binary_only_changes_hide_line_counters(qtbot, committed_repo) -> None:
+    (Path(committed_repo.path) / "image.bin").write_bytes(b"\0binary\n")
+    vm = MainViewModel()
+    vm.set_repository(committed_repo)
+    panel = CommitPanel(vm)
+    qtbot.addWidget(panel)
+    assert _panel_paths(panel._unstaged_list) == ["image.bin"]
+    assert panel._unstaged_line_stats.isHidden()
+    panel._stage_all_button.click()
+    assert _panel_paths(panel._staged_list) == ["image.bin"]
+    assert panel._staged_line_stats.isHidden()
 
 
 # ----- Stage All Changes -----------------------------------------------
@@ -152,6 +178,11 @@ def test_stage_all_button_moves_every_file_to_staged(
     paths = set(_panel_paths(panel._staged_list))
     assert paths == {"f.txt", "untracked.txt"}
     assert _panel_paths(panel._unstaged_list) == []
+    assert panel._unstaged_line_stats.isHidden()
+    assert displayed_label_text(panel._staged_line_stats) == "+2 | -1"
+    panel._unstage_all_button.click()
+    assert displayed_label_text(panel._unstaged_line_stats) == "+2 | -1"
+    assert panel._staged_line_stats.isHidden()
 
 
 # ----- Per-row Stage File button ---------------------------------------
@@ -201,6 +232,8 @@ def test_partial_stage_shows_modified_file_in_both_lists(
 
     assert "f.txt" in _panel_paths(panel._unstaged_list)
     assert "f.txt" in _panel_paths(panel._staged_list)
+    assert displayed_label_text(panel._unstaged_line_stats) == "+1 | -1"
+    assert displayed_label_text(panel._staged_line_stats) == "+1 | -0"
 
 
 def test_partial_file_can_switch_between_unstaged_and_staged_diff(

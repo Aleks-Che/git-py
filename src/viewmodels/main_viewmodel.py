@@ -39,6 +39,7 @@ from pathlib import Path
 
 import pygit2
 from PySide6.QtCore import QAbstractEventDispatcher, QObject, QThreadPool, QTimer, Signal, Slot
+from shiboken6 import isValid
 
 from src.core.diff_parser import ParsedDiffLine
 from src.core.exceptions import (
@@ -230,6 +231,7 @@ class MainViewModel(QObject):
         self._worktree_refresh_worker: AsyncWorker | None = None
         self._worktree_refresh_revision = 0
         self._worktree_selected_version = None
+        self._worktree_line_stats_version = None
         self._worktree_refresh_error = ""
         self._refresh_pending = False
         self._commit_panel_view_model.file_changes_changed.connect(
@@ -461,6 +463,7 @@ class MainViewModel(QObject):
 
         self.stop_worktree_refresh()
         self._worktree_selected_version = None
+        self._worktree_line_stats_version = None
         self._worktree_refresh_error = ""
         self.release_repository_handles()
         self._repo_manager = manager
@@ -645,7 +648,7 @@ class MainViewModel(QObject):
 
         def _on_result(result: object) -> None:
             nonlocal load_succeeded
-            if generation != self._async_generation:
+            if not isValid(self) or generation != self._async_generation:
                 # Stale result — the user opened a different repo
                 # while the worker was in flight.  Drop silently (R2.2
                 # C7/M8).  The lifespan_finished handler still runs
@@ -679,7 +682,7 @@ class MainViewModel(QObject):
             self._on_repo_load_finished()
 
         def _on_failure(exc: object) -> None:
-            if generation != self._async_generation:
+            if not isValid(self) or generation != self._async_generation:
                 # Stale failure — same logic as ``_on_result``.
                 return
             self._on_repo_load_failed(str(exc))
@@ -691,6 +694,9 @@ class MainViewModel(QObject):
         self._repo_load_worker = worker
 
         def _on_load_stopped() -> None:
+            if not isValid(self):
+                self._active_workers.discard(worker)
+                return
             pending_continue = None
             if self._repo_load_worker is worker:
                 self._repo_load_worker = None
@@ -757,7 +763,7 @@ class MainViewModel(QObject):
         self._commit_panel_view_model.refresh_status()
         self._commit_panel_view_model.set_commit_summary("")
         self._commit_panel_view_model.set_commit_description("")
-        new_sha = str(self._repo_manager.repo.head.target)
+        new_sha, _ = self._repo_manager.head_info()
         self.set_selected_commit(new_sha)
         self._log("commit", "Commit succeeded")
 
@@ -1048,6 +1054,9 @@ class MainViewModel(QObject):
             changed = snapshot.raw_status != panel._raw_status
             if changed:
                 panel.apply_status_data(changes, staged, snapshot.raw_status)
+            elif snapshot.line_stats_version != self._worktree_line_stats_version:
+                panel.refresh_line_stats()
+            self._worktree_line_stats_version = snapshot.line_stats_version
             if rows is not None:
                 self._graph_view_model.graph_updated.emit(rows)
             if graph_error is not None:
@@ -1531,7 +1540,7 @@ class MainViewModel(QObject):
 
         if self._repo_manager is None or not self._repo_manager.is_open:
             return
-        workdir = self._repo_manager.repo.workdir
+        workdir = self._repo_manager.storage.workdir
         if workdir is None:
             return
         full_path = _os.path.join(workdir, path)
@@ -2259,10 +2268,7 @@ class MainViewModel(QObject):
         """Return the current branch shorthand, or ``""`` if unborn / no repo."""
         if self._repo_manager is None or not self._repo_manager.is_open:
             return ""
-        repo = self._repo_manager.repo
-        if repo.head_is_unborn:
-            return ""
-        return repo.head.shorthand
+        return self._repo_manager.head_info()[1] or ""
 
     @_guard_mutation
     def cherry_pick(self, sha: str) -> None:
@@ -3815,7 +3821,7 @@ class MainViewModel(QObject):
             self._on_async_finished(worker)
             # Record a completed operation even if the subsequent view refresh fails.
             try:
-                if manager is not None:
+                if manager is not None and not manager.cli:
                     manager.repo.index.read(force=True)
             except (OSError, pygit2.GitError) as read_error:
                 self._on_async_failed(command, read_error, silent_on_failure, log_tag=log_tag)
@@ -3957,11 +3963,9 @@ class MainViewModel(QObject):
         from src.core.operations import is_merge_in_progress, is_rebase_in_progress
 
         if is_merge_in_progress(self._repo_manager):
-            from src.core.operations import _collect_conflicts, merge_head_oid
-            from src.core.repository import unwrap
+            from src.core.operations import merge_head_oid
 
-            with unwrap(self._repo_manager) as r:
-                paths = _collect_conflicts(r)
+            paths = conflicting_paths(self._repo_manager)
             # Recover the operation context from the Git state files:
             # MERGE_HEAD stores the source OID, and HEAD sits on the
             # target branch while the merge is unresolved.

@@ -642,8 +642,7 @@ class LeftPanel(QTreeWidget):
         mgr = self._main_vm.repository_manager()
         is_current = (
             mgr is not None
-            and not mgr.repo.head_is_unborn
-            and mgr.repo.head.shorthand == name
+            and mgr.head_info()[1] == name
         )
         upstream_name = self._get_upstream_remote_name(name)
         target_sha = self._resolve_local_branch_sha(name)
@@ -849,8 +848,7 @@ class LeftPanel(QTreeWidget):
         mgr = self._main_vm.repository_manager()
         is_current = (
             mgr is not None
-            and not mgr.repo.head_is_unborn
-            and mgr.repo.head.shorthand == name
+            and mgr.head_info()[1] == name
         )
         merge = QAction(f"Merge {name} into current…", self)
         merge.triggered.connect(
@@ -943,9 +941,9 @@ class LeftPanel(QTreeWidget):
 
     def _current_branch_name(self) -> str:
         mgr = self._main_vm.repository_manager()
-        if mgr is None or mgr.repo.head_is_unborn:
+        if mgr is None:
             return ""
-        return mgr.repo.head.shorthand
+        return mgr.head_info()[1] or ""
 
     def _prompt_cherry_pick(self, label: str) -> None:
         """Ask for a SHA and dispatch :meth:`MainViewModel.cherry_pick`."""
@@ -1173,8 +1171,8 @@ class LeftPanel(QTreeWidget):
         """
         mgr = self._main_vm.repository_manager()
         current = None
-        if mgr is not None and not mgr.repo.head_is_unborn:
-            current = mgr.repo.head.shorthand
+        if mgr is not None:
+            current = mgr.head_info()[1]
         if current != source:
             ok = self._main_vm.checkout_branch(source)
             if not ok:

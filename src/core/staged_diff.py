@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections import defaultdict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import PurePosixPath
 
 import pygit2
 
 from src.core.exceptions import GitError
 from src.core.repository import RepositoryManager
+from src.core.sha256_repository import Sha256Repository
 
 
 @dataclass(frozen=True)
@@ -165,11 +168,87 @@ def _identity(repo: pygit2.Repository, index: pygit2.Index) -> str:
     return digest.hexdigest()
 
 
+_CACHED_DIFF = (
+    "diff", "--cached", "--no-color", "--no-ext-diff", "--no-textconv",
+    "--ignore-submodules=none", "--submodule=short", "--no-relative", "--ita-invisible-in-index",
+)
+
+
+def _cli_index_state(repo: Sha256Repository) -> tuple[str, str]:
+    ref = repo.git("symbolic-ref", "--quiet", "HEAD", allowed=(0, 1)).rstrip(b"\n")
+    head = repo.git("rev-parse", "--verify", "--quiet", "HEAD", allowed=(0, 1)).strip()
+    entries = repo.git(*_CACHED_DIFF, "--raw", "--no-abbrev", "--no-renames", "-z", "--")
+    # With renames disabled each raw record is exactly a header and one path.
+    if any(header.endswith(b" U") for header in entries.split(b"\0")[::2]):
+        raise GitError("Resolve staged conflicts before generating a commit message.")
+    digest = hashlib.sha256(ref + b"\0" + head + b"\0")
+    digest.update(entries)
+    return digest.hexdigest(), os.fsdecode(ref.removeprefix(b"refs/heads/")) or "HEAD"
+
+
+def _cli_patch(repo: Sha256Repository, status: str, paths: list[str], allowance: int) -> str:
+    limit = 4 * allowance
+    data = repo.git(*_CACHED_DIFF, "--find-renames", "--patch", f"--diff-filter={status}",
+                    "--", *paths, output_limit=limit)
+    if len(data) > limit or b"\0" in data:
+        return ""
+    return data.decode("utf-8", "replace")
+
+
+def _cli_changes(repo: Sha256Repository) -> list[_ContextChange]:
+    # --raw supplies modes and OIDs. --numstat marks binary files, even when
+    # their extension is unknown. Both sections describe the same cached diff.
+    output = repo.git(*_CACHED_DIFF, "--find-renames", "--no-abbrev", "--raw", "--numstat",
+                      "-z", "--")
+    fields = deque(output.split(b"\0"))
+    fields.pop()  # trailing NUL (or empty output)
+    deltas = []
+    while fields and fields[0].startswith(b":"):
+        old_mode, new_mode, old_id, new_id, change = fields.popleft()[1:].split()
+        status = chr(change[0])
+        old = os.fsdecode(fields.popleft())
+        new = os.fsdecode(fields.popleft()) if status == "R" else old
+        deltas.append((status, old, new, old_mode.decode(), new_mode.decode(), old_id == new_id))
+    binary = set()
+    while fields:
+        additions, _, name = fields.popleft().split(b"\t", 2)
+        if not name:  # with -z, a rename has two paths after the empty name
+            fields.popleft()
+            name = fields.popleft()
+        if additions == b"-":
+            binary.add(os.fsdecode(name))
+
+    changes = []
+    for status, old, new, old_mode, new_mode, unchanged in deltas:
+        if status == "D":
+            summary = f"Deleted: {_quoted_path(old)} (mode {old_mode}; content omitted)\n"
+            changes.append(_ContextChange(summary))
+            continue
+        if status == "A":
+            summary = f"Added: {_quoted_path(new)} (mode {new_mode})\n"
+        elif status == "R":
+            detail = "content unchanged" if unchanged else "content changed"
+            if old_mode != new_mode:
+                detail += f"; mode {old_mode} -> {new_mode}"
+            summary = f"Moved: {_quoted_path(old)} -> {_quoted_path(new)} ({detail})\n"
+        else:
+            summary = f"Modified: {_quoted_path(new)} (mode {old_mode} -> {new_mode})\n"
+        paths = [old, new] if status == "R" else [new]
+        asset = any(PurePosixPath(p).suffix.lower() in _ASSET_EXTENSIONS for p in paths)
+        patch = None if unchanged or asset or new in binary else partial(
+            _cli_patch, repo, status, paths,
+        )
+        changes.append(_ContextChange(summary, patch, added=status == "A"))
+    return changes
+
+
 def staged_identity(path: str) -> str:
     """Reopen the repo and index so external staging and branch switches are visible."""
     manager = RepositoryManager()
     try:
         manager.open(path)
+        if manager.cli:
+            return _cli_index_state(manager.cli)[0]
         repo = manager.repo
         index = repo.index
         index.read()
@@ -191,19 +270,21 @@ def read_staged_snapshot(path: str, max_chars: int) -> StagedSnapshot:
     manager = RepositoryManager()
     try:
         manager.open(path)
-        repo = manager.repo
-        index = repo.index
-        index.read()
-        if index.conflicts is not None:
-            raise GitError("Resolve staged conflicts before generating a commit message.")
-        identity = _identity(repo, index)
-        branch = (
-            repo.lookup_reference("HEAD").target if repo.head_is_unborn else repo.head.shorthand
-        )
-        if repo.head_is_unborn:
-            changes = [_added_change(repo, entry) for entry in index]
+        if manager.cli:
+            identity, branch = _cli_index_state(manager.cli)
+            changes = _cli_changes(manager.cli)
         else:
-            changes = _head_changes(repo, index)
+            repo = manager.repo
+            index = repo.index
+            index.read()
+            if index.conflicts is not None:
+                raise GitError("Resolve staged conflicts before generating a commit message.")
+            identity = _identity(repo, index)
+            branch = (
+                repo.lookup_reference("HEAD").target if repo.head_is_unborn else repo.head.shorthand
+            )
+            changes = ([_added_change(repo, entry) for entry in index] if repo.head_is_unborn
+                       else _head_changes(repo, index))
         text = _pack_context(changes, max_chars)
         if staged_identity(path) != identity:
             raise GitError("Staged changes moved while reading the diff. Please try again.")

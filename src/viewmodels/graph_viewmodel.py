@@ -548,9 +548,7 @@ class GraphViewModel(QObject):
         if self._repo is None or not self._repo.is_open:
             return None
         try:
-            if self._repo.repo.head_is_unborn:
-                return None
-            return str(self._repo.repo.head.target)
+            return self._repo.head_info()[0]
         except (KeyError, pygit2.GitError, ValueError, OSError):
             return None
 
@@ -566,6 +564,9 @@ class GraphViewModel(QObject):
         if self._repo is None or not self._repo.is_open:
             return set()
         branch_tips = {b.target_sha for b in branches if b.target_sha}
+        if self._repo.cli:
+            ancestors = self._repo.cli.text("rev-list", "--first-parent", "-n256", "HEAD")
+            return branch_tips if branch_tips.intersection(ancestors.splitlines()) else set()
         try:
             cur_oid = str(self._repo.repo.head.target)
         except (KeyError, pygit2.GitError, ValueError, OSError):
@@ -879,17 +880,11 @@ class GraphViewModel(QObject):
     # ------------------------------------------------------------------
 
     def _head_info(self) -> tuple[str | None, str | None]:
-        if self._repo is None or self._repo.repo.head_is_unborn:
-            return None, None
-        head = self._repo.repo.head
-        return str(head.target), head.shorthand
+        return self._repo.head_info() if self._repo else (None, None)
 
     @staticmethod
     def _head_info_from(repo: RepositoryManager) -> tuple[str | None, str | None]:
-        if repo.repo.head_is_unborn:
-            return None, None
-        head = repo.repo.head
-        return str(head.target), head.shorthand
+        return repo.head_info()
 
     @staticmethod
     def _stash_commit(entry: StashInfo, head_target: str | None) -> CommitInfo:

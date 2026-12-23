@@ -445,11 +445,8 @@ class CommitCommand(GitCommand):
             from src.core.exceptions import GitError
 
             raise GitError("Commit message must not be empty.")
-        self.is_noop = self._repo.repo.head_is_unborn
-        if not self._repo.repo.head_is_unborn:
-            self._previous_head = str(self._repo.repo.head.target)
-        else:
-            self._previous_head = None
+        self._previous_head, _ = self._repo.head_info()
+        self.is_noop = self._previous_head is None
         commit_changes(
             self._repo,
             self._message,
@@ -583,10 +580,7 @@ class CheckoutCommand(GitCommand):
         unborn; an unborn HEAD returns ``None`` so :meth:`undo` becomes
         a no-op.
         """
-        repo = self._repo.repo
-        if repo.head_is_unborn:
-            return None
-        return repo.head.shorthand
+        return self._repo.head_info()[1]
 
 
 class CheckoutCommitCommand(GitCommand):
@@ -612,11 +606,8 @@ class CheckoutCommitCommand(GitCommand):
     def execute(self) -> None:
         from src.core.exceptions import DirtyWorkTreeError, GitError
 
-        r = self._repo.repo
         try:
-            if not r.head_is_unborn:
-                self._previous_head = str(r.head.peel(pygit2.Commit).id)
-                self._previous_branch = r.head.shorthand
+            self._previous_head, self._previous_branch = self._repo.head_info()
         except Exception as exc:
             raise GitError(
                 f"Failed to save pre-checkout HEAD state: {exc}",
@@ -714,11 +705,9 @@ class DeleteBranchCommand(GitCommand):
         self._existed_before = False
 
     def execute(self) -> None:
-        existing = {b.name for b in self._repo.branches}
+        existing = {b.name: b.target_sha for b in self._repo.branches if not b.is_remote}
         self._existed_before = self._name in existing
-        if self._existed_before:
-            branch = self._repo.repo.lookup_branch(self._name)
-            self._target_sha = str(branch.target)
+        self._target_sha = existing.get(self._name)
         delete_branch(self._repo, self._name, force=self._force)
 
     def undo(self) -> None:
@@ -2141,12 +2130,12 @@ class FetchAndCheckoutCommand(GitCommand):
         from src.core.operations import checkout_fetched_branch
 
         remote, local_name = self._remote_branch.split("/", 1)
+        r = self._repo.repo
         fetch(
             self._repo, remote,
             [f"+refs/heads/{local_name}:refs/remotes/{remote}/{local_name}"],
             ssh_key_path=self._ssh_key_path,
         )
-        r = self._repo.repo
         self._previous_ref = r.head.name if not r.head_is_unborn else None
         self._previous_oid = _current_head_oid(self._repo)
         local = r.lookup_branch(local_name)

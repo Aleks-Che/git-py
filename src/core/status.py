@@ -24,6 +24,15 @@ _WORKTREE_FLAGS = {
 }
 _CONFLICTS = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 
+STAGED_FLAGS = (
+    pygit2.GIT_STATUS_INDEX_NEW | pygit2.GIT_STATUS_INDEX_MODIFIED | pygit2.GIT_STATUS_INDEX_DELETED
+    | pygit2.GIT_STATUS_INDEX_RENAMED | pygit2.GIT_STATUS_INDEX_TYPECHANGE
+)
+UNSTAGED_FLAGS = (
+    pygit2.GIT_STATUS_WT_NEW | pygit2.GIT_STATUS_WT_MODIFIED | pygit2.GIT_STATUS_WT_DELETED
+    | pygit2.GIT_STATUS_WT_RENAMED | pygit2.GIT_STATUS_WT_TYPECHANGE
+)
+
 
 def _parse_status(output: bytes) -> dict[str, int]:
     """Parse porcelain v1 -z with rename detection disabled, like pygit2.status."""
@@ -60,6 +69,18 @@ def read_status(repo: pygit2.Repository) -> dict[str, int]:
     """
     if repo.workdir is None:
         raise GitError("Cannot read working-tree status in a bare repository.")
+    output = read_status_git(
+        repo.path, repo.workdir, "status", "--porcelain=v1", "-z",
+        "--untracked-files=all", "--no-renames", "--no-ahead-behind",
+    )
+    return _parse_status(output)
+
+
+def read_status_git(
+    git_dir: str, workdir: str, *args: str, stdin: bytes | None = None,
+    allowed: tuple[int, ...] = (0,),
+) -> bytes:
+    """Run a read-only status or diff query against this checkout's own index."""
     env = os.environ.copy()
     for key in (
         "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
@@ -69,11 +90,10 @@ def read_status(repo: pygit2.Repository) -> dict[str, int]:
     try:
         completed = subprocess.run(
             [
-                "git", "--no-optional-locks", f"--git-dir={repo.path}",
-                f"--work-tree={repo.workdir}", "status", "--porcelain=v1", "-z",
-                "--untracked-files=all", "--no-renames", "--no-ahead-behind",
+                "git", "--no-optional-locks", f"--git-dir={git_dir}",
+                f"--work-tree={workdir}", *args,
             ],
-            cwd=repo.workdir, env=env, capture_output=True, check=False, timeout=30,
+            cwd=workdir, env=env, input=stdin, capture_output=True, check=False, timeout=30,
             creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         )
     except FileNotFoundError as exc:
@@ -82,7 +102,7 @@ def read_status(repo: pygit2.Repository) -> dict[str, int]:
         raise GitError("Reading Git status timed out after 30s.") from exc
     except OSError as exc:
         raise GitError(f"Cannot read Git status: {exc}") from exc
-    if completed.returncode:
+    if completed.returncode not in allowed:
         message = completed.stderr.decode("utf-8", errors="replace").strip()
         raise GitError(f"Cannot read Git status: {message}")
-    return _parse_status(completed.stdout)
+    return completed.stdout

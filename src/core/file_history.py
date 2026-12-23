@@ -11,6 +11,7 @@ import pygit2
 
 from src.core.exceptions import GitError, GitNotInstalledError
 from src.core.repository import RepositoryManager
+from src.core.sha256_repository import Sha256Repository
 
 
 @dataclass(frozen=True)
@@ -49,7 +50,9 @@ def validate_file_path(path: str) -> str:
     return path
 
 
-def run_history_git(repo: pygit2.Repository, args: list[str], timeout: int = 60) -> bytes:
+def run_history_git(
+    repo: pygit2.Repository | Sha256Repository, args: list[str], timeout: int = 60,
+) -> bytes:
     """Run a readonly Git query with explicit repository identity and raw output."""
     env = os.environ.copy()
     for key in (
@@ -117,8 +120,8 @@ def read_file_history(
         raise GitError("Invalid file history page size or offset.")
     manager = RepositoryManager(repo_path)
     try:
-        repo = manager.repo
-        if repo.head_is_unborn and revision == "HEAD":
+        repo = manager.storage
+        if revision == "HEAD" and manager.head_info()[0] is None:
             return FileHistoryPage("", (), None)
         anchor = manager.get_commit(revision).sha
         output = run_history_git(repo, [
@@ -149,8 +152,12 @@ def read_file_history(
         manager.close()
 
 
-def revision_blob(repo: pygit2.Repository, sha: str, path: str, max_bytes: int) -> bytes:
+def revision_blob(
+    repo: pygit2.Repository | Sha256Repository, sha: str, path: str, max_bytes: int,
+) -> bytes:
     """Read a regular file at an immutable revision, with a pre-allocation size limit."""
+    if isinstance(repo, Sha256Repository):
+        return repo.blob(sha, path, max_bytes)
     commit = repo.revparse_single(sha).peel(pygit2.Commit)
     entry = commit.tree[path]
     if entry.filemode not in (0o100644, 0o100755):
@@ -168,22 +175,22 @@ def read_file_revision(
     old_path = validate_file_path(revision.old_path)
     manager = RepositoryManager(repo_path)
     try:
-        repo = manager.repo
-        commit = repo.revparse_single(revision.sha).peel(pygit2.Commit)
+        repo = manager.storage
+        commit = manager.get_commit(revision.sha)
         data = b"" if revision.status == "D" else revision_blob(
-            repo, str(commit.id), path, max_bytes,
+            repo, commit.sha, path, max_bytes,
         )
         previous = b""
         if commit.parents:
             try:
-                previous = revision_blob(repo, str(commit.parent_ids[0]), old_path, max_bytes)
+                previous = revision_blob(repo, commit.parents[0], old_path, max_bytes)
             except KeyError:
                 pass
         binary = b"\0" in data or b"\0" in previous
         diff = run_history_git(repo, [
             "show", "--format=", "--no-notes", "--no-color", "--no-ext-diff",
             "--no-textconv", "--diff-merges=first-parent", "--root", "-M",
-            str(commit.id), "--", old_path, path,
+            commit.sha, "--", old_path, path,
         ]).decode("utf-8", errors="replace")
         if len(diff.encode("utf-8")) > max_bytes * 4:
             raise GitError("Diff exceeds the history preview limit.")

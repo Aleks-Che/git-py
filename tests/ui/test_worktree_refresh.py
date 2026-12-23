@@ -1,11 +1,15 @@
 """Editor saves update both file lists without automatically staging new content."""
 from pathlib import Path
+from threading import Event
 
 import pygit2
 import pytest
+from src.core.line_stats import read_panel_line_stats
 from src.ui.widgets.commit_panel import CommitPanel
 from src.utils.config import save_config
 from src.viewmodels.main_viewmodel import MainViewModel
+
+from tests.ui import displayed_label_text
 
 
 @pytest.fixture
@@ -21,6 +25,7 @@ def monitored(qtbot, committed_repo, tmp_path):
         qtbot.waitUntil(lambda: vm._worktree_refresh_worker is None, timeout=6000)
         qtbot.waitUntil(lambda: not vm._active_workers, timeout=6000)
         qtbot.waitUntil(lambda: not vm.commit_panel_view_model()._diff_loader._workers)
+        qtbot.waitUntil(lambda: not vm.commit_panel_view_model()._stats_loader._workers)
 
 
 def test_saved_staged_file_appears_on_both_sides_without_focus_or_manual_refresh(
@@ -49,6 +54,11 @@ def test_saved_staged_file_appears_on_both_sides_without_focus_or_manual_refresh
     assert widget._unstaged_list.model().rowCount() == 2
     assert widget._staged_list.model().rowCount() == 1
     assert panel.staged_files() == ["hello.txt"]
+    qtbot.waitUntil(lambda: displayed_label_text(widget._staged_line_stats) == "+1 | -1")
+    qtbot.waitUntil(lambda: displayed_label_text(widget._unstaged_line_stats) == "+2 | -1")
+    (nested / "file.txt").write_bytes(b"one\ntwo\nthree")
+    qtbot.waitUntil(lambda: displayed_label_text(widget._unstaged_line_stats) == "+4 | -1")
+    assert displayed_label_text(widget._staged_line_stats) == "+1 | -1"
     fresh = pygit2.Repository(str(root))
     assert fresh.index.write_tree() == staged_tree
     assert panel.commit_summary() == "Keep my message"
@@ -60,5 +70,34 @@ def test_saved_staged_file_appears_on_both_sides_without_focus_or_manual_refresh
     assert fresh.head.peel().tree_id == staged_tree
     assert "hello.txt" in panel.unstaged_paths()
     assert panel.staged_files() == []
+
+
+def test_staging_discards_an_older_line_count(qtbot, monitored, monkeypatch):
+    vm = monitored
+    vm.stop_worktree_refresh()
+    widget = CommitPanel(vm)
+    qtbot.addWidget(widget)
+    started, release = Event(), Event()
+
+    def read(git_dir, workdir, status):
+        counts = read_panel_line_stats(git_dir, workdir, status)
+        if counts.unstaged == (2, 0):
+            started.set()
+            assert release.wait(5)
+        return counts
+
+    monkeypatch.setattr("src.viewmodels.commit_panel_viewmodel.read_panel_line_stats", read)
+    panel = vm.commit_panel_view_model()
+    (Path(vm.repository_manager().path) / "new.txt").write_bytes(b"one\ntwo")
+    panel.refresh_status()
+    try:
+        qtbot.waitUntil(started.is_set)
+        widget._stage_all_button.click()
+        qtbot.waitUntil(lambda: displayed_label_text(widget._staged_line_stats) == "+2 | -0")
+    finally:
+        release.set()
+        qtbot.waitUntil(lambda: not panel._stats_loader._workers)
+    assert widget._unstaged_line_stats.isHidden()
+    assert displayed_label_text(widget._staged_line_stats) == "+2 | -0"
 
 

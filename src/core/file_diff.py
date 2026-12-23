@@ -31,6 +31,14 @@ def workdir_file_diff(
     manager: RepositoryManager, path: str, staged: bool = False, context_lines: int = 3,
 ) -> str:
     """Preserve the WIP viewer's HEAD/index filtering and partial staging semantics."""
+    if manager.cli:
+        args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", f"-U{context_lines}"]
+        if staged:
+            args.append("--cached")
+        elif manager.get_raw_status().get(path) == pygit2.GIT_STATUS_WT_NEW:
+            return manager.cli.git(*args, "--no-index", "--", os.devnull, path,
+                                   allowed=(0, 1)).decode("utf-8", "replace")
+        return manager.cli.text(*args, "--", path)
     repo = manager.repo
     full = Path(repo.workdir) / path if repo.workdir else None
     try:

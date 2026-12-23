@@ -14,6 +14,7 @@
 Изолирует прямое взаимодействие с pygit2. Не зависит от GUI.
 **Модули:**
 - `core/repository.py` – класс `RepositoryManager`: открытие, создание, клонирование, получение состояния (HEAD, ветки, теги, stash, submodules, статус файлов).
+- `core/sha256_repository.py` читает репозитории SHA-256 через системный Git, когда pygit2 не может их открыть. Граф и панели получают обычные доменные модели с полными OID. Изменения веток и коммиты используют существующий CommandProcessor.
 - `core/operations.py` – функции-обёртки: commit, branch create/delete/rename, checkout, merge, rebase, cherry-pick, revert, reset, stash push/pop/apply, push, pull, fetch, remote management.
 - `core/models.py` – структуры данных: CommitInfo, BranchInfo, TagInfo, FileStatus, DiffEntry, StashInfo – сериализуемые объекты без ссылок на Git-объекты.
 - `core/diff_parser.py` – получение диффов в удобном виде.

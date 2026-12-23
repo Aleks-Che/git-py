@@ -30,6 +30,7 @@ from src.core.models import (
     StashInfo,
     TagInfo,
 )
+from src.core.sha256_repository import Sha256Repository
 
 SORT_TOPOLOGICAL_TIME: int = pygit2.GIT_SORT_TOPOLOGICAL | pygit2.GIT_SORT_TIME
 """Combined sort flag: topological order primary, committer time as tiebreaker.
@@ -87,7 +88,7 @@ class RepositoryManager:
 
     def __init__(self, path: str | None = None) -> None:
         self._path: str | None = None
-        self._repo: pygit2.Repository | None = None
+        self._repo: pygit2.Repository | Sha256Repository | None = None
         if path is not None:
             self.open(path)
 
@@ -101,6 +102,18 @@ class RepositoryManager:
     @property
     def repo(self) -> pygit2.Repository:
         """Underlying ``pygit2.Repository``. Raises if no repo is open."""
+        backend = self.storage
+        if isinstance(backend, Sha256Repository):
+            raise GitError("Use the repository terminal for this operation on SHA-256.")
+        return backend
+
+    @property
+    def cli(self) -> Sha256Repository | None:
+        return self._repo if isinstance(self._repo, Sha256Repository) else None
+
+    @property
+    def storage(self) -> pygit2.Repository | Sha256Repository:
+        """Repository location for Git operations shared by both backends."""
         if self._repo is None:
             raise GitError("No repository is open. Call open() or init() first.")
         return self._repo
@@ -111,19 +124,49 @@ class RepositoryManager:
 
     @property
     def is_bare(self) -> bool:
-        return self._repo is not None and self._repo.is_bare
+        return self.is_open and self.storage.workdir is None
+
+    def head_info(self) -> tuple[str | None, str | None]:
+        if self.cli:
+            return self.cli.head_info()
+        if self.repo.head_is_unborn:
+            return None, None
+        head = self.repo.head
+        return str(head.target), head.shorthand
+
+    def head_contains_file(self, path: str) -> bool:
+        if self.cli:
+            return bool(self.head_info()[0] and self.cli.git("ls-tree", "-z", "HEAD", "--", path))
+        try:
+            self.repo.revparse_single(f"HEAD:{path}")
+            return True
+        except (KeyError, ValueError):
+            return False
+
+    def stage_file(self, path: str) -> None:
+        if self.cli:
+            self.cli.git("add", "--", path)
+            return
+        try:
+            repo = self.repo
+            index = repo.index
+            index.read(force=True)
+            if (repo.workdir and not (Path(repo.workdir) / path).exists()
+                    and self.head_contains_file(path)):
+                index.remove(path)
+            else:
+                index.add(path)
+            index.write()
+        except (KeyError, ValueError, OSError, pygit2.GitError) as exc:
+            raise GitError(f"Cannot stage {path!r}: {exc}") from exc
 
     # ----- lifecycle ---------------------------------------------------
 
     def open(self, path: str) -> None:
         """Open an existing repository at ``path``.
 
-        On any failure (missing path, not a repo, ``pygit2`` error) the
-        previously open repository, if any, is left untouched: ``_repo``
-        and ``_path`` are only assigned after both ``p.exists()`` and
-        ``pygit2.Repository()`` succeed. If construction fails we still
-        clear any partial state so the manager does not expose a stale
-        handle to the next caller.
+        Keep the previous binding until the new backend has opened successfully.
+        System Git verifies the storage format before handling a SHA-256 checkout.
         """
         p = Path(path)
         if not p.exists():
@@ -131,7 +174,17 @@ class RepositoryManager:
         try:
             repo = pygit2.Repository(str(p))
         except pygit2.GitError as exc:
-            raise RepositoryNotFoundError(f"Not a Git repository: {path}") from exc
+            try:
+                repo = Sha256Repository.open_if_supported(p)
+            except GitError as cli_error:
+                # Preserve the actionable Git diagnostic for a known format failure
+                # (old Git, missing executable, ownership check, unreadable config).
+                diagnostic = str(exc).lower()
+                if "object format" in diagnostic or "objectformat" in diagnostic:
+                    raise cli_error from exc
+                raise RepositoryNotFoundError(f"Cannot open Git repository {path}: {exc}") from exc
+            if repo is None:
+                raise RepositoryNotFoundError(f"Cannot open Git repository {path}: {exc}") from exc
         # Atomic-ish: only commit state once construction has fully succeeded.
         self.release_handles()
         self._repo = repo
@@ -194,26 +247,17 @@ class RepositoryManager:
         from src.core.operations import _clone_via_cli, _url_needs_cli_fallback
 
         if _url_needs_cli_fallback(url):
-            # Run the CLI clone. After it succeeds, the on-disk repo
-            # exists; open it via pygit2 (works because that access is
-            # local-filesystem only, no SSH transport needed).
             _clone_via_cli(url, path, bare=bare, ssh_key_path=ssh_key_path)
             try:
-                repo = pygit2.Repository(path)
-            except pygit2.GitError as exc:
+                self.open(path)
+            except GitError:
                 self.close()
-                raise GitError(
-                    f"Cloned {url} to {path}, but failed to open the "
-                    f"resulting repository: {exc}",
-                ) from exc
-            self.release_handles()
-            self._repo = repo
-            self._path = str(Path(path))
+                raise
             return
 
         try:
             repo = pygit2.clone_repository(url, path, bare=bare, callbacks=callbacks)
-        except pygit2.GitError as exc:
+        except (pygit2.GitError, KeyError) as exc:
             raise GitError(f"Failed to clone {url} -> {path}: {exc}") from exc
         self.release_handles()
         self._repo = repo
@@ -228,7 +272,7 @@ class RepositoryManager:
         them. Call only between operations on this manager's owning thread.
         This never removes Git lock files or changes repository data.
         """
-        if self._repo is not None:
+        if self._repo is not None and self.cli is None:
             try:
                 self._repo.free()
             except pygit2.GitError as exc:
@@ -258,6 +302,8 @@ class RepositoryManager:
     @property
     def head_commit(self) -> CommitInfo:
         """The commit ``HEAD`` points at. Raises if HEAD is unborn."""
+        if self.cli:
+            return self.get_commit("HEAD")
         if self.repo.head_is_unborn:
             raise GitError("HEAD is unborn (repository has no commits yet).")
         try:
@@ -269,6 +315,8 @@ class RepositoryManager:
     @property
     def branches(self) -> list[BranchInfo]:
         """All local and remote-tracking branches known to the repository."""
+        if self.cli:
+            return self.cli.branches()
         result: list[BranchInfo] = []
         head_name = self.repo.head.shorthand if not self.repo.head_is_unborn else None
         for name in self.repo.branches.local:
@@ -352,6 +400,8 @@ class RepositoryManager:
     @property
     def tags(self) -> list[TagInfo]:
         """All tags (annotated and lightweight)."""
+        if self.cli:
+            return self.cli.tags()
         result: list[TagInfo] = []
         for ref_name in self.repo.references:
             if not ref_name.startswith("refs/tags/"):
@@ -396,6 +446,8 @@ class RepositoryManager:
     @property
     def stash_list(self) -> list[StashInfo]:
         """All stash entries, most recent first (index 0 is ``stash@{0}``)."""
+        if self.cli:
+            return self.cli.stashes()
         result: list[StashInfo] = []
         for idx, entry in enumerate(self.repo.listall_stashes()):
             sha = entry.commit_id if hasattr(entry, "commit_id") else entry
@@ -425,7 +477,7 @@ class RepositoryManager:
         """Read status without holding the Python GIL during the worktree scan."""
         from src.core.status import read_status
 
-        return read_status(self.repo)
+        return {} if self.cli and self.is_bare else read_status(self.storage)
 
     def get_status(self) -> list[FileChange]:
         """Working-tree and index status as a list of :class:`FileChange`.
@@ -466,6 +518,10 @@ class RepositoryManager:
         :mod:`src.core.graph_v2` because that algorithm assumes
         ``history[0]`` is the HEAD commit topologically.
         """
+        if self.cli:
+            if branch is None and not self.head_info()[0]:
+                return []
+            return self.cli.history([self.cli.resolve(branch or "HEAD")], max_count)
         if max_count <= 0:
             return []
         if branch is None:
@@ -557,6 +613,9 @@ class RepositoryManager:
         ``extra_tips`` includes detached sibling-worktree HEADs in the same
         topological walk without creating or moving any references.
         """
+        if self.cli:
+            tips = self.cli.all_tips() + [self.cli.resolve(tip) for tip in extra_tips or ()]
+            return self.cli.history(tips, max_count)
         if max_count <= 0 or self.repo.head_is_unborn:
             return []
         try:
@@ -589,6 +648,8 @@ class RepositoryManager:
 
         Returns ``0`` for an empty / unborn repository.
         """
+        if self.cli:
+            return int(self.cli.text("rev-list", "--count", *self.cli.all_tips(), "--"))
         if self.repo.head_is_unborn:
             return 0
         tip_oids = self._collect_all_tip_oids()
@@ -604,6 +665,8 @@ class RepositoryManager:
 
     def get_commit(self, sha: str) -> CommitInfo:
         """Resolve any revision (``HEAD``, branch name, short SHA, full SHA) to a commit."""
+        if self.cli:
+            return self.cli.history([self.cli.resolve(sha)], 1)[0]
         try:
             obj = self.repo.revparse_single(sha).peel(pygit2.Commit)
         except (KeyError, pygit2.GitError, ValueError) as exc:
@@ -624,6 +687,8 @@ class RepositoryManager:
         commit in the graph shows a list of files the commit touched
         without computing or rendering a full unified diff.
         """
+        if self.cli:
+            return self.cli.changes(sha)
         try:
             obj = self.repo.revparse_single(sha).peel(pygit2.Commit)
         except (KeyError, pygit2.GitError, ValueError) as exc:
@@ -658,6 +723,8 @@ class RepositoryManager:
         the diff is empty. Raises :class:`InvalidRefError` if ``sha``
         cannot be resolved.
         """
+        if self.cli:
+            return self.cli.commit_diff(sha, [f"-U{context_lines}"], []).decode("utf-8", "replace")
         try:
             obj = self.repo.revparse_single(sha).peel(pygit2.Commit)
         except (KeyError, pygit2.GitError, ValueError) as exc:
@@ -689,6 +756,8 @@ class RepositoryManager:
         diff is empty.  Raises :class:`InvalidRefError` if ``sha`` does
         not resolve to a commit.
         """
+        if self.cli:
+            return self.cli.commit_diff(sha, [f"-U{context_lines}"], []).decode("utf-8", "replace")
         try:
             obj = self.repo.revparse_single(sha).peel(pygit2.Commit)
         except (KeyError, pygit2.GitError, ValueError) as exc:
@@ -735,45 +804,46 @@ class RepositoryManager:
         first-parent, HEAD, or index version respectively.
         """
         try:
-            repo = self.repo
             if sha is not None:
-                commit = repo.revparse_single(sha).peel(pygit2.Commit)
                 try:
-                    blob = commit.tree[path]
+                    return FileContent(self._read_blob(path, sha))
                 except KeyError:
-                    if not commit.parent_ids:
+                    parents = self.get_commit(sha).parents
+                    if not parents:
                         raise GitError(f"File {path!r} does not exist in {sha!r}.") from None
-                    blob = commit.parents[0].tree[path]
-                    return FileContent(self._blob_bytes(blob, path), before_deletion=True)
-                return FileContent(self._blob_bytes(blob, path))
-
-            repo.index.read()
+                    return FileContent(self._read_blob(path, parents[0]), before_deletion=True)
             if staged:
                 try:
-                    blob = repo[repo.index[path].id]
+                    return FileContent(self._read_blob(path, None))
                 except KeyError:
-                    if repo.head_is_unborn:
+                    if not self.head_info()[0]:
                         raise GitError(f"File {path!r} does not exist in the index.") from None
-                    blob = repo.head.peel(pygit2.Commit).tree[path]
-                    return FileContent(self._blob_bytes(blob, path), before_deletion=True)
-                return FileContent(self._blob_bytes(blob, path))
+                    return FileContent(self._read_blob(path, "HEAD"), before_deletion=True)
 
-            if repo.workdir is None:
+            workdir = self.storage.workdir
+            if workdir is None:
                 raise GitError("Repository has no working directory.")
-            root = Path(repo.workdir).resolve()
+            root = Path(workdir).resolve()
             full_path = root / path
             if full_path.is_symlink() or not full_path.resolve().is_relative_to(root):
                 raise GitError(f"Cannot preview a file outside the working directory: {path!r}")
             try:
                 return FileContent(full_path.read_bytes())
             except FileNotFoundError:
-                blob = repo[repo.index[path].id]
-                return FileContent(self._blob_bytes(blob, path), before_deletion=True)
+                return FileContent(self._read_blob(path, None), before_deletion=True)
         except (pygit2.GitError, KeyError, ValueError, OSError) as exc:
             raise GitError(f"Cannot read {path!r}: {exc}") from exc
 
-    @staticmethod
-    def _blob_bytes(blob: object, path: str) -> bytes:
+    def _read_blob(self, path: str, revision: str | None) -> bytes:
+        if self.cli:
+            oid = self.cli.resolve(revision) if revision is not None else None
+            return self.cli.blob(oid, path)
+        repo = self.repo
+        if revision is None:
+            repo.index.read()
+            blob = repo[repo.index[path].id]
+        else:
+            blob = repo.revparse_single(revision).peel(pygit2.Commit).tree[path]
         if not isinstance(blob, pygit2.Blob):
             raise GitError(f"Cannot preview {path!r}: it is not a regular file.")
         return blob.data
@@ -785,6 +855,9 @@ class RepositoryManager:
         string when the working tree is clean or the repository has
         no commits yet.
         """
+        if self.cli:
+            return (self.cli.text("diff", "--no-ext-diff", "--no-textconv", f"-U{context_lines}",
+                                  "HEAD", "--") if self.head_info()[0] else "")
         if self.repo.head_is_unborn:
             return ""
         try:

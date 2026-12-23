@@ -227,10 +227,6 @@ class MainWindow(QMainWindow):
             return
         self._repo_manager = manager
         self._main_vm.set_repository(manager)
-        if manager is not None:
-            self._status.showMessage(f"Repository: {manager.path}")
-        else:
-            self._status.showMessage("No repository")
         self._action_close.setEnabled(manager is not None)
 
     def _open_repository_async(self, manager: RepositoryManager) -> None:
@@ -249,7 +245,6 @@ class MainWindow(QMainWindow):
         debug_print("[repo] calling set_repository(refresh=False)...")
         self._main_vm.set_repository(manager, refresh=False)
         debug_print("[repo] set_repository done, status:", manager.path)
-        self._status.showMessage(f"Repository: {manager.path}")
         self._action_close.setEnabled(manager is not None)
         debug_print("[repo] calling load_repository_data...")
         self._main_vm.load_repository_data()
@@ -1425,9 +1420,9 @@ class MainWindow(QMainWindow):
     def _current_branch_shorthand(self) -> str:
         """Return the current branch shorthand, or ``""`` when no repo / unborn."""
         mgr = self._main_vm.repository_manager()
-        if mgr is None or not mgr.is_open or mgr.repo.head_is_unborn:
+        if mgr is None or not mgr.is_open:
             return ""
-        return mgr.repo.head.shorthand
+        return mgr.head_info()[1] or ""
 
     def _stash_index_for_sha(self, sha: str) -> int:
         repos = self._main_vm.repository_manager()
@@ -1902,7 +1897,9 @@ class MainWindow(QMainWindow):
             self._status.showMessage("No repository")
             self._action_close.setEnabled(False)
         else:
-            self._status.showMessage(f"Repository: {path}")
+            manager = self._main_vm.repository_manager()
+            suffix = " (SHA-256, system Git)" if manager and manager.cli else ""
+            self._status.showMessage(f"Repository: {path}{suffix}")
             self._action_close.setEnabled(True)
             # Ensure there is a tab for this repository (no-op if already present).
             self._repo_tabs_vm.add_tab(path)
@@ -1910,18 +1907,16 @@ class MainWindow(QMainWindow):
 
     def _update_repo_actions(self) -> None:
         """Enable Push / Pull / Fetch only when a repository is open."""
-        repo_open = (
-            self._main_vm.repository_manager() is not None
-            and self._main_vm.repository_manager().is_open
-        )
+        manager = self._main_vm.repository_manager()
+        repo_open = manager is not None and manager.is_open
         busy = self._main_vm.is_busy()
         for action in (
             self._action_fetch,
-            self._action_pull,
             self._action_push,
             self._action_manage_remotes,
         ):
             action.setEnabled(repo_open and not busy)
+        self._action_pull.setEnabled(repo_open and not busy and manager.cli is None)
         self._update_stash_actions()
 
     def _update_stash_actions(self) -> None:
@@ -1944,12 +1939,10 @@ class MainWindow(QMainWindow):
         Both are disabled while a long-running operation is in
         flight (busy) or no repository is open.
         """
-        repo_open = (
-            self._main_vm.repository_manager() is not None
-            and self._main_vm.repository_manager().is_open
-        )
+        manager = self._main_vm.repository_manager()
+        repo_open = manager is not None and manager.is_open
         busy = self._main_vm.is_busy()
-        if not repo_open or busy:
+        if not repo_open or busy or manager.cli:
             self._action_stash_push.setEnabled(False)
             self._action_stash_pop.setEnabled(False)
             return

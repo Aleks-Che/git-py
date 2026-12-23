@@ -159,3 +159,13 @@ def make_commit(tmp_git_repo: Path) -> Callable[..., pygit2.Oid]:
         return repo.create_commit(ref, sig, sig, message, tree_oid, parent_oids)
 
     return _make
+
+
+@pytest.fixture
+def repo256(tmp_path):
+    subprocess.run(["git", "init", "--object-format=sha256", "-b", "main", str(tmp_path)],
+                   check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.name", "SHA test"], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "config", "user.email", "test@example.org"],
+                   check=True)
+    return tmp_path

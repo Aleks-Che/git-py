@@ -105,7 +105,7 @@ def read_blame(
     path = validate_file_path(path)
     manager = RepositoryManager(repo_path)
     try:
-        repo = manager.repo
+        repo = manager.storage
         commit = manager.get_commit(sha)
         data = revision_blob(repo, commit.sha, path, max_bytes)
         if b"\0" in data:

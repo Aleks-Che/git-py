@@ -35,9 +35,11 @@ from PySide6.QtCore import QObject, QThreadPool, Signal, Slot
 
 from src.core.exceptions import GitError
 from src.core.file_diff import read_workdir_file_diff, workdir_file_diff
+from src.core.line_stats import PanelLineStats, read_panel_line_stats
 from src.core.models import FileChange, FileStatus
 from src.core.repository import RepositoryManager
 from src.core.staged_diff import read_staged_snapshot, staged_identity
+from src.core.status import STAGED_FLAGS, UNSTAGED_FLAGS
 from src.utils.ai_client import AIClient, AIError, CommitMessage
 from src.utils.ai_config import AISettings
 from src.utils.async_worker import AsyncWorker
@@ -54,24 +56,6 @@ def _generate_message(path: str, identity: str, settings: AISettings) -> CommitM
         raise GitError("Staged changes moved before generation started. Please try again.")
     return AIClient(settings).generate_commit_message(snapshot.diff, snapshot.branch)
 
-# Bitmask of pygit2 status flags that mean "the change is already
-# recorded in the index" (i.e. would be picked up by the next commit).
-_STAGED_FLAGS = (
-    pygit2.GIT_STATUS_INDEX_NEW
-    | pygit2.GIT_STATUS_INDEX_MODIFIED
-    | pygit2.GIT_STATUS_INDEX_DELETED
-    | pygit2.GIT_STATUS_INDEX_RENAMED
-    | pygit2.GIT_STATUS_INDEX_TYPECHANGE
-)
-
-_UNSTAGED_FLAGS = (
-    pygit2.GIT_STATUS_WT_NEW
-    | pygit2.GIT_STATUS_WT_MODIFIED
-    | pygit2.GIT_STATUS_WT_DELETED
-    | pygit2.GIT_STATUS_WT_RENAMED
-    | pygit2.GIT_STATUS_WT_TYPECHANGE
-)
-
 # When generating the "full document" variant of a diff we want
 # enough context on either side of every change to span the entire
 # file. ``2**31 - 1`` is the maximum value libgit2 will accept for
@@ -87,6 +71,8 @@ class CommitPanelViewModel(QObject):
 
     staged_files_changed = Signal(list)
     """Emitted with the sorted list of currently staged paths."""
+
+    line_stats_changed = Signal()
 
     selected_file_changed = Signal(object)
     """Emitted with the new selected path (or ``None``)."""
@@ -143,6 +129,10 @@ class CommitPanelViewModel(QObject):
         self._diff_loader.busy_changed.connect(self.diff_loading_changed)
         self._diff_loader.finished.connect(self._on_diff_loaded)
         self._diff_loader.failed.connect(self._on_diff_failed)
+        self._line_stats: PanelLineStats | None = PanelLineStats()
+        self._stats_loader = LatestWorker(self)
+        self._stats_loader.finished.connect(self._on_line_stats_loaded)
+        self._stats_loader.failed.connect(self._on_line_stats_failed)
         self._full_document_requested = False
         self._current_diff_path: str | None = None
         self._current_diff_staged = False
@@ -174,6 +164,10 @@ class CommitPanelViewModel(QObject):
         """Return a copy of the current working-tree / index status."""
         return list(self._file_changes)
 
+    @property
+    def line_stats(self) -> PanelLineStats | None:
+        return self._line_stats
+
     def staged_files(self) -> list[str]:
         """Return the sorted list of currently staged paths."""
         return sorted(self._staged_files)
@@ -187,7 +181,7 @@ class CommitPanelViewModel(QObject):
         return sorted(
             path
             for path, flag in self._raw_status.items()
-            if flag & _UNSTAGED_FLAGS
+            if flag & UNSTAGED_FLAGS
         )
 
     def unstaged_files(self) -> list[FileChange]:
@@ -217,6 +211,8 @@ class CommitPanelViewModel(QObject):
         path = self._selected_file
         if path is None or is_image_path(path) or self._repo is None or not self._repo.is_open:
             return False
+        if self._repo.cli:
+            return False
         flag = self._raw_status.get(path, pygit2.GIT_STATUS_CURRENT)
         required = (
             pygit2.GIT_STATUS_INDEX_MODIFIED
@@ -226,7 +222,8 @@ class CommitPanelViewModel(QObject):
         if not flag & required:
             return False
         try:
-            self._repo.repo.revparse_single(f"HEAD:{path}")
+            if not self._repo.head_contains_file(path):
+                return False
         except (GitError, pygit2.GitError, OSError) as exc:
             self.error_occurred.emit(str(exc))
             return False
@@ -242,7 +239,7 @@ class CommitPanelViewModel(QObject):
 
     def _is_binary(self, path: str) -> bool:
         """Probe a small prefix, without reading an entire large file on a click."""
-        workdir = self._repo.repo.workdir
+        workdir = self._repo.storage.workdir
         if workdir is None:
             return False
         try:
@@ -296,6 +293,8 @@ class CommitPanelViewModel(QObject):
         if not self.file_editor.finish_editing():
             return
         self.cancel_diff_loading()
+        self._stats_loader.invalidate()
+        self._set_line_stats(PanelLineStats())
         self._repo = manager
         self.generation_status_changed.emit("")
         self._raw_status = {}
@@ -421,8 +420,8 @@ class CommitPanelViewModel(QObject):
                 # instead of presenting a misleading empty status list.
                 from pathlib import Path as _Path
 
-                index_path = _Path(self._repo.repo.path) / "index"
-                if not self._repo.repo.head_is_unborn and not index_path.exists():
+                index_path = _Path(self._repo.storage.path) / "index"
+                if not self._repo.is_bare and self._repo.head_info()[0] and not index_path.exists():
                     raise OSError(f"Git index does not exist: {index_path}")
                 raw_status = self._repo.get_raw_status()
                 self._raw_status = dict(raw_status)
@@ -453,6 +452,37 @@ class CommitPanelViewModel(QObject):
                 self.select_file(None)
         self.file_changes_changed.emit()
         self.staged_files_changed.emit(sorted(self._staged_files))
+        self.refresh_line_stats()
+
+    def refresh_line_stats(self) -> None:
+        if not self._raw_status or self._repo is None or self._repo.is_bare:
+            self._stats_loader.invalidate()
+            self._set_line_stats(PanelLineStats())
+            return
+        storage = self._repo.storage
+        read = partial(read_panel_line_stats, storage.path, storage.workdir, self._raw_status)
+        if self._async_enabled:
+            self._set_line_stats(None)
+            self._stats_loader.submit(object(), read)
+            return
+        try:
+            self._set_line_stats(read())
+        except GitError as exc:
+            self._on_line_stats_failed(None, exc)
+
+    def _set_line_stats(self, stats: PanelLineStats | None) -> None:
+        if self._line_stats != stats:
+            self._line_stats = stats
+            self.line_stats_changed.emit()
+
+    @Slot(object, object)
+    def _on_line_stats_loaded(self, _key: object, stats: PanelLineStats) -> None:
+        self._set_line_stats(stats)
+
+    @Slot(object, object)
+    def _on_line_stats_failed(self, _key: object, error: Exception) -> None:
+        self._set_line_stats(None)
+        self.error_occurred.emit(str(error))
 
     def stage_file(self, path: str) -> None:
         """Add ``path`` to the index (``git add <path>``).
@@ -475,16 +505,8 @@ class CommitPanelViewModel(QObject):
         if self._repo is None or not self._repo.is_open:
             return
         try:
-            # Background status reads use a separate repository. Our cached
-            # index may predate external commits/staging; preserve those entries.
-            index = self._repo.repo.index
-            index.read(force=True)
-            if self._is_deleted_from_disk(self._repo, path):
-                index.remove(path)
-            else:
-                index.add(path)
-            index.write()
-        except (pygit2.GitError, OSError, KeyError) as exc:
+            self._repo.stage_file(path)
+        except GitError as exc:
             self.error_occurred.emit(f"Failed to stage {path!r}: {exc}")
             return
         if self._batch_refresh:
@@ -546,29 +568,7 @@ class CommitPanelViewModel(QObject):
         inspect the WT_* bits to decide whether the file has
         worktree-only changes.
         """
-        wt = (
-            pygit2.GIT_STATUS_WT_MODIFIED
-            | pygit2.GIT_STATUS_WT_DELETED
-            | pygit2.GIT_STATUS_WT_NEW
-            | pygit2.GIT_STATUS_WT_RENAMED
-            | pygit2.GIT_STATUS_WT_TYPECHANGE
-        )
-        return {p for p, flag in self._raw_status.items() if flag & wt}
-
-    @staticmethod
-    def _is_deleted_from_disk(repo: RepositoryManager, path: str) -> bool:
-        """Return ``True`` if *path* was tracked in HEAD but is gone from the worktree."""
-        workdir = repo.repo.workdir
-        if workdir is None:
-            return False
-        from pathlib import Path as _Path
-        if (_Path(workdir) / path).exists():
-            return False
-        try:
-            repo.repo.revparse_single(f"HEAD:{path}")
-        except (KeyError, pygit2.GitError, ValueError):
-            return False
-        return True
+        return {p for p, flag in self._raw_status.items() if flag & UNSTAGED_FLAGS}
 
     def unstage_file(self, path: str) -> None:
         """Reset the index entry for ``path`` back to ``HEAD``.
@@ -615,12 +615,12 @@ class CommitPanelViewModel(QObject):
         return True
 
     def begin_file_editing(self) -> None:
-        if self._repo is None or self._selected_file is None or not self._repo.repo.workdir:
+        if self._repo is None or self._selected_file is None or not self._repo.storage.workdir:
             return
         config = load_config(self._config_path or default_config_path())
         self.cancel_diff_loading()
         self.file_editor.begin_editing(
-            self._repo.repo.workdir, self._selected_file, config["file_editor_max_bytes"],
+            self._repo.storage.workdir, self._selected_file, config["file_editor_max_bytes"],
         )
 
     def finish_file_editing(self) -> bool:
@@ -686,8 +686,8 @@ class CommitPanelViewModel(QObject):
         if self._selected_file != path:
             return
         flag = self._raw_status.get(path, pygit2.GIT_STATUS_CURRENT)
-        has_staged = bool(flag & _STAGED_FLAGS)
-        has_unstaged = bool(flag & _UNSTAGED_FLAGS)
+        has_staged = bool(flag & STAGED_FLAGS)
+        has_unstaged = bool(flag & UNSTAGED_FLAGS)
         if prefer_staged and has_staged:
             self.select_file(path, staged=True)
         elif not prefer_staged and has_unstaged:
@@ -702,7 +702,7 @@ class CommitPanelViewModel(QObject):
     @staticmethod
     def _compute_staged_files_from_raw(raw_status: dict[str, int]) -> set[str]:
         """Rebuild the staged set from a pre-fetched ``pygit2`` status dict."""
-        return {path for path, flag in raw_status.items() if flag & _STAGED_FLAGS}
+        return {path for path, flag in raw_status.items() if flag & STAGED_FLAGS}
 
     @staticmethod
     def _worktree_status(flag: int) -> FileStatus | None:

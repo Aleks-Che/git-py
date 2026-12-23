@@ -143,6 +143,18 @@ def commit_changes(
         raise GitError("Commit message must not be empty.")
     author = author or _now_signature()
     committer = committer or author
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        env = {}
+        for role, signature in (("AUTHOR", author), ("COMMITTER", committer)):
+            prefix = f"GIT_{role}_"
+            env[prefix + "NAME"] = signature.name
+            env[prefix + "EMAIL"] = signature.email
+            minutes = abs(signature.offset)
+            sign = "+" if signature.offset >= 0 else "-"
+            env[prefix + "DATE"] = f"@{signature.time} {sign}{minutes // 60:02}{minutes % 60:02}"
+        args = ["--all"] if stage_all else []
+        repo.cli.git("commit", *args, "--allow-empty", "-m", message, env=env)
+        return repo.head_commit
     with unwrap(repo) as r:
         try:
             index = r.index
@@ -187,6 +199,9 @@ def create_branch(
     target_sha: str | None = None,
 ) -> str:
     """Create a local branch at ``target_sha`` (default: ``HEAD``). Returns the new branch name."""
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        repo.cli.git("branch", "--", name, repo.cli.resolve(target_sha or "HEAD"))
+        return name
     with unwrap(repo) as r:
         if target_sha is None:
             if r.head_is_unborn:
@@ -215,6 +230,9 @@ def delete_branch(
     If ``force`` is ``False``, refuse to delete the branch the working
     tree is currently on.
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        repo.cli.git("branch", "-D" if force else "-d", "--", name)
+        return
     with unwrap(repo) as r:
         try:
             branch = r.lookup_branch(name)
@@ -256,6 +274,14 @@ def checkout_branch(
        HEAD is rolled back. This catches the Windows edge case where
        ``checkout_head(FORCE)`` silently skips locked files.
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        if strategy == pygit2.GIT_CHECKOUT_SAFE:
+            dirty = list(repo.get_raw_status())
+            if dirty:
+                return {"dirty_files": dirty}
+        options = ["--discard-changes"] if strategy == pygit2.GIT_CHECKOUT_FORCE else []
+        repo.cli.git("switch", "--no-guess", *options, "--", name)
+        return None
     with unwrap(repo) as r:
         refname = f"refs/heads/{name}"
         try:
@@ -416,6 +442,14 @@ def checkout_commit(
     ``{"dirty_files": [str, ...]}`` so the caller can surface the exact
     file list to the user.
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        if strategy == pygit2.GIT_CHECKOUT_SAFE:
+            dirty = list(repo.get_raw_status())
+            if dirty:
+                return {"dirty_files": dirty}
+        options = ["--discard-changes"] if strategy == pygit2.GIT_CHECKOUT_FORCE else []
+        repo.cli.git("switch", "--detach", *options, "--", repo.cli.resolve(sha))
+        return None
     with unwrap(repo) as r:
         try:
             commit = r.revparse_single(sha).peel(pygit2.Commit)
@@ -516,6 +550,9 @@ def rename_branch(
     safety check. Pass ``force=True`` to overwrite a colliding branch
     (matches ``git branch -M``).
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        repo.cli.git("branch", "-M" if force else "-m", "--", old_name, new_name)
+        return
     with unwrap(repo) as r:
         try:
             branch = r.lookup_branch(old_name)
@@ -755,6 +792,11 @@ def conflicting_paths(repo: RepositoryManager | pygit2.Repository) -> list[str]:
     real conflicting paths (after a merge, rebase step, cherry-pick or
     stash apply stopped with conflicts).
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        if repo.is_bare:
+            return []
+        data = repo.cli.git("diff", "--name-only", "--diff-filter=U", "-z")
+        return [p.decode("utf-8", "surrogateescape") for p in data.split(b"\0") if p]
     with unwrap(repo) as r:
         try:
             r.index.read(force=True)
@@ -924,21 +966,19 @@ def rebase_branch(
 # ----- merge / rebase state checks, abort, and finalize --------------------
 
 
-def _git_dir(repo: pygit2.Repository) -> Path:
+def _git_dir(repo: RepositoryManager | pygit2.Repository) -> Path:
     """Return the path to the repository's git directory.
 
     For a normal repo this is ``<workdir>/.git``; for a bare repo it is
     the repo's own directory. ``pygit2.Repository.path`` is the git dir
     in both cases. Worktrees are not supported yet (Stage 5+).
     """
-    return Path(repo.path)
+    return Path(repo.storage.path if isinstance(repo, RepositoryManager) else repo.path)
 
 
 def is_merge_in_progress(repo: RepositoryManager | pygit2.Repository) -> bool:
     """Return ``True`` if a merge is in progress (``.git/MERGE_HEAD`` exists)."""
-    with unwrap(repo) as r:
-        merge_head = _git_dir(r) / "MERGE_HEAD"
-    return merge_head.is_file()
+    return (_git_dir(repo) / "MERGE_HEAD").is_file()
 
 
 def merge_head_oid(repo: RepositoryManager | pygit2.Repository) -> str | None:
@@ -950,8 +990,7 @@ def merge_head_oid(repo: RepositoryManager | pygit2.Repository) -> str | None:
     exception that lost the original operation context) without
     relying on ref names that a fetch could have moved since.
     """
-    with unwrap(repo) as r:
-        path = _git_dir(r) / "MERGE_HEAD"
+    path = _git_dir(repo) / "MERGE_HEAD"
     if not path.is_file():
         return None
     try:
@@ -968,10 +1007,9 @@ def is_rebase_in_progress(repo: RepositoryManager | pygit2.Repository) -> bool:
     and ``.git/rebase-merge/`` (non-interactive rebase) directories. A
     bare repo is never in a rebase.
     """
-    with unwrap(repo) as r:
-        if r.is_bare:
-            return False
-        gd = _git_dir(r)
+    if repo.is_bare:
+        return False
+    gd = _git_dir(repo)
     return (gd / "rebase-apply").is_dir() or (gd / "rebase-merge").is_dir()
 
 
@@ -1249,12 +1287,11 @@ def revert(
 
 def revert_head_oid(repo: RepositoryManager | pygit2.Repository) -> str | None:
     """Return the commit being reverted, including in a linked worktree."""
-    with unwrap(repo) as r:
-        marker = _git_dir(r) / "REVERT_HEAD"
-        try:
-            return marker.read_text(encoding="ascii").strip() if marker.is_file() else None
-        except (OSError, UnicodeError) as exc:
-            raise GitError(f"Cannot read revert state: {exc}") from exc
+    marker = _git_dir(repo) / "REVERT_HEAD"
+    try:
+        return marker.read_text(encoding="ascii").strip() if marker.is_file() else None
+    except (OSError, UnicodeError) as exc:
+        raise GitError(f"Cannot read revert state: {exc}") from exc
 
 
 def _commit_revert_result(
@@ -1551,6 +1588,9 @@ def is_commit_pushed(
     Used by the UI to warn before history-rewriting operations (drop,
     reword, squash) on commits that were already published.
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        return bool(repo.cli.text("for-each-ref", "--count=1", "--format=%(refname)",
+                                  f"--contains={repo.cli.resolve(sha)}", "refs/remotes"))
     with unwrap(repo) as r:
         try:
             commit = r.revparse_single(sha).peel(pygit2.Commit)
@@ -1614,6 +1654,15 @@ def branch_of_commit(
     ref with ``descendant_of`` (that froze the UI on repos with
     hundreds of remote branches).
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        oid = repo.cli.resolve(sha)
+        name = repo.cli.text("name-rev", "--name-only", "--refs=refs/heads/*", oid).strip()
+        if name == "undefined":
+            name = repo.cli.text("name-rev", "--name-only", "--refs=refs/remotes/*", oid).strip()
+        if name == "undefined":
+            return None
+        branch = re.split(r"[~^]", name)[0].removeprefix("remotes/")
+        return BranchAttribution(branch, "^" not in name)
     with unwrap(repo) as r:
         try:
             r.revparse_single(sha).peel(pygit2.Commit)
@@ -1696,6 +1745,8 @@ def commit_file_diff_text(
     worker-owned :class:`RepositoryManager` — libgit2 repositories are
     not thread-safe.
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        return repo.cli.commit_diff(sha, [f"-U{context_lines}"], [path]).decode("utf-8", "replace")
     with unwrap(repo) as r:
         try:
             obj = r.revparse_single(sha).peel(pygit2.Commit)
@@ -2206,6 +2257,9 @@ def unstage_changes(
     On an unborn HEAD (or when the path is not in HEAD at all), the
     call is a no-op so callers can blindly "unstage" anything.
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        repo.cli.git("reset", "--", path)
+        return
     with unwrap(repo) as r:
         if path in r.index:
             if r.head_is_unborn:
@@ -2250,6 +2304,9 @@ def reset(
     }
     if mode not in modes:
         raise GitError(f"Invalid reset mode: {mode!r}. Use one of {sorted(modes)}.")
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        repo.cli.git("reset", f"--{mode}", repo.cli.resolve(target), "--")
+        return
     with unwrap(repo) as r:
         try:
             commit = r.revparse_single(target).peel(pygit2.Commit)
@@ -2942,6 +2999,9 @@ def add_remote(
         raise GitError("Remote name must not be empty.")
     if not url or not url.strip():
         raise GitError("Remote URL must not be empty.")
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        repo.cli.git("remote", "add", "--", name, url)
+        return name
     with unwrap(repo) as r:
         try:
             remote = r.remotes.create(name, url)
@@ -2963,6 +3023,9 @@ def remove_remote(
     exception — a missing remote is conceptually a missing ref-like
     entry in the config). Other libgit2 errors become :class:`GitError`.
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        repo.cli.git("remote", "remove", "--", name)
+        return
     with unwrap(repo) as r:
         try:
             r.remotes.delete(name)
@@ -2974,6 +3037,8 @@ def remove_remote(
 
 def list_remotes(repo: RepositoryManager | pygit2.Repository) -> list[RemoteInfo]:
     """Return a snapshot of every remote configured in ``repo``."""
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        return repo.cli.remotes()
     with unwrap(repo) as r:
         names = list(r.remotes.names())
         result: list[RemoteInfo] = []
@@ -3022,6 +3087,11 @@ def push(
     not apply to pygit2 transports.
     """
     spec = refspec or "HEAD"
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        repo.cli.git("remote", "get-url", "--", remote_name)
+        repo.cli.git("push", "--", remote_name, spec, env=_ssh_environment(ssh_key_path),
+                     timeout=timeout)
+        return
     with unwrap(repo) as r:
         try:
             remote = r.remotes[remote_name]
@@ -3053,6 +3123,11 @@ def fetch(
     are built without libssh2 support. HTTPS / ``file://`` / ``git://``
     URLs go through :meth:`pygit2.Remote.fetch` as before.
     """
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        repo.cli.git("remote", "get-url", "--", remote_name)
+        args = [refspec] if isinstance(refspec, str) else list(refspec or [])
+        repo.cli.git("fetch", "--", remote_name, *args, env=_ssh_environment(ssh_key_path))
+        return
     with unwrap(repo) as r:
         try:
             remote = r.remotes[remote_name]

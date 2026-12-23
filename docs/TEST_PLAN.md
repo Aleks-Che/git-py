@@ -1,6 +1,16 @@
 <!-- Файл: TEST_PLAN.md -->
 # План тестирования
 
+## Репозитории с форматом объектов SHA-256
+
+Core-тесты в `tests/core/test_sha256_repository.py` создают репозиторий командой
+`git init --object-format=sha256`. Они проверяют 64-значные OID, родителей,
+метки, diff корневого коммита, историю и blame файла, linked worktree и локальный
+bare remote. В `tests/viewmodels/test_sha256_commands.py` проверяются индекс,
+коммит, checkout и Undo/Redo. В `tests/ui/test_sha256_open.py` открытие через
+меню должно загрузить HEAD в граф и сохранить байты индекса. Для проверки на
+существующем checkout задайте путь через `GIT_PY_SHA256_TEST_REPO`.
+
 ## TC-FILE-HISTORY-01 — история файла и blame (2026-11-26)
 
 1. Add → rename → edit → delete, страницы через rename, пробелы/Unicode/`[]`,

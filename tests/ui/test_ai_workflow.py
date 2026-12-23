@@ -8,6 +8,7 @@ import pygit2
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDialog, QLineEdit
+from src.core.repository import RepositoryManager
 from src.ui.dialogs.ai_prompts_dialog import AIPromptsDialog
 from src.ui.dialogs.settings_dialog import SettingsDialog
 from src.ui.widgets.commit_panel import CommitPanel
@@ -236,23 +237,28 @@ def test_edit_prompts_button_applies_only_accepted_dialog(qtbot, tmp_path, monke
     assert dialog._ai_panel.settings().preset == "git_flow"
 
 
+@pytest.mark.parametrize("fixture_name", ["committed_repo", "repo256"], ids=["sha1", "sha256"])
 def test_sparkles_generate_both_fields_and_enable_commit(
-    qtbot, committed_repo, tmp_path, monkeypatch
+    qtbot, fixture_name, request, tmp_path, monkeypatch,
 ):
-    root = Path(committed_repo.path)
-    (root / "hello.txt").write_text("staged change\n")
-    committed_repo.repo.index.add("hello.txt")
-    committed_repo.repo.index.write()
+    fixture = request.getfixturevalue(fixture_name)
+    manager = fixture if isinstance(fixture, RepositoryManager) else RepositoryManager(str(fixture))
+    file = Path(manager.path) / "hello.txt"
+    file.write_bytes(b"staged change\n")
+    manager.stage_file("hello.txt")
+    file.write_bytes(b"unstaged change\n")
     path = tmp_path / "settings.json"
     save_config(path, {"ai": AISettings(base_url="http://localhost/v1", model="test").to_dict()})
     vm = MainViewModel(config_path=path)
-    vm.set_repository(committed_repo)
+    vm.set_repository(manager)
     panel = CommitPanel(vm)
     qtbot.addWidget(panel)
     panel.show()
     entered, release = threading.Event(), threading.Event()
 
-    def generate(*_args):
+    def generate(_client, diff, branch):
+        assert "+staged change" in diff and "unstaged change" not in diff
+        assert branch == "main"
         entered.set()
         release.wait(5)
         return CommitMessage("feat: staged change", "Details of the staged change")
@@ -261,7 +267,7 @@ def test_sparkles_generate_both_fields_and_enable_commit(
     assert panel._generate_action in panel._summary.actions()
     assert panel._generate_action.isEnabled()
     assert not panel._commit_button.isEnabled()
-    head = committed_repo.repo.head.target
+    head = manager.head_info()
     try:
         panel._generate_action.trigger()
         qtbot.waitUntil(entered.is_set)
@@ -275,8 +281,8 @@ def test_sparkles_generate_both_fields_and_enable_commit(
     assert panel._commit_button.isEnabled()
     assert panel._generate_action.isEnabled()
     assert not panel._generation_timer.isActive()
-    assert committed_repo.repo.head.target == head
+    assert manager.head_info() == head
     panel._commit_button.click()
-    assert committed_repo.repo.head.peel().message == (
+    assert manager.head_commit.message.rstrip("\n") == (
         "feat: staged change\n\nDetails of the staged change"
     )

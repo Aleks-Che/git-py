@@ -188,9 +188,7 @@ class BranchPanelViewModel(QObject):
         local = [b for b in all_branches if not b.is_remote]
         remote = [b for b in all_branches if b.is_remote]
         remote = BranchPanelViewModel._suppress_same_name_remotes(local, remote)
-        current = None
-        if not repo.repo.head_is_unborn:
-            current = repo.repo.head.shorthand
+        _, current = repo.head_info()
         return {
             "local_branches": local,
             "remote_branches": remote,
@@ -237,10 +235,7 @@ class BranchPanelViewModel(QObject):
         """Return the symbolic ref name for ``HEAD`` (``None`` if unborn)."""
         if self._repo is None:
             return None
-        repo = self._repo.repo
-        if repo.head_is_unborn:
-            return None
-        return repo.head.shorthand
+        return self._repo.head_info()[1]
 
 
 __all__ = ["BranchPanelViewModel"]

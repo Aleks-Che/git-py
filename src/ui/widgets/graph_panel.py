@@ -2958,9 +2958,9 @@ class GraphTableWidget(QWidget):
         view the rest of the UI sees.
         """
         repo = self._view_model.repository()
-        if repo is None or not repo.is_open or repo.repo.head_is_unborn:
+        if repo is None or not repo.is_open:
             return ""
-        return repo.repo.head.shorthand
+        return repo.head_info()[1] or ""
 
     def _row_by_sha(self, sha: str) -> dict | None:
         for row_data in self._rows:
