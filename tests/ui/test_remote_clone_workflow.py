@@ -107,9 +107,14 @@ def test_clone_dialog_to_server_tab_and_back(
     assert window._remote_panel._directory.text() == path
     assert window._remote_panel._server.text() == f"alex@{host}:2222"
     assert not window._terminal.isVisible() and not window._graph_table.isVisible()
+    # This fixture opens a working tree with no remotes. R7 lets the user
+    # configure the first one before any transfer action becomes available.
+    assert not ssh_vm.list_remotes()
+    assert window._action_manage_remotes.isEnabled()
+    assert host in window._action_manage_remotes.toolTip()
     assert not any(action.isEnabled() for action in [
         window._action_fetch, window._action_pull, window._action_push, window._action_undo,
-        window._action_worktrees, window._action_manage_remotes, *window._history_actions(),
+        window._action_worktrees, *window._history_actions(),
     ])
     assert ssh_vm.repository_manager() is None
     if configured:

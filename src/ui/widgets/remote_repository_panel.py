@@ -4,6 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QDateTime, Qt, QTimer, Signal
 from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QBoxLayout,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -115,7 +117,15 @@ class RemoteRepositoryPanel(QWidget):
         self._conflict_editor: ConflictEditorWidget | None = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
+        # A horizontal layout's minimum would otherwise clamp the *first*
+        # resize before resizeEvent can move the commands onto their own row.
+        bar = QWidget()
+        bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self._toolbar = QBoxLayout(QBoxLayout.Direction.TopToBottom, bar)
+        self._toolbar.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(bar)
         top = QHBoxLayout()
+        self._toolbar.addLayout(top)
         top.addWidget(_label("SSH", bold=True))
         self._server = QLineEdit(readOnly=True, accessibleName="SSH server")
         self._directory = QLineEdit(readOnly=True, accessibleName="Directory")
@@ -124,21 +134,28 @@ class RemoteRepositoryPanel(QWidget):
         copy = QPushButton("Copy path")
         copy.clicked.connect(lambda: self.copy_requested.emit(self._directory.text()))
         top.addWidget(copy)
+        actions = QHBoxLayout()
+        self._toolbar.addLayout(actions)
         self._history = QHBoxLayout()
-        top.addLayout(self._history)
+        actions.addLayout(self._history)
         self._stash = QPushButton("Stash")
         self._stash_menu = QMenu(self._stash)
         self._stash_menu.aboutToShow.connect(self._populate_stash_menu)
         self._stash.setMenu(self._stash_menu)
-        top.addWidget(self._stash)
+        actions.addWidget(self._stash)
         self._create = QPushButton("New branch…")
         self._create.clicked.connect(lambda: self._new_branch())
-        top.addWidget(self._create)
+        actions.addWidget(self._create)
         self._refresh = QPushButton("Refresh")
         self._refresh.clicked.connect(vm.refresh)
         self._refresh.setShortcut(QKeySequence.StandardKey.Refresh)
-        top.addWidget(self._refresh)
-        layout.addLayout(top)
+        actions.addWidget(self._refresh)
+        self._progress = QProgressBar(accessibleName="Git transfer on SSH server")
+        self._progress.setRange(0, 100)
+        self._progress.setFormat("SSH · %p%")
+        self._progress.hide()
+        layout.addWidget(self._progress)
+        vm.network_progress.connect(self._network_progress)
         self._notice = _label()
         layout.addWidget(self._notice)
 
@@ -172,12 +189,39 @@ class RemoteRepositoryPanel(QWidget):
         vm.commit_created.connect(self._description.clear)
         self._controls()
 
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        # Leave space for both the SSH destination and its working directory
+        # when the window is narrow or the user has increased display scaling.
+        commands = self._toolbar.itemAt(1).minimumSize().width()
+        self._toolbar.parentWidget().setMinimumWidth(commands)
+        wide = event.size().width() >= commands + self.fontMetrics().horizontalAdvance("M") * 38
+        self._toolbar.setDirection(
+            QBoxLayout.Direction.LeftToRight if wide else QBoxLayout.Direction.TopToBottom,
+        )
+        super().resizeEvent(event)
+
     def set_history_actions(self, undo, redo) -> None:
         for action in (undo, redo):
             button = QToolButton()
             button.setDefaultAction(action)
             button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             self._history.addWidget(button)
+
+    def set_sync_actions(self, fetch, pull, push, manage) -> None:
+        for action in (fetch, pull, push):
+            button = QToolButton()
+            button.setDefaultAction(action)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            self._history.addWidget(button)
+        self._manage = QToolButton()
+        self._manage.setDefaultAction(manage)
+        self._manage.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self._history.addWidget(self._manage)
+
+    def _network_progress(self, percent: int) -> None:
+        if self._vm.writing:
+            self._progress.setValue(percent)
+            self._progress.show()
 
     def _build_preview(self) -> QWidget:
         page = QWidget()
@@ -294,6 +338,8 @@ class RemoteRepositoryPanel(QWidget):
         self._selection()
 
     def _loading(self, busy: bool) -> None:
+        if not self._vm.writing:
+            self._progress.hide()
         self._refresh.setEnabled(not busy)
         self._refresh.setText("Writing…" if self._vm.writing else "Loading…" if busy else "Refresh")
         if busy:
@@ -359,7 +405,8 @@ class RemoteRepositoryPanel(QWidget):
         if refs.remotes():
             group = _group(self._refs, "Remotes")
             for remote in refs.remotes():
-                QTreeWidgetItem(group, [f"{remote.name} · {remote.url}"])
+                item = QTreeWidgetItem(group, [f"{remote.name} · {remote.url}"])
+                item.setData(0, _DATA + 4, remote.name)
 
     def _navigate(self, item: QTreeWidgetItem) -> None:
         sha = item.data(0, _DATA)
@@ -669,6 +716,17 @@ class RemoteRepositoryPanel(QWidget):
 
     def _ref_actions(self, pos) -> None:
         item = self._refs.itemAt(pos)
+        if item and (remote := item.data(0, _DATA + 4)) and self._vm.can_write:
+            snapshot = self._vm.snapshot
+            menu = QMenu(self)
+            fetch = menu.addAction(f"Fetch from {remote.replace('&', '&&')}")
+            fetch.setEnabled(remote in self._vm.available_remotes())
+            menu.addAction(self._manage.defaultAction())
+            chosen = menu.exec(self._refs.viewport().mapToGlobal(pos))
+            menu.deleteLater()
+            if chosen is fetch and self._vm.snapshot is snapshot and self._vm.can_write:
+                self._vm.fetch_changes(remote)
+            return
         if item and item.data(0, _DATA + 3) is not None:
             self._graph_stash_menu(item.data(0, _DATA), self._refs.viewport().mapToGlobal(pos))
             return

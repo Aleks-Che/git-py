@@ -877,7 +877,7 @@ LeftPanel получил ту же drag-and-drop + context-menu функцион
 - [x] R5 — Merge/Rebase/Cherry-pick/Revert/Squash/Drop и полный workflow
   конфликтов на remote.
 - [x] R6 — Stash и Undo/Redo сложных команд в SSH-вкладке.
-- [ ] R7 — Push/Pull/Fetch выполняются на сервере; Manage Remots для
+- [x] R7 — Push/Pull/Fetch выполняются на сервере, Manage Remotes для
   remote-репозитория.
 - [ ] R8 — UX: busy-спиннер на вкладке, offline/reconnect, персистентность
   remote-вкладок в конфиге (без секретов).
@@ -934,11 +934,20 @@ LeftPanel получил ту же drag-and-drop + context-menu функцион
 **R6 завершён 24 декабря 2026 года.** В SSH-вкладке доступны Stash для
 всех изменений, индекса и отдельного файла, Apply, Pop, Drop и выборочное
 восстановление файлов. Проверены отказ и повтор Undo/Redo для Merge, Rebase,
-Drop, Squash и Pull с уже полученной вершиной. Сетевой обмен остаётся в R7.
+Drop, Squash и Pull с уже полученной вершиной.
 По итогам прогонов по слоям и повторных проверок прошли 4077 тестов из 4079.
 Два требуют POSIX. Серверные команды проверены через локальную оболочку.
 [Галерея R6](../../!researches/gitkraken/analysis/after/ssh-stash/index.html)
 и [результаты проверки](REMOTE_REPOSITORIES_PLAN.md#14-проверка-r6-на-windows).
+
+**R7 завершён 24 декабря 2026 года.** Сервер выполняет Fetch, Pull, Push
+и первую публикацию ветки. В SSH-вкладке есть выбор стратегии Pull,
+индикатор передачи и управление адресами с Undo/Redo. Добавлено 97 тестов.
+В прогонах по слоям и повторных проверках прошли 4174 теста из 4176.
+Две проверки требуют POSIX. Для SSH использовали локальную оболочку Git
+и временные bare-репозитории.
+[Галерея R7](../../!researches/gitkraken/analysis/after/ssh-sync/index.html)
+и [результаты проверки](REMOTE_REPOSITORIES_PLAN.md#15-проверка-r7-на-windows).
 
 ## План F: возможности по итогам сравнения Git-клиентов (2026-11-22)
 

@@ -38,7 +38,8 @@ from src.core.repository import RepositoryManager
 @pytest.fixture
 def ssh_shell(monkeypatch, tmp_path):
     """Intercept OpenSSH entirely, including the login-shell command parsing."""
-    run = subprocess.run
+    # Intercept both subprocess.run (reads) and streaming Popen (network).
+    popen = subprocess.Popen
     shell = Path("/bin/sh")
     if os.name == "nt":
         git = Path(shutil.which("git")).resolve()
@@ -47,9 +48,9 @@ def ssh_shell(monkeypatch, tmp_path):
             pytest.skip("The Git for Windows POSIX shell is unavailable")
     calls = []
 
-    def local(argv, **kwargs):
+    def local(argv, *args, **kwargs):
         if argv[0] != "ssh":
-            return run(argv, **kwargs)
+            return popen(argv, *args, **kwargs)
         assert kwargs["shell"] is False
         assert argv[-2] == "example.invalid"
         calls.append(argv[-1])
@@ -58,9 +59,9 @@ def ssh_shell(monkeypatch, tmp_path):
         if os.name == "nt":
             env = kwargs["env"]
             env["PATH"] = str(shell.parents[1] / "usr" / "bin") + os.pathsep + env["PATH"]
-        return run([str(shell), "-c", argv[-1]], **kwargs)
+        return popen([str(shell), "-c", argv[-1]], *args, **kwargs)
 
-    monkeypatch.setattr("src.core.remote.transport.subprocess.run", local)
+    monkeypatch.setattr("src.core.remote.transport.subprocess.Popen", local)
     return calls
 
 
@@ -144,6 +145,19 @@ def interactive_history(tmp_path, request):
         git("add", "--", *names)
         git("commit", "-m", subject)
     return root, git
+
+
+@pytest.fixture
+def ssh_upstream(tmp_path, interactive_history):
+    """A server checkout one commit behind its differently named bare upstream."""
+    root, git = interactive_history
+    bare = tmp_path / "origin server.git"
+    git("clone", "--bare", "--no-local", "-q", str(root), str(bare))
+    git("remote", "add", "origin", bare.as_posix())
+    git("checkout", "-qb", "client", "main~1")
+    git("config", "branch.client.remote", "origin")
+    git("config", "branch.client.merge", "refs/heads/main")
+    return root, git, bare
 
 
 @pytest.fixture

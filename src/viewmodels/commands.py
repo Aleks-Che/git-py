@@ -28,7 +28,12 @@ from src.core.branch_deletion import (
     local_branch_settings,
     restore_branch_settings,
 )
-from src.core.branch_publication import PublicationSource, publish_branch
+from src.core.branch_publication import (
+    PublicationSource,
+    publication_source,
+    publish_branch,
+    validate_publication,
+)
 from src.core.commit_execution import CommitResult, HookRun, restore_commit
 from src.core.conflict_resolution import ConflictSnapshot, write_resolution
 from src.core.diff_parser import ParsedDiffLine
@@ -1581,13 +1586,37 @@ class RevertCommand(HistoryCommand):
 # ----- remotes: push / pull / fetch / add / remove -------------------------
 
 
-class PublishBranchCommand(GitCommand):
+class NetworkCommand(GitCommand):
+    """Keep the displayed SSH destination pinned across worker handoff."""
+
+    network_progress = None
+    network_timeout: float | None = None
+
+    def _pin_network(self, name: str) -> None:
+        if self.is_remote:
+            self._destination = remote_targets(self._repo), self._repo.remote_signature(name)
+
+    def _network_options(self, name: str) -> dict:
+        from src.core.remote.mutation import verify_snapshot
+
+        if not self._repo.write_verified:
+            verify_snapshot(self._repo)
+        if self._destination != (remote_targets(self._repo), self._repo.remote_signature(name)):
+            self._repo.write_verified = False
+            raise GitError("Remote settings or branch changed. Review the target again.")
+        return {
+            "progress": self.network_progress,
+            "timeout": self.network_timeout or getattr(self, "_timeout", None),
+        }
+
+
+class PublishBranchCommand(NetworkCommand):
     """Create one server branch. Undo cannot safely remove a published ref."""
 
     is_noop = True
 
     def __init__(
-        self, repo: RepositoryManager, source: PublicationSource, remote: str, branch: str,
+        self, repo: _RefRepository, source: PublicationSource, remote: str, branch: str,
         *, set_upstream: bool, ssh_key_path: str | None, timeout: float,
     ) -> None:
         self._repo = repo
@@ -1595,11 +1624,22 @@ class PublishBranchCommand(GitCommand):
         self._remote = remote
         self._branch = branch
         self._track = set_upstream
+        self._pin_network(remote)
         self._ssh_key_path = ssh_key_path
         self._timeout = timeout
         self.warning: str | None = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            options = self._network_options(self._remote)
+            if self._source != publication_source(self._repo):
+                raise GitError("The branch or remotes changed. Review publication again.")
+            validate_publication(self._source, self._remote, self._branch)
+            spec = f"refs/heads/{self._source.branch}:refs/heads/{self._branch}"
+            self.warning = self.operations.push(
+                self._repo, self._remote, spec, publish=True, set_upstream=self._track, **options,
+            )
+            return
         self.warning = publish_branch(
             self._repo, self._source, self._remote, self._branch, set_upstream=self._track,
             ssh_key_path=self._ssh_key_path, timeout=self._timeout,
@@ -1613,7 +1653,7 @@ class PublishBranchCommand(GitCommand):
         return f"publish {self._source.branch} to {self._remote}/{self._branch}"
 
 
-class PushCommand(GitCommand):
+class PushCommand(NetworkCommand):
     """Push ``refspec`` to ``remote_name``.
 
     Push is one-way: the command is a no-op for undo, because the
@@ -1622,10 +1662,7 @@ class PushCommand(GitCommand):
     with the toolbar — if they need to roll back, they do it manually
     on the server.
 
-    The command is still pushed onto the undo stack so the history
-    panel shows what happened, and so Redo (which calls ``execute``
-    again) replays the same push. Redo is only useful when the first
-    push was rejected (e.g. rejected fast-forward → fix → redo).
+    Successful transfers are logged separately from the Undo stack.
     """
 
     # Push is irreversible from the toolbar's POV: there is no canonical
@@ -1636,7 +1673,7 @@ class PushCommand(GitCommand):
 
     def __init__(
         self,
-        repo: RepositoryManager,
+        repo: _RefRepository,
         remote_name: str = "origin",
         refspec: str | None = None,
         callbacks: pygit2.RemoteCallbacks | None = None,
@@ -1649,8 +1686,15 @@ class PushCommand(GitCommand):
         self._callbacks = callbacks
         self._ssh_key_path = ssh_key_path
         self._timeout = timeout
+        self._pin_network(remote_name)
 
     def execute(self) -> None:
+        if self.is_remote:
+            self.operations.push(
+                self._repo, self._remote_name, self._refspec,
+                **self._network_options(self._remote_name),
+            )
+            return
         push(
             self._repo, self._remote_name, self._refspec,
             callbacks=self._callbacks, ssh_key_path=self._ssh_key_path,
@@ -1662,24 +1706,39 @@ class PushCommand(GitCommand):
 
     @property
     def name(self) -> str:
+        if self.is_remote:
+            targets = self._destination[0]
+            branch = targets.push_branch or targets.branch
+            if self._refspec and ":" in self._refspec:
+                branch = self._refspec.partition(":")[2].removeprefix("refs/heads/")
+            return f"push to {self._remote_name}/{branch}"
         spec = self._refspec or "HEAD"
         return f"push {self._remote_name}/{spec}"
 
 
-class PreparePullCommand(GitCommand):
+class PreparePullCommand(NetworkCommand):
     """Fetch the displayed upstream once, leaving the local branch untouched."""
 
     is_noop = True  # Like Fetch, there is no local edit to undo.
 
     def __init__(
-        self, repo: RepositoryManager, targets: RemoteTargets, ssh_key_path: str | None,
+        self, repo: _RefRepository, targets: RemoteTargets, ssh_key_path: str | None = None,
     ) -> None:
         self._repo = repo
         self._targets = targets
+        self._pin_network(targets.fetch or "")
         self._ssh_key_path = ssh_key_path
         self.preview: PullPreview | None = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            options = self._network_options(self._targets.fetch or "")
+            if self._targets != remote_targets(self._repo) or not self._targets.upstream:
+                raise GitError("Review the current branch and upstream before pulling.")
+            self.preview = self.operations.prepare_pull(
+                self._repo, self._targets.fetch, f"refs/heads/{self._targets.upstream}", **options,
+            )
+            return
         if self._targets != remote_targets(self._repo):
             raise GitError("Remote settings or branch changed. Review the target again.")
         self.preview = prepare_pull(
@@ -1695,7 +1754,7 @@ class PreparePullCommand(GitCommand):
         return f"fetch {self._targets.fetch}/{self._targets.upstream} for pull"
 
 
-class PullCommand(HistoryCommand):
+class PullCommand(HistoryCommand, NetworkCommand):
     """Integrate a reviewed tip, or fetch and integrate in a single API call.
 
     Redo restores the exact result, even if the server has since advanced.
@@ -1720,6 +1779,8 @@ class PullCommand(HistoryCommand):
         self._ssh_key_path = ssh_key_path
         self.strategy = strategy
         self._preview = preview
+        if preview is None:
+            self._pin_network(remote_name)
         self._previous_head: str | None = None
         self._new_head: str | None = None
         self._new_head_ref: str | None = None
@@ -1729,7 +1790,10 @@ class PullCommand(HistoryCommand):
     def execute(self) -> None:
         if self.is_remote:
             if self._preview is None:
-                raise GitError("Review the fetched upstream before pulling over SSH.")
+                self._preview = self.operations.prepare_pull(
+                    self._repo, self._remote_name, self._refspec,
+                    **self._network_options(self._remote_name),
+                )
             self._execute_remote("apply_pull", self._preview, self.strategy)
             return
         if self._new_head and self._previous_head:
@@ -1797,14 +1861,13 @@ class PullCommand(HistoryCommand):
         return f"pull {self._remote_name}/{spec}{suffix}"
 
 
-class FetchCommand(GitCommand):
+class FetchCommand(NetworkCommand):
     """Fetch ``refspec`` from ``remote_name``; undo is a no-op.
 
     Fetch only updates remote-tracking branches under
     ``refs/remotes/<name>/*``; it does not touch the working tree, the
     index, or any local ref. There is nothing to roll back, so undo
-    is intentionally a no-op. The command is still pushed onto the
-    undo stack so the user can see the fetch history.
+    is intentionally a no-op. Fetch is logged separately from the Undo stack.
     """
 
     # Fetch only mutates ``refs/remotes/<name>/*``; nothing on the
@@ -1815,7 +1878,7 @@ class FetchCommand(GitCommand):
 
     def __init__(
         self,
-        repo: RepositoryManager,
+        repo: _RefRepository,
         remote_name: str = "origin",
         refspec: str | None = None,
         callbacks: pygit2.RemoteCallbacks | None = None,
@@ -1826,8 +1889,15 @@ class FetchCommand(GitCommand):
         self._refspec = refspec
         self._callbacks = callbacks
         self._ssh_key_path = ssh_key_path
+        self._pin_network(remote_name)
 
     def execute(self) -> None:
+        if self.is_remote:
+            self.operations.fetch(
+                self._repo, self._remote_name, [self._refspec] if self._refspec else None,
+                **self._network_options(self._remote_name),
+            )
+            return
         fetch(
             self._repo,
             self._remote_name,
@@ -1841,6 +1911,8 @@ class FetchCommand(GitCommand):
 
     @property
     def name(self) -> str:
+        if self.is_remote:
+            return f"fetch from {self._remote_name}"
         spec = self._refspec or "all"
         return f"fetch {self._remote_name}/{spec}"
 
@@ -1853,18 +1925,28 @@ class AddRemoteCommand(GitCommand):
     destroy a remote the user did not create through this command.
     """
 
-    def __init__(self, repo: RepositoryManager, name: str, url: str) -> None:
+    def __init__(self, repo: _RefRepository, name: str, url: str) -> None:
         self._repo = repo
         self._name = name
         self._url = url
         self._existed_before = False
+        self._change = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            if self._change:
+                self._change.replay(self._repo, undo=False)
+            else:
+                self._change = self.operations.add_remote(self._repo, self._name, self._url)
+            return
         existing = {r.name for r in list_remotes(self._repo)}
         self._existed_before = self._name in existing
         add_remote(self._repo, self._name, self._url)
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._change.replay(self._repo, undo=True)
+            return
         if self._existed_before:
             return
         remove_remote(self._repo, self._name)
@@ -1884,13 +1966,25 @@ class RemoveRemoteCommand(GitCommand):
     which matches what libgit2 would have produced originally.
     """
 
-    def __init__(self, repo: RepositoryManager, name: str) -> None:
+    def __init__(self, repo: _RefRepository, name: str) -> None:
         self._repo = repo
         self._name = name
         self._saved_url: str | None = None
         self._existed_before = False
+        self._change = None
+        if self.is_remote:
+            self._expected = repo.remote_signature(name)
+            self._refs = repo.remote_tracking(name)
 
     def execute(self) -> None:
+        if self.is_remote:
+            if self._change:
+                self._change.replay(self._repo, undo=False)
+            else:
+                self._change = self.operations.remove_remote(
+                    self._repo, self._name, expected=self._expected, expected_refs=self._refs,
+                )
+            return
         existing = {r.name for r in list_remotes(self._repo)}
         self._existed_before = self._name in existing
         if self._existed_before:
@@ -1901,6 +1995,9 @@ class RemoveRemoteCommand(GitCommand):
         remove_remote(self._repo, self._name)
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._change.replay(self._repo, undo=True)
+            return
         if not self._existed_before or not self._saved_url:
             return
         add_remote(self._repo, self._name, self._saved_url)

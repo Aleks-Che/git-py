@@ -4,9 +4,10 @@ from __future__ import annotations
 from src.core.exceptions import DirtyWorkTreeError, GitError
 from src.core.pull_strategy import PullPreview
 from src.core.remote.mutation import ensure_writable, run
-from src.core.remote.ref_operations import _branch_ref, ensure_no_collisions
+from src.core.remote.ref_operations import _branch_ref, _oid, ensure_no_collisions
 from src.core.remote.repository import RemoteRepositoryManager
 from src.core.remote.sequences import merge_branch, rebase_branch
+from src.core.remote_targets import remote_targets
 
 _Head = tuple[str, str]
 _STALE = "HEAD or a branch changed since the operation. Review the current checkout."
@@ -107,6 +108,28 @@ def check_history(
     _check_ref_locks(repo, current, other)
 
 
+def pull_rebase_issue(repo: RemoteRepositoryManager, preview: PullPreview) -> str:
+    """Recheck publication both when previewing and immediately before replay."""
+    if not preview.ahead or not preview.behind:
+        return ""
+    # A forced upstream update can hide a previously published local tip.
+    # Include the tracking tip from *before* fetch as well as today's remote refs.
+    previous = preview._previous_tracking
+    old = [_oid(previous.encode())] if previous else []
+    interval = f"{preview.fetched}..{preview.head}"
+    merges, private = repo._batch((
+        ("rev-list", "--merges", "-1", interval, "--"),
+        ("rev-list", "--count", interval, "--not", "--remotes", *old, "--"),
+    ))
+    merges.raise_for_status()
+    private.raise_for_status()
+    if merges.stdout:
+        return "Rebase would flatten merge commits. Choose Merge."
+    if private.stdout.strip() != str(preview.ahead).encode():
+        return "Rebase would rewrite published commits. Choose Merge."
+    return ""
+
+
 def apply_pull(repo: RemoteRepositoryManager, preview: PullPreview, strategy: str) -> bool:
     """Integrate a previously fetched and reviewed tip. Never contact an upstream here."""
     if strategy not in ("ff-only", "merge", "rebase"):
@@ -114,7 +137,8 @@ def apply_pull(repo: RemoteRepositoryManager, preview: PullPreview, strategy: st
     ensure_writable(repo)
     upstream = f"{preview.remote}/{preview.upstream}"
     branch = next((b for b in repo.branches if b.is_head), None)
-    if (not branch or repo.path != preview.repository or branch.name != preview.branch
+    if ((preview._targets is not None and preview._targets != remote_targets(repo))
+            or not branch or repo.path != preview.repository or branch.name != preview.branch
             or branch.target_sha != preview.head or branch.upstream != upstream
             or not branch.upstream_sha or branch.upstream_sha != preview.fetched
             or (branch.ahead, branch.behind) != (preview.ahead, preview.behind)):
@@ -126,17 +150,8 @@ def apply_pull(repo: RemoteRepositoryManager, preview: PullPreview, strategy: st
         raise GitError("Fast-forward only requires linear history. Choose Merge or Rebase.")
     check_history(repo, (preview.head, preview.branch), preview.fetched)
     if preview.ahead and strategy == "rebase":
-        if preview.rebase_error:
-            raise GitError(preview.rebase_error)
-        interval = f"{preview.fetched}..{preview.head}"
-        merges, private = repo._batch((
-            ("rev-list", "--merges", "-1", interval, "--"),
-            ("rev-list", "--count", interval, "--not", "--remotes", "--"),
-        ))
-        merges.raise_for_status()
-        private.raise_for_status()
-        if merges.stdout or private.stdout.strip() != str(preview.ahead).encode():
-            raise GitError("Cannot safely rebase merges or published commits. Choose Merge.")
+        if issue := preview.rebase_error or pull_rebase_issue(repo, preview):
+            raise GitError(issue)
         rebase_branch(repo, preview.fetched)
         return False
     return merge_branch(

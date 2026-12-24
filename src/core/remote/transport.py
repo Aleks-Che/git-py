@@ -10,12 +10,13 @@ import stat
 import subprocess
 import tempfile
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from src.core.exceptions import (
     AuthError,
+    GitError,
     GitNotInstalledError,
     MergeConflictError,
     NetworkError,
@@ -23,6 +24,7 @@ from src.core.exceptions import (
     RemoteTransportError,
     RepositoryNotFoundError,
 )
+from src.core.remote.progress import stream_network
 from src.core.remote.target import (
     GIT_ENV,
     SshTarget,
@@ -57,6 +59,15 @@ _READ_OPTIONS = (
     "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-c", "color.ui=false",
     "-c", "core.quotePath=false", "-c", "submodule.recurse=false", "-c", "diff.submodule=short",
     "-c", "protocol.allow=never",
+)
+_NETWORK_ENV = {
+    "GIT_ALLOW_PROTOCOL": "file:git:ssh:http:https",
+    "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1",
+}
+_NETWORK_OPTIONS = (
+    "--no-pager", "-c", "core.fsmonitor=false", "-c", "credential.helper=",
+    "-c", "submodule.recurse=false", "-c", "push.autoSetupRemote=false",
+    "-c", "push.gpgSign=false", "-c", "gc.auto=0", "-c", "fetch.writeCommitGraph=false",
 )
 _FILTER_KEYS = (
     "config", "-z", "--name-only", "--get-regexp", r"^filter\..*\.(process|clean|smudge|required)$",
@@ -251,6 +262,41 @@ class CommandTransport(ABC):
         if check:
             completed.raise_for_status(git_args, ssh=self._ssh)
         return completed
+
+    def run_network(
+        self, git_args: Sequence[str], *, timeout: float | None = None,
+        progress: Callable[[int], None] | None = None, check: bool = True,
+    ) -> CompletedRemoteCommand:
+        """Only explicit transfers can access upstreams. Stream Git's stderr as percentages."""
+        seconds = self._timeout(timeout)
+        check_urls(git_argv(git_args, self.path))
+        if git_args[0] not in ("fetch", "push", "ls-remote"):
+            raise RemoteTransportError("Expected an explicit Git network operation.")
+        hooks = "/dev/null" if self._ssh else os.devnull
+        args = [*_NETWORK_OPTIONS, "-c", f"core.hooksPath={hooks}", *git_args]
+        argv = self._network_argv(args, seconds)
+        try:
+            result = CompletedRemoteCommand(*stream_network(
+                argv, _environment() | _NETWORK_ENV, seconds, progress,
+            ))
+        except TimeoutError:
+            raise NetworkError(
+                f"Git transfer timed out after {seconds:g} s. Check the server before retrying."
+            ) from None
+        except FileNotFoundError:
+            if self._ssh:
+                raise RemoteTransportError(
+                    "OpenSSH client not found. Install ssh or check PATH."
+                ) from None
+            raise GitNotInstalledError("Git was not found locally. Check PATH.") from None
+        except (GitError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            raise RemoteTransportError("Cannot complete Git transfer. Check the server.") from None
+        if check:
+            result.raise_for_status(git_args, ssh=self._ssh)
+        return result
+
+    def _network_argv(self, args: list[str], seconds: float) -> list[str]:
+        return self._argv(args, seconds)
 
     def run_batch(
         self, commands: Sequence[Sequence[str]], *, timeout: float | None = None,
@@ -631,6 +677,20 @@ class SshTransport(CommandTransport):
             git_args, self.path, connect_timeout=min(10, math.ceil(timeout)),
             control_path=self._socket_path(),
         )
+
+    def _network_argv(self, args: list[str], seconds: float) -> list[str]:
+        prefix = ssh_prefix(
+            self.target, connect_timeout=min(10, math.ceil(seconds)),
+            control_path=self._socket_path(),
+        )
+        # Set the policy at the far end even when sshd accepts no environment.
+        # Neither credentials nor repository arguments become shell source.
+        env = GIT_ENV | _NETWORK_ENV
+        script = _ENTER_REPO + 'unset GIT_PROXY_COMMAND\nexec git "$@"'
+        return [*prefix, shlex.join([
+            "env", *(f"{k}={v}" for k, v in env.items()),
+            "sh", "-c", script, "git-py", ssh_directory(self.path) or ".", *args,
+        ])]
 
     def _script(
         self, script: str, seconds: float, *, parts: Sequence[str] = (),

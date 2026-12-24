@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import pygit2
 
 from src.core.exceptions import GitError
+from src.core.remote.repository import RemoteRepositoryManager
 from src.core.repository import RepositoryManager
 
 
@@ -28,7 +29,9 @@ class RemoteTargets:
         return None
 
 
-def remote_targets(repo: RepositoryManager | pygit2.Repository) -> RemoteTargets:
+def remote_targets(
+    repo: RepositoryManager | pygit2.Repository | RemoteRepositoryManager,
+) -> RemoteTargets:
     """Read config, including tracking branches not present locally until the next fetch."""
     try:
         return _resolve(repo)
@@ -36,10 +39,22 @@ def remote_targets(repo: RepositoryManager | pygit2.Repository) -> RemoteTargets
         raise GitError(f"Cannot read remote settings: {exc}") from exc
 
 
-def _resolve(repo: RepositoryManager | pygit2.Repository) -> RemoteTargets:
-    if isinstance(repo, RepositoryManager) and repo.cli:
+def _resolve(
+    repo: RepositoryManager | pygit2.Repository | RemoteRepositoryManager,
+) -> RemoteTargets:
+    if isinstance(repo, RemoteRepositoryManager):
+        # Only the worker opens a connection. Menus use the same immutable
+        # snapshot as the graph, including tracking refs not fetched yet.
+        head, branch = repo.head_info()
+        names = [item.name for item in repo.list_remotes()]
+        config = repo.remote_config()
+        identity = (repo.path, head or "", *(repo.remote_signature(n).hex() for n in names))
+
+        def values(key: str) -> list[str]:
+            return config.get(key, [])
+    elif isinstance(repo, RepositoryManager) and repo.cli:
         cli = repo.cli
-        path = cli.path
+        identity = (cli.path,)
         _, branch = cli.head_info()
         names = cli.text("remote").splitlines()
         # A single read avoids spawning one Git process for every option.
@@ -55,7 +70,7 @@ def _resolve(repo: RepositoryManager | pygit2.Repository) -> RemoteTargets:
             return config.get(key, [])
     else:
         r = repo.repo if isinstance(repo, RepositoryManager) else repo
-        path = r.path
+        identity = (r.path,)
         branch = None if r.head_is_unborn or r.head_is_detached else r.head.shorthand
         names = list(r.remotes.names())
         settings = r.config
@@ -69,10 +84,10 @@ def _resolve(repo: RepositoryManager | pygit2.Repository) -> RemoteTargets:
 
     only = names[0] if len(names) == 1 else None
     if not branch or branch == "HEAD":
-        return RemoteTargets(fetch=only, context=(path, *values(f"remote.{only}.url")))
+        return RemoteTargets(fetch=only, context=(*identity, *values(f"remote.{only}.url")))
     incoming = option(f"branch.{branch}.remote")
     fetch = incoming if incoming in names else only if incoming is None else None
-    context = (path, *values(f"remote.{fetch}.url")) if fetch else (path,)
+    context = (*identity, *values(f"remote.{fetch}.url")) if fetch else identity
     merges = values(f"branch.{branch}.merge")
     upstream = None
     if (

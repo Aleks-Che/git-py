@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMenuBar,
@@ -355,9 +356,7 @@ class RepositoryPageWidget(QMainWindow):
         remote_menu = bar.addMenu("&Remote")
         self._action_fetch = QAction("&Fetch", self)
         self._action_fetch.setEnabled(False)
-        self._action_fetch.triggered.connect(
-            lambda: self._main_vm.run_remote_action("fetch", self._action_fetch.data()),
-        )
+        self._action_fetch.triggered.connect(self._fetch_remote)
         remote_menu.addAction(self._action_fetch)
 
         self._action_pull = QAction("&Pull", self)
@@ -375,6 +374,7 @@ class RepositoryPageWidget(QMainWindow):
         self._main_vm.publication_requested.connect(self._open_publish_dialog)
         self._main_vm.pull_preview_ready.connect(self._open_pull_dialog)
         self._main_vm.branch_published.connect(lambda text: self._status.showMessage(text, 9000))
+        self._main_vm.ssh_sync_finished.connect(lambda text: self._status.showMessage(text, 7000))
         remote_menu.addAction(self._action_push)
 
         remote_menu.addSeparator()
@@ -882,7 +882,13 @@ class RepositoryPageWidget(QMainWindow):
         self._panels.addWidget(main_splitter)
         self._remote_panel = RemoteRepositoryPanel(self._main_vm.remote, self._panels)
         self._remote_panel.set_history_actions(self._action_undo, self._action_redo)
+        self._remote_panel.set_sync_actions(
+            self._action_fetch, self._action_pull, self._action_push, self._action_manage_remotes,
+        )
         self._main_vm.remote.snapshot_changed.connect(self._update_undo_redo_actions)
+        # A read releases the busy guard just before it publishes new refs.
+        self._main_vm.remote.snapshot_changed.connect(self._update_repo_actions)
+        self._main_vm.remote.error_occurred.connect(self._update_repo_actions)
         self._main_vm.remote.selection_changed.connect(self._update_stash_actions)
         self._main_vm.remote.error_occurred.connect(self._update_undo_redo_actions)
         self._remote_panel.copy_requested.connect(self._on_copy_repo_path)
@@ -1936,7 +1942,10 @@ class RepositoryPageWidget(QMainWindow):
     def _remote_activity(self, _busy: bool) -> None:
         self._update_activity_indicators()
         self._update_undo_redo_actions()
-        self._update_stash_actions()
+        if self._main_vm.remote.tab:
+            self._update_repo_actions()
+        else:
+            self._update_stash_actions()
 
     def _on_busy_changed(self, busy: bool) -> None:
         """Show / hide the spinner and toggle the re-entrancy guard.
@@ -2222,6 +2231,17 @@ class RepositoryPageWidget(QMainWindow):
             self._action_amend.setEnabled(False)
         targets = self._main_vm.remote_targets()
         labels = self._main_vm.remote_action_labels(targets)
+        ssh = self._main_vm.remote
+        if ssh.tab:
+            available = ssh.available_remotes()
+            if targets.fetch not in available and available:
+                labels["fetch"] = "Fetch from…"
+            enabled = {
+                "fetch": bool(available),
+                "pull": bool(targets.upstream and targets.fetch in available),
+                "push": (targets.push_remote in available if targets.upstream
+                         else bool(targets.branch and available)),
+            }
         for key, action in (
             ("fetch", self._action_fetch),
             ("pull", self._action_pull),
@@ -2230,13 +2250,26 @@ class RepositoryPageWidget(QMainWindow):
             label = labels[key]
             action.setData(targets)
             action.setText("&" + label.replace("&", "&&"))
-            action.setEnabled(repo_open and not busy and not paused
-                              and (key != "pull" or manager.cli is None))
+            if ssh.tab:
+                action.setEnabled(ssh.can_write and not busy and enabled[key])
+            else:
+                action.setEnabled(repo_open and not busy and not paused
+                                  and (key != "pull" or manager.cli is None))
         incoming, outgoing = self._main_vm.remote_commit_counts(targets)
         self._git_toolbar.set_remote_state(
             bool(targets.branch and not targets.upstream), incoming, outgoing,
         )
-        self._action_manage_remotes.setEnabled(repo_open and not busy and not paused)
+        if ssh.tab:
+            hint = f"Git runs on {ssh.tab.target.label} using the server’s SSH keys."
+            for action in (self._action_fetch, self._action_pull, self._action_push):
+                tip = f"{action.toolTip()} · {hint}"
+                action.setToolTip(tip)
+                action.setStatusTip(tip)
+            self._action_manage_remotes.setIconText("Remotes…")
+            self._action_manage_remotes.setToolTip(f"Manage remotes · {hint}")
+            self._action_manage_remotes.setEnabled(ssh.can_write and not busy)
+        else:
+            self._action_manage_remotes.setEnabled(repo_open and not busy and not paused)
         self._update_stash_actions()
 
     def _update_stash_actions(self) -> None:
@@ -2405,6 +2438,21 @@ class RepositoryPageWidget(QMainWindow):
         )
         self._update_repo_actions()
 
+    def _fetch_remote(self) -> None:
+        vm = self._main_vm
+        shown = self._action_fetch.data()
+        if vm.remote.tab and shown.fetch not in vm.remote.available_remotes():
+            names = vm.remote.available_remotes()
+            if not names or not vm.remote.can_write:
+                return
+            name, ok = QInputDialog.getItem(
+                self, "Fetch on SSH server", "Fetch from", names, 0, False,
+            )
+            if ok and vm.remote.can_write and vm.remote_targets() == shown:
+                vm.fetch_changes(name)
+            return
+        vm.run_remote_action("fetch", shown)
+
     def _open_pull_dialog(self, preview) -> None:
         if self is not self._host.active_page:
             self._pending_pull = preview
@@ -2412,6 +2460,8 @@ class RepositoryPageWidget(QMainWindow):
         from src.ui.dialogs.pull_dialog import PullDialog
 
         dialog = PullDialog(preview, self)
+        if self._main_vm.remote.tab:
+            dialog.setWindowTitle(f"Pull on {self._main_vm.remote.tab.target.label}")
         self._main_vm.repository_changed.connect(dialog.reject)
         try:
             if dialog.exec() == PullDialog.DialogCode.Accepted:
@@ -2427,6 +2477,8 @@ class RepositoryPageWidget(QMainWindow):
         from src.ui.dialogs.publish_branch_dialog import PublishBranchDialog
 
         dialog = PublishBranchDialog(request, self)
+        if self._main_vm.remote.tab:
+            dialog.setWindowTitle(f"Publish from {self._main_vm.remote.tab.target.label}")
         self._main_vm.repository_changed.connect(dialog.reject)
         try:
             if dialog.exec() == PublishBranchDialog.DialogCode.Accepted:
@@ -2443,9 +2495,14 @@ class RepositoryPageWidget(QMainWindow):
         a fresh slate (R2.6 / M14).
         """
         repo = self._main_vm.repository_manager()
-        if repo is None or not repo.is_open:
+        ssh = self._main_vm.remote
+        if not (ssh.can_write if ssh.tab else repo and repo.is_open):
             return
         dialog = RemoteManageDialog(self)
+        if ssh.tab:
+            dialog.setWindowTitle(f"Manage Remotes on {ssh.tab.target.label}")
+            ssh.busy_changed.connect(dialog.setDisabled)
+            ssh.error_occurred.connect(dialog.reject)
         dialog.set_remotes(self._main_vm.list_remotes())
 
         def on_add(name, url):
@@ -2461,7 +2518,8 @@ class RepositoryPageWidget(QMainWindow):
         dialog.remove_requested.connect(on_remove)
         # Refresh the table after a successful add / remove.
         processor = self._main_vm.command_processor()
-        processor.stack_changed.connect(on_stack)
+        changed = ssh.snapshot_changed if ssh.tab else processor.stack_changed
+        changed.connect(on_stack)
 
         def _cleanup(_result):
             try:
@@ -2473,7 +2531,7 @@ class RepositoryPageWidget(QMainWindow):
             except (RuntimeError, TypeError):
                 pass
             try:
-                processor.stack_changed.disconnect(on_stack)
+                changed.disconnect(on_stack)
             except (RuntimeError, TypeError):
                 pass
             dialog.deleteLater()

@@ -1,6 +1,7 @@
 """Pure decoders for the NUL-delimited records emitted by remote Git."""
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -147,12 +148,97 @@ def parse_remotes(data: bytes) -> list[RemoteInfo]:
         name, _, field = key.removeprefix("remote.").rpartition(".")
         if not key.startswith("remote.") or not name or field not in ("url", "fetch", "push"):
             raise GitError(_INVALID)
+        if field != "url" and "://" in value:
+            value = "[invalid refspec]"
         settings.setdefault(name, {}).setdefault(field, []).append(value)
     return [
         RemoteInfo(name, _public_url(values.get("url", [""])[0]),
                    "\n".join(values.get("fetch", ())), "\n".join(values.get("push", ())))
         for name, values in sorted(settings.items())
     ]
+
+
+@dataclass(frozen=True)
+class RemoteConfig:
+    """Public settings plus opaque identities for detecting a changed endpoint."""
+
+    remotes: list[RemoteInfo]
+    values: dict[str, list[str]]
+    signatures: dict[str, bytes]
+    credentials: frozenset[str]
+    rewrites: bytes
+
+
+def parse_remote_config(data: bytes, verbose: bytes) -> RemoteConfig:
+    """Combine the effective fetch URLs from remote -v with exact config refspecs."""
+    if data and not data.endswith(b"\0"):
+        raise GitError(_INVALID)
+    values: dict[str, list[str]] = {}
+    records: dict[str, list[bytes]] = {}
+    credentials = set()
+    rewrites = hashlib.sha256()
+    visible = bytearray()
+    for item in data.split(b"\0"):
+        if not item:
+            continue
+        key, sep, raw = item.partition(b"\n")
+        option = key.decode("utf-8", "replace")
+        if option.startswith("url."):
+            # The key itself may contain credentials. Never keep it in a snapshot.
+            rewrites.update(item + b"\0")
+            continue
+        value = raw.decode("utf-8", "replace") if sep else "true"
+        if option.startswith("remote.") and option != "remote.pushdefault":
+            name, _, field = option[len("remote."):].rpartition(".")
+            if not name or not name.isprintable():
+                raise GitError(_INVALID)
+            records.setdefault(name, []).append(item)
+            if field in ("url", "fetch", "push"):
+                visible.extend(item + b"\0")
+            if field in ("url", "pushurl"):
+                redacted = _public_url(value)
+                if redacted != value:
+                    credentials.add(name)
+                value = redacted
+            elif field not in ("fetch", "push", "mirror"):
+                continue
+        if "://" in value and not option.endswith((".url", ".pushurl")):
+            value = "[invalid setting]"
+        values.setdefault(option, []).append(value)
+    remotes = {r.name: r for r in parse_remotes(bytes(visible))}
+    for line in verbose.decode("utf-8", "replace").splitlines():
+        name, sep, location = line.partition("\t")
+        if not sep or name not in records:
+            continue
+        url, kind, _ = location.rpartition(" (fetch)")
+        if not kind:
+            url, _, _ = location.rpartition(" (push)")
+        redacted = _public_url(url)
+        if redacted != url:
+            credentials.add(name)
+        if kind:
+            remotes.setdefault(name, RemoteInfo(name, "")).url = redacted
+    # Removing a remote also removes the associated branch and push defaults.
+    # A user changing those during confirmation must invalidate that request.
+    for key, names in values.items():
+        section, _, option = key.rpartition(".")
+        if key == "remote.pushdefault" or (
+            section.startswith("branch.") and option in ("remote", "pushremote")
+        ):
+            for name in names:
+                if name in records:
+                    records[name].append(f"{key}\n{name}".encode())
+                    if option == "remote":
+                        for ref in values.get(section + ".merge", ()):
+                            records[name].append(f"{section}.merge\n{ref}".encode())
+    signatures = {}
+    for name, items in records.items():
+        ordered = sorted(items, key=lambda x: x.partition(b"\n")[0])
+        signatures[name] = hashlib.sha256(rewrites.digest() + b"\0".join(ordered)).digest()
+    return RemoteConfig(
+        [remotes[name] for name in sorted(remotes)], values, signatures,
+        frozenset(credentials), rewrites.digest(),
+    )
 
 
 _INDEX = {

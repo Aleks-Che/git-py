@@ -691,7 +691,7 @@ Pull используют `restore_pull` с защитой текущей вет
   URL клонирования, ключей и черновиков. При ошибочной позиции активной
   вкладки выбирается локальная либо сохраняется пустое выделение.
   [Снимки интерфейса](../../!researches/gitkraken/analysis/after/ssh-sessions/index.html)
-  и [дальнейшие этапы R7–R9](REMOTE_REPOSITORIES_PLAN.md).
+  и [дальнейшие этапы R8–R9](REMOTE_REPOSITORIES_PLAN.md).
 
 ### Запись в SSH-вкладке (R4)
 
@@ -766,6 +766,33 @@ Pull используют `restore_pull` с защитой текущей вет
   или Redo команда остаётся в своём стеке.
   [Ограничения и тесты R6](REMOTE_REPOSITORIES_PLAN.md#14-проверка-r6-на-windows)
   и [снимки окна](../../!researches/gitkraken/analysis/after/ssh-stash/index.html).
+
+### Синхронизация на SSH-сервере (R7)
+
+- `RemoteRepositoryManager.open()` в общем пакете читает `git remote -v`
+  и настройки веток, адресов и правил подстановки. `remote_targets()`
+  определяет входящую и исходящую ветку из снимка. Не подставляйте
+  `origin` вместо выбранной цели. Для форка `branch.*.pushRemote`
+  и `remote.pushDefault` могут указывать на другой репозиторий.
+- Кнопки SSH-вкладки и меню Remote используют одни QAction. Вызовы
+  проходят через `MainViewModel`, `RemoteRepositoryViewModel.write_task()`
+  и процессор команд сессии. `NetworkCommand` запоминает цель до запуска
+  фоновой задачи. Перед обращением к upstream Git проверяет настройки
+  и допустимые назначения ссылок. URL с секретами скрываются.
+- `PreparePullCommand` обновляет одну отслеживаемую ветку и возвращает
+  `PullPreview`. Диалог открывается после освобождения очереди вкладки.
+  При подтверждении `PullCommand` проверяет обе вершины и применяет
+  выбранную стратегию без второго Fetch. Повтор использует сохранённый
+  результат. Кнопка Cancel оставляет полученные ссылки. При конфликте
+  используется редактор R5. Fetch, Push и публикация не создают шаг Undo.
+- `AddRemoteCommand` и `RemoveRemoteCommand` сохраняют `RemoteChange` для
+  отмены и повтора. В SSH-режиме таблица `RemoteManageDialog` обновляется
+  при публикации нового снимка. Сигнал изменения стека приходит раньше.
+- `run_network()` передаёт `--progress` от Git через `network_progress`
+  как процент текущей фазы. Потоки stdout и stderr читаются параллельно.
+  Во время SSH-записи вкладка остаётся занятой до обновления графа.
+  [Ограничения и тесты R7](REMOTE_REPOSITORIES_PLAN.md#15-проверка-r7-на-windows)
+  и [снимки окна](../../!researches/gitkraken/analysis/after/ssh-sync/index.html).
 
 ### SSH-ключи и настройки подключения
 
@@ -1487,7 +1514,7 @@ Discard закрывает без сохранения. Auto-fetch остана�
 | `worktree_refresh_interval_ms` | `1000`; интервал локального мониторинга, 100–60000 мс; применяется при запуске |
 | `push_timeout_seconds` | `1800`; общий таймаут SSH push, 1–86400 секунд; Settings → General / SSH, применяется к следующему push |
 | `remote_call_timeout_s` | Проверка версии Git и отдельные запросы чтения по SSH, по умолчанию 30 с, диапазон 1–86400 с |
-| `remote_op_timeout_s` | Клонирование на сервере, по умолчанию 300 с, диапазон 1–86400 с |
+| `remote_op_timeout_s` | Клонирование и сетевой этап Fetch, Pull и Push на сервере, по умолчанию 300 с, диапазон 1–86400 с |
 | `remote_control_master` | Повторное использование SSH-соединения, по умолчанию включено на POSIX. На Windows не используется |
 | `merge_async_threshold` | `50`; порог по числу файлов для фонового merge |
 | `command_processor_history_size` | `100`; предел истории команд |

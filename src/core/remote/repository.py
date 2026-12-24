@@ -29,6 +29,11 @@ _LOG_OPTIONS = (
     "--no-show-signature", "--no-notes", "--no-decorate", "--no-patch", "--encoding=UTF-8",
     "--abbrev=7", "-z",
 )
+REMOTE_CONFIG = (
+    "config", "--null", "--get-regexp",
+    r"^(remote\..*\..*|remote\.pushdefault|branch\..*\.(remote|merge|pushremote)|"
+    r"push\.default|url\..*\.(insteadof|pushinsteadof))$",
+)
 _OPEN = (
     ("rev-parse", "--is-bare-repository", "--is-inside-work-tree", "--show-prefix"),
     ("rev-parse", "--verify", "--quiet", "HEAD"),
@@ -37,7 +42,8 @@ _OPEN = (
     ("for-each-ref", f"--format={parsers.BRANCH_FORMAT}", "refs/heads", "refs/remotes"),
     ("for-each-ref", f"--format={parsers.TAG_FORMAT}", "refs/tags"),
     ("stash", "list", *_LOG_OPTIONS, f"--format={parsers.STASH_FORMAT}"),
-    ("config", "--null", "--get-regexp", r"^remote\..*\.(url|fetch|push)$"),
+    REMOTE_CONFIG,
+    ("remote", "-v"),
     MARKERS,
 )
 _FULL_SHA = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
@@ -51,7 +57,7 @@ class _Snapshot:
     branches: list[BranchInfo]
     tags: list[TagInfo]
     stashes: list[StashInfo]
-    remotes: list[RemoteInfo]
+    config: parsers.RemoteConfig
     status: dict[str, int]
     markers: frozenset[bytes]
     head_branch: str | None
@@ -165,7 +171,7 @@ class RemoteRepositoryManager(RemoteFilesMixin):
     def open(self) -> None:
         """Publish the complete snapshot only after validating all batch responses."""
         results = self._batch(_OPEN)
-        location, oid, status, refs, tags, stash, config, markers = results
+        location, oid, status, refs, tags, stash, config, verbose, markers = results
         raise_for_status(location)
         bare = location.stdout == b"true\nfalse\n\n"
         if not bare and location.stdout != b"false\ntrue\n\n":
@@ -190,7 +196,8 @@ class RemoteRepositoryManager(RemoteFilesMixin):
         stashes, commits = parsers.parse_stashes(stash.stdout if not bare else b"")
         self._snapshot = _Snapshot(
             bare, head, name, branches, parsers.parse_tags(tags.stdout), stashes,
-            parsers.parse_remotes(config.stdout), worktree.raw if worktree else {},
+            parsers.parse_remote_config(config.stdout, verbose.stdout),
+            worktree.raw if worktree else {},
             frozenset(markers.stdout.splitlines()),
             worktree.branch if worktree else name,
             worktree.index_signature if worktree else (),
@@ -253,7 +260,22 @@ class RemoteRepositoryManager(RemoteFilesMixin):
         return [replace(item) for item in self._state.stashes]
 
     def list_remotes(self) -> list[RemoteInfo]:
-        return [replace(item) for item in self._state.remotes]
+        return [replace(item) for item in self._state.config.remotes]
+
+    def remote_config(self) -> dict[str, list[str]]:
+        return {key: items.copy() for key, items in self._state.config.values.items()}
+
+    def remote_signature(self, name: str) -> bytes:
+        return self._state.config.signatures.get(name, b"")
+
+    def remote_has_credentials(self, name: str) -> bool:
+        return name in self._state.config.credentials
+
+    def remote_tracking(self, name: str) -> tuple[tuple[str, str], ...]:
+        return tuple(sorted(
+            (b.name, b.target_sha) for b in self._state.branches
+            if b.is_remote and b.name.startswith(name + "/")
+        ))
 
     def is_merge_in_progress(self) -> bool:
         return b"MERGE_HEAD" in self._state.markers

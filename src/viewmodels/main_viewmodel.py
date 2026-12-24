@@ -94,11 +94,14 @@ from src.viewmodels.commands import (
     CommitCommand,
     ContinueRebaseCommand,
     DiscardSelectionCommand,
+    FetchCommand,
     GitCommand,
     InteractiveRebaseCommand,
     PatchSeriesCommand,
     PreparePullCommand,
+    PublishBranchCommand,
     PullCommand,
+    PushCommand,
     StageSelectionCommand,
     StashAllCommand,
     UnstageSelectionCommand,
@@ -244,6 +247,7 @@ class MainViewModel(QObject):
     publication_requested = Signal(object)  # PublicationRequest
     pull_preview_ready = Signal(object)  # PullPreview
     branch_published = Signal(str)
+    ssh_sync_finished = Signal(str)
     # Commit-detail loading (right panel). The payload is the requested
     # SHA, the ``CommitInfo`` (or ``None`` when unknown) and the list of
     # ``FileChange``. Results may arrive synchronously (cache hit /
@@ -4014,6 +4018,8 @@ class MainViewModel(QObject):
 
     def remote_targets(self) -> RemoteTargets:
         """One source of truth for menu labels, toolbar actions and the timer."""
+        if self.remote.tab:
+            return self.remote.remote_targets()
         if self._repo_manager is None or not self._repo_manager.is_open:
             return RemoteTargets()
         try:
@@ -4027,7 +4033,8 @@ class MainViewModel(QObject):
         if not targets.branch or not targets.fetch or not targets.upstream:
             return None, None
         upstream = f"{targets.fetch}/{targets.upstream}"
-        head = self._branch_panel_view_model.current_branch()
+        panel = self.remote.branches if self.remote.tab else self._branch_panel_view_model
+        head = panel.current_branch()
         if not head or head.name != targets.branch or head.upstream != upstream:
             return None, None
         # A fork can pull from upstream/main but push to origin/topic.
@@ -4052,7 +4059,8 @@ class MainViewModel(QObject):
         """Never silently substitute a different destination after opening a menu."""
         if shown != self.remote_targets():
             self.error_occurred.emit("Remote settings or branch changed. Review the target again.")
-            self._branch_panel_view_model.refresh()
+            if not self.remote.tab:
+                self._branch_panel_view_model.refresh()
             return
         if action == "fetch":
             if not shown.fetch:
@@ -4080,11 +4088,17 @@ class MainViewModel(QObject):
         if self._is_busy:
             self.error_occurred.emit("Another operation is in progress.")
             return
-        if self._repo_manager is None:
+        manager = self._repo_manager
+        if self.remote.tab:
+            if not self.remote.can_write:
+                self.error_occurred.emit("Wait for the current operation or refresh first.")
+                return
+            manager = self.remote.snapshot.manager
+        if manager is None:
             self.error_occurred.emit("No repository open.")
             return
         try:
-            source = publication_source(self._repo_manager)
+            source = publication_source(manager)
         except GitError as exc:
             self.error_occurred.emit(str(exc))
             return
@@ -4094,9 +4108,9 @@ class MainViewModel(QObject):
     def publish_branch(
         self, request: PublicationRequest, remote: str, branch: str, *, set_upstream: bool = False,
     ) -> None:
-        from src.viewmodels.commands import PublishBranchCommand
-
         manager = self._repo_manager
+        if self.remote.tab and self.remote.snapshot:
+            manager = self.remote.snapshot.manager
         if (
             manager is None or not manager.is_open or request.generation != self._async_generation
             or request.source.path != manager.path
@@ -4106,6 +4120,9 @@ class MainViewModel(QObject):
         error = request.validation_error(remote, branch)
         if error:
             self.error_occurred.emit(error)
+            return
+        if self.remote.tab:
+            self.remote.publish_branch(request.source, remote, branch, set_upstream=set_upstream)
             return
         command = PublishBranchCommand(
             manager, request.source, remote, branch, set_upstream=set_upstream,
@@ -4150,6 +4167,9 @@ class MainViewModel(QObject):
         the views are refreshed; on failure the error is surfaced via
         :attr:`error_occurred` and the command is not pushed.
         """
+        if self.remote.tab:
+            self.remote.push_changes(remote_name, refspec)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("push", f"Push to {remote_name!r} failed: no repository", level="error")
@@ -4157,7 +4177,6 @@ class MainViewModel(QObject):
         if self._is_busy:
             self.error_occurred.emit("Another operation is already in progress.")
             return
-        from src.viewmodels.commands import PushCommand
 
         if remote_name is None:
             target = self.remote_targets()
@@ -4187,6 +4206,12 @@ class MainViewModel(QObject):
     @_guard_mutation
     def request_pull(self, shown: RemoteTargets) -> None:
         """Fetch the displayed source once before asking how to integrate it."""
+        if self.remote.tab:
+            if self._pending_pull is not None:
+                self.error_occurred.emit("Finish reviewing the current pull first.")
+                return
+            self.remote.request_pull(shown)
+            return
         manager = self._repo_manager
         if not manager or not manager.is_open:
             self.error_occurred.emit("No repository open.")
@@ -4230,10 +4255,14 @@ class MainViewModel(QObject):
     @_guard_mutation
     def apply_pull(self, preview: PullPreview, strategy: str) -> None:
         """Consume this review once. The worker verifies both tips and the checkout again."""
-        if preview is not self._pending_pull or self._repo_manager is None:
+        if (preview is not self._pending_pull or preview is None
+                or not (self._repo_manager or self.remote.tab)):
             self.error_occurred.emit("Pull review expired. Review the current branch again.")
             return
         self._pending_pull = None
+        if self.remote.tab:
+            self.remote.apply_pull(preview, strategy)
+            return
         self._start_pull(
             preview.remote, f"refs/heads/{preview.upstream}", strategy, preview=preview,
         )
@@ -4248,6 +4277,12 @@ class MainViewModel(QObject):
         strategy: str = "merge",
     ) -> None:
         """Programmatic Pull. Interactive callers use request_pull and apply_pull."""
+        if self.remote.tab:
+            if self._pending_pull is not None:
+                self.error_occurred.emit("Finish reviewing the current pull first.")
+                return
+            self.remote.pull_changes(remote_name, refspec, strategy=strategy)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("pull", f"Pull from {remote_name!r} failed: no repository", level="error")
@@ -4304,6 +4339,9 @@ class MainViewModel(QObject):
         fetch timer) suppresses the error signal — a background fetch
         failure is logged, not flashed in front of the user.
         """
+        if self.remote.tab:
+            self.remote.fetch_changes(remote_name, refspec)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             if not silent:
                 self.error_occurred.emit("No repository open.")
@@ -4312,7 +4350,6 @@ class MainViewModel(QObject):
             if not silent:
                 self.error_occurred.emit("Another operation is in progress.")
             return
-        from src.viewmodels.commands import FetchCommand
 
         if remote_name is None:
             remote_name = self.remote_targets().fetch
@@ -4337,7 +4374,10 @@ class MainViewModel(QObject):
         self._execute_fetch_sync(command, silent)
 
     def add_remote(self, name: str, url: str) -> None:
-        """Add a remote via :class:`AddRemoteCommand` (sync — fast op)."""
+        """Add a remote in the current repository's session."""
+        if self.remote.tab:
+            self.remote.add_remote(name, url)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -4355,7 +4395,10 @@ class MainViewModel(QObject):
         self._log("remote", f"Remote {name!r} added")
 
     def remove_remote(self, name: str) -> None:
-        """Remove a remote via :class:`RemoveRemoteCommand` (sync)."""
+        """Remove a remote in the current repository's session."""
+        if self.remote.tab:
+            self.remote.remove_remote(name)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -4374,6 +4417,8 @@ class MainViewModel(QObject):
 
     def list_remotes(self) -> list[RemoteInfo]:
         """Return a snapshot of the configured remotes, or ``[]`` if none."""
+        if self.remote.tab:
+            return self.remote.list_remotes()
         if self._repo_manager is None or not self._repo_manager.is_open:
             return []
         from src.core.operations import list_remotes
@@ -4976,6 +5021,19 @@ class MainViewModel(QObject):
             finally:
                 self.remote.set_writing(False)
                 self._on_async_finished(worker)
+            # A dialog can immediately dispatch Apply. Release this tab's write
+            # guard first and only expose a preview after refreshing its refs.
+            if action != "execute" or result.warning or not result.snapshot:
+                return
+            if generation != self._async_generation or self.remote.snapshot is not result.snapshot:
+                return
+            if isinstance(command, PreparePullCommand) and command.preview is not None:
+                self._pending_pull = command.preview
+                self.pull_preview_ready.emit(command.preview)
+            elif isinstance(command, PublishBranchCommand):
+                self.branch_published.emit(f"Published {command.name.removeprefix('publish ')}")
+            elif isinstance(command, PushCommand | FetchCommand):
+                self.ssh_sync_finished.emit(f"SSH · {command.name} completed")
 
         worker = AsyncWorker(work)
         worker.signals.finished.connect(finish)
@@ -4985,6 +5043,13 @@ class MainViewModel(QObject):
         self._mutation_worker = worker
         self._is_busy = True
         self.checkout_activity = f"SSH · {command.name}"
+        if action == "execute":
+            if isinstance(command, PreparePullCommand | PullCommand):
+                self.active_remote_operation = "pull"
+            elif isinstance(command, PublishBranchCommand | PushCommand):
+                self.active_remote_operation = "push"
+            elif isinstance(command, FetchCommand):
+                self.active_remote_operation = "fetch"
         self.remote.set_writing(True)
         self.busy_changed.emit(True)
         self._mutation_pool.start(worker)

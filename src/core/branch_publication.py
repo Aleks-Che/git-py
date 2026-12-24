@@ -8,6 +8,7 @@ import pygit2
 
 from src.core.exceptions import GitError, GitNotInstalledError, InvalidRefError
 from src.core.operations import _ssh_environment
+from src.core.remote.repository import RemoteRepositoryManager
 from src.core.repository import RepositoryManager
 from src.core.sha256_repository import _git
 
@@ -30,8 +31,21 @@ class PublicationSource:
         )
 
 
-def publication_source(repo: RepositoryManager) -> PublicationSource:
+def publication_source(repo: RepositoryManager | RemoteRepositoryManager) -> PublicationSource:
     """Snapshot HEAD and effective remote settings without contacting a server."""
+    if isinstance(repo, RemoteRepositoryManager):
+        sha, branch = repo.head_info()
+        if not sha or not branch or branch == "HEAD" or repo.is_bare:
+            raise GitError("Check out a branch with at least one commit first.")
+        config = repo.remote_config()
+        if config.get(f"branch.{branch}.merge"):
+            raise GitError("This branch already has an upstream. Review its settings.")
+        names = tuple(sorted(item.name for item in repo.list_remotes()))
+        if not names:
+            raise GitError("Add a remote in Manage Remotes before publishing this branch.")
+        settings = [(key, v) for key in sorted(config) for v in config[key]]
+        settings.extend((f"signature.{n}", repo.remote_signature(n).hex()) for n in names)
+        return PublicationSource(repo.path, branch, sha, names, tuple(settings))
     if not shutil.which("git"):
         raise GitNotInstalledError("Safe branch publication requires Git in PATH.")
     if not repo.path or not repo.is_open or repo.is_bare:

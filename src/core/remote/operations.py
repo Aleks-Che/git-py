@@ -31,6 +31,7 @@ from src.core.remote.index_operations import (
     unstage_file,
     unstage_files,
 )
+from src.core.remote.network import fetch, prepare_pull, pull, push
 from src.core.remote.ref_operations import (
     checkout_branch,
     checkout_commit,
@@ -40,6 +41,7 @@ from src.core.remote.ref_operations import (
     rename_branch,
     reset,
 )
+from src.core.remote.remotes import add_remote, list_remotes, remove_remote
 from src.core.remote.rewrite import (
     drop,
     drop_commit,
@@ -84,6 +86,7 @@ __all__ = [
     "abort_merge",
     "abort_rebase",
     "abort_revert",
+    "add_remote",
     "add_to_gitignore",
     "apply_file_from_stash",
     "apply_files_from_stash",
@@ -104,11 +107,17 @@ __all__ = [
     "discard_file",
     "drop",
     "drop_commit",
+    "fetch",
     "find_stash_index_by_oid",
+    "list_remotes",
     "load_conflict",
     "merge_branch",
+    "prepare_pull",
+    "pull",
+    "push",
     "read_conflict_state",
     "rebase_branch",
+    "remove_remote",
     "rename_branch",
     "repair_file_status",
     "reset",

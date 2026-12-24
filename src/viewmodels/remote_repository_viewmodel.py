@@ -11,7 +11,8 @@ from src.core.conflict_resolution import ConflictSnapshot
 from src.core.discard import DiscardScope
 from src.core.exceptions import GitError, MergeConflictError, RebaseConflictError
 from src.core.file_edit import TextFileSnapshot, decode_text_file
-from src.core.models import CommitInfo, FileChange, FileContent, FileStatus, StashInfo
+from src.core.models import CommitInfo, FileChange, FileContent, FileStatus, RemoteInfo, StashInfo
+from src.core.pull_strategy import PullPreview
 from src.core.remote.clone import validate_remote_path
 from src.core.remote.conflicts import load_conflict, read_conflict_state, remember_stash_conflict
 from src.core.remote.file_operations import (
@@ -24,10 +25,12 @@ from src.core.remote.mutation import verify_snapshot
 from src.core.remote.repository import RemoteRepositoryManager
 from src.core.remote.stash_files import stash_files
 from src.core.remote.transport import SshTransport
+from src.core.remote_targets import RemoteTargets, remote_targets
 from src.utils.config import load_author_signature, load_config, normalize_config
 from src.utils.latest_worker import LatestWorker
 from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.commands import (
+    AddRemoteCommand,
     CheckoutCommand,
     CheckoutCommitCommand,
     CherryPickCommand,
@@ -36,10 +39,17 @@ from src.viewmodels.commands import (
     DeleteBranchCommand,
     DiscardFileCommand,
     DropCommitCommand,
+    FetchCommand,
     GitCommand,
     IgnoreCommand,
     MergeCommand,
+    NetworkCommand,
+    PreparePullCommand,
+    PublishBranchCommand,
+    PullCommand,
+    PushCommand,
     RebaseCommand,
+    RemoveRemoteCommand,
     RenameBranchCommand,
     RepairFileStatusCommand,
     RevertCommand,
@@ -172,6 +182,7 @@ class RemoteRepositoryViewModel(QObject):
     busy_changed = Signal(bool)
     error_occurred = Signal(str)
     command_requested = Signal(object)
+    network_progress = Signal(int)
     review_ready = Signal(object)
     conflict_state_changed = Signal(object)
     conflict_editor_changed = Signal(object)
@@ -418,6 +429,9 @@ class RemoteRepositoryViewModel(QObject):
                 == getattr(snap.manager.transport, "target", None)):
             raise GitError("This command belongs to another repository.")
         current = copy(command)
+        if isinstance(current, NetworkCommand):
+            current.network_progress = self.network_progress.emit
+            current.network_timeout = self._config["remote_op_timeout_s"]
 
         def write() -> WriteResult:
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
@@ -446,7 +460,7 @@ class RemoteRepositoryViewModel(QObject):
                         raise
                     paused = True
                 repo.defer_refresh = False
-                warning = getattr(current, "warning", "")
+                warning = getattr(current, "warning", "") or ""
                 updated = None
                 try:
                     repo.refresh()
@@ -461,6 +475,8 @@ class RemoteRepositoryViewModel(QObject):
                         "Saved on the server, but refresh failed. Refresh before continuing."
                     )
                 # Do not keep the whole cached graph in every history entry.
+                if isinstance(current, NetworkCommand):
+                    current.network_progress = None
                 state = dict(vars(current), _repo=RemoteRepositoryManager(transport))
                 record = not paused and (
                     not isinstance(current, HistoryCommand) or action != "execute"
@@ -515,6 +531,67 @@ class RemoteRepositoryViewModel(QObject):
     @property
     def can_stash(self) -> bool:
         return bool(self.can_write and self.snapshot.head[0] and self.snapshot.groups)
+
+    def remote_targets(self) -> RemoteTargets:
+        return remote_targets(self.snapshot.manager) if self.snapshot else RemoteTargets()
+
+    def list_remotes(self) -> list[RemoteInfo]:
+        return self.snapshot.manager.list_remotes() if self.snapshot else []
+
+    def available_remotes(self) -> list[str]:
+        return [
+            item.name for item in self.list_remotes()
+            if not self.snapshot.manager.remote_has_credentials(item.name)
+        ]
+
+    def add_remote(self, name: str, url: str) -> bool:
+        return self._request(AddRemoteCommand, name, url)
+
+    def remove_remote(self, name: str) -> bool:
+        return self._request(RemoveRemoteCommand, name)
+
+    def fetch_changes(self, remote_name: str | None = None, refspec: str | None = None) -> bool:
+        name = remote_name or self.remote_targets().fetch
+        if not name:
+            self.error_occurred.emit("Choose a remote to fetch.")
+            return False
+        return self._request(FetchCommand, name, refspec)
+
+    def push_changes(self, remote_name: str | None = None, refspec: str | None = None) -> bool:
+        shown = self.remote_targets()
+        name = remote_name or shown.push_remote
+        if not name:
+            self.error_occurred.emit(shown.push_error or "Check out a branch before pushing.")
+            return False
+        return self._request(PushCommand, name, refspec or shown.push_refspec)
+
+    def publish_branch(self, source, remote: str, branch: str, *, set_upstream: bool) -> bool:
+        return self._request(
+            PublishBranchCommand, source, remote, branch, set_upstream=set_upstream,
+            ssh_key_path=None, timeout=self._config["remote_op_timeout_s"],
+        )
+
+    def request_pull(self, shown: RemoteTargets) -> bool:
+        if not shown.upstream or shown != self.remote_targets():
+            self.error_occurred.emit("Review the current branch and upstream before pulling.")
+            return False
+        return self._request(PreparePullCommand, shown)
+
+    def apply_pull(self, preview: PullPreview, strategy: str) -> bool:
+        return self._request(PullCommand, preview.remote, strategy=strategy, preview=preview)
+
+    def pull_changes(
+        self, remote_name: str | None = None, refspec: str | None = None,
+        *, strategy: str = "merge",
+    ) -> bool:
+        if strategy not in ("ff-only", "merge", "rebase"):
+            self.error_occurred.emit("Choose a Pull strategy before transferring commits.")
+            return False
+        name = remote_name or self.remote_targets().fetch
+        if not name:
+            self.error_occurred.emit("Check out a branch with an upstream before pulling.")
+            return False
+        return self._request(PullCommand, name, refspec, strategy=strategy)
 
     def _stash(self, action: str, **kwargs) -> bool:
         return self._request(
