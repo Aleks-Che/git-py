@@ -16,6 +16,7 @@ from src.core.remote.file_operations import (
     snapshot_tracking,
     stop_tracking,
 )
+from src.core.remote.history import apply_pull
 from src.core.remote.index_operations import (
     repair_file_status,
     restore_index_entries,
@@ -60,6 +61,23 @@ from src.core.remote.sequences import (
     revert,
     revert_commit,
 )
+from src.core.remote.stash import (
+    find_stash_index_by_oid,
+    restore_stash,
+    stash_apply,
+    stash_drop,
+    stash_oid_at,
+    stash_pop,
+    stash_push,
+    stash_push_staged,
+    stash_single_file,
+)
+from src.core.remote.stash_files import (
+    apply_file_from_stash,
+    apply_files_from_stash,
+    stash_files,
+    stash_paths,
+)
 
 __all__ = [
     "abort_cherry_pick",
@@ -67,6 +85,9 @@ __all__ = [
     "abort_rebase",
     "abort_revert",
     "add_to_gitignore",
+    "apply_file_from_stash",
+    "apply_files_from_stash",
+    "apply_pull",
     "checkout_branch",
     "checkout_commit",
     "cherry_pick",
@@ -83,6 +104,7 @@ __all__ = [
     "discard_file",
     "drop",
     "drop_commit",
+    "find_stash_index_by_oid",
     "load_conflict",
     "merge_branch",
     "read_conflict_state",
@@ -93,6 +115,7 @@ __all__ = [
     "resolve_conflict",
     "restore_index_entries",
     "restore_index_entry",
+    "restore_stash",
     "revert",
     "revert_commit",
     "save_file",
@@ -105,6 +128,15 @@ __all__ = [
     "stage_diff_line",
     "stage_file",
     "stage_files",
+    "stash_apply",
+    "stash_drop",
+    "stash_files",
+    "stash_oid_at",
+    "stash_paths",
+    "stash_pop",
+    "stash_push",
+    "stash_push_staged",
+    "stash_single_file",
     "stop_tracking",
     "unstage_changes",
     "unstage_diff_line",

@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import pygit2
 
 from src.core.conflict_resolution import ConflictSnapshot
-from src.core.exceptions import GitError
+from src.core.exceptions import GitError, MergeConflictError
 from src.core.remote.file_operations import _new_mode, _supports_executable
 from src.core.remote.mutation import run
 from src.core.remote.repository import RemoteRepositoryManager
@@ -46,6 +46,17 @@ def _paths(data: bytes) -> list[str]:
 def conflicting_paths(repo: RemoteRepositoryManager) -> list[str]:
     """Always reread the index. Another client may already have staged a resolution."""
     return _paths(repo._git(list(_UNMERGED)).stdout)
+
+
+def _stages(repo: RemoteRepositoryManager) -> frozenset[bytes]:
+    return frozenset(filter(None, repo._git(["ls-files", "-u", "-z", "--"]).stdout.split(b"\0")))
+
+
+def remember_stash_conflict(repo: RemoteRepositoryManager, error: MergeConflictError) -> None:
+    if error.source_oid and error.target_oid and error.target_branch:
+        repo.stash_conflict = (
+            error.source_oid, (error.target_oid, error.target_branch), _stages(repo),
+        )
 
 
 def _metadata(result: CompletedRemoteCommand) -> dict[str, bytes] | None:
@@ -129,7 +140,14 @@ def read_conflict_state(repo: RemoteRepositoryManager) -> dict | None:
         and "\ufffd" not in branch
         and (branch.startswith("refs/heads/") or branch == "HEAD")
     )
-    if operation == "rebase":
+    if operation == "conflict" and not active and repo.stash_conflict:
+        source, checkout, stages = repo.stash_conflict
+        operation = "stash"
+        remaining = _stages(repo)
+        supported = bool(
+            supported and checkout == (current, target) and remaining and remaining <= stages
+        )
+    elif operation == "rebase":
         name = files.get("rebase-merge/head-name", b"").rstrip(b"\r\n").decode("utf-8", "replace")
         target = name.removeprefix("refs/heads/") if name.startswith("refs/heads/") else "HEAD"
         original = _oid(files.get("rebase-merge/orig-head", b""))
@@ -155,7 +173,7 @@ def read_conflict_state(repo: RemoteRepositoryManager) -> dict | None:
     server = getattr(repo.transport, "target", None)
     identity = (
         f"{server.from_config}:{server.label}" if server else "", repo.path,
-        operation, branch, current,
+        operation, branch, current, source,
         hashlib.sha256(info.stdout).hexdigest(),
     )
     return {
@@ -234,6 +252,8 @@ def load_conflict(repo: RemoteRepositoryManager, path: str) -> RemoteConflictSna
     source = state["source_oid"]
     ours = "HEAD" if state["operation"] == "rebase" else state["target_branch"]
     theirs = "Before reverted changes" if state["operation"] == "revert" else "Incoming"
+    if state["operation"] == "stash":
+        theirs = "Stash"
     ours_label = f"{ours} · {state['head_oid'][:12]}" + (" · deleted" if not stages[1] else "")
     theirs_label = f"{theirs} · {source[:12]}" + (" · deleted" if not stages[2] else "")
     return RemoteConflictSnapshot(

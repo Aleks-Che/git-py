@@ -883,6 +883,7 @@ class RepositoryPageWidget(QMainWindow):
         self._remote_panel = RemoteRepositoryPanel(self._main_vm.remote, self._panels)
         self._remote_panel.set_history_actions(self._action_undo, self._action_redo)
         self._main_vm.remote.snapshot_changed.connect(self._update_undo_redo_actions)
+        self._main_vm.remote.selection_changed.connect(self._update_stash_actions)
         self._main_vm.remote.error_occurred.connect(self._update_undo_redo_actions)
         self._remote_panel.copy_requested.connect(self._on_copy_repo_path)
         self._panels.addWidget(self._remote_panel)
@@ -1935,6 +1936,7 @@ class RepositoryPageWidget(QMainWindow):
     def _remote_activity(self, _busy: bool) -> None:
         self._update_activity_indicators()
         self._update_undo_redo_actions()
+        self._update_stash_actions()
 
     def _on_busy_changed(self, busy: bool) -> None:
         """Show / hide the spinner and toggle the re-entrancy guard.
@@ -2257,6 +2259,11 @@ class RepositoryPageWidget(QMainWindow):
         Both are disabled while a long-running operation is in
         flight (busy) or no repository is open.
         """
+        remote = self._main_vm.remote
+        if remote.tab:
+            self._action_stash_push.setEnabled(remote.can_stash and not remote.commit)
+            self._action_stash_pop.setEnabled(remote.can_write and bool(remote.selected_stash))
+            return
         manager = self._main_vm.repository_manager()
         repo_open = manager is not None and manager.is_open
         busy = self._main_vm.is_busy()
@@ -2292,10 +2299,17 @@ class RepositoryPageWidget(QMainWindow):
         Stage 7 the default ``"WIP"`` is fine — the user can still
         rename via a follow-up dialog if needed.
         """
+        if self._main_vm.remote.tab:
+            self._remote_panel.stash_changes()
+            return
         self._main_vm.stash_push("WIP")
 
     def _on_stash_pop(self) -> None:
         """Run :meth:`MainViewModel.stash_pop` on the most recent entry."""
+        if self._main_vm.remote.tab:
+            if stash := self._main_vm.remote.selected_stash:
+                self._remote_panel.run_stash_action("Pop", stash)
+            return
         self._main_vm.stash_pop(0)
 
     # ----- actions -----------------------------------------------------

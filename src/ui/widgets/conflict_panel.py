@@ -33,6 +33,7 @@ _OPERATION_LABELS = {
     "am": "Patch series",
     "cherry-pick": "Cherry-pick",
     "revert": "Revert",
+    "stash": "Stash",
 }
 
 
@@ -123,6 +124,8 @@ class ConflictPanel(QFrame):
             context_bits.append(f"merging {source!r}" + (f" into {target!r}" if target else ""))
         elif upstream:
             context_bits.append(f"onto {upstream!r}")
+        if self._operation == "stash":
+            context_bits.append("Stash kept. Save each resolution or stage externally and refresh.")
         series = self._operation == "am"
         title = "Patch series" if series else "Interactive rebase"
         invalid = state.get("patch_series_error") or state.get("interactive_rebase_error")
@@ -181,6 +184,8 @@ class ConflictPanel(QFrame):
             or (self._operation == "revert" and bool(state.get("auto_commit")))
         )
         self._continue_btn.setEnabled(can_finish and not invalid)
+        self._continue_btn.setVisible(self._operation != "stash")
+        self._abort_btn.setVisible(self._operation != "stash")
         if self._operation in ("cherry-pick", "revert") and state.get("can_continue"):
             self._continue_btn.setText(
                 "Continue and commit" if state.get("auto_commit") else "Continue and stage",

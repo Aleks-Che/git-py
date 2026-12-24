@@ -13,19 +13,19 @@ from src.core.remote.ref_operations import _default_signature, _identity, _move_
 from src.core.remote.repository import RemoteRepositoryManager
 
 
-def _branch_head(repo: RemoteRepositoryManager) -> str:
+def _branch_head(repo: RemoteRepositoryManager) -> tuple[str, str]:
     ensure_writable(repo)
     head, branch = repo.head_info()
     if not head:
         raise GitError("Cannot rewrite history: HEAD is unborn.")
     if not branch or branch == "HEAD":
         raise GitError("Cannot rewrite history in detached HEAD state. Switch to a branch first.")
-    return head
+    return head, branch
 
 
 def drop_commit(repo: RemoteRepositoryManager, sha: str) -> None:
     """Drop the tip with a guarded reset, or replay a linear suffix on its parent."""
-    head = _branch_head(repo)
+    head, branch = _branch_head(repo)
     commit = repo.get_commit(sha)
     if not commit.parents:
         raise GitError("Cannot drop the root commit.")
@@ -34,6 +34,7 @@ def drop_commit(repo: RemoteRepositoryManager, sha: str) -> None:
     parent = commit.parents[0]
     if head == commit.sha:
         reset(repo, parent, "hard")
+        repo.history_result = parent, branch
         return
 
     ancestor, merges = repo._batch([
@@ -147,7 +148,7 @@ def squash_commits(repo: RemoteRepositoryManager, shas: list[str], message: str)
         raise GitError("Squash requires at least two commits.")
     if any(not isinstance(sha, str) for sha in shas):
         raise InvalidRefError("Expected commit IDs.")
-    head = _branch_head(repo)
+    head, branch = _branch_head(repo)
     selected = [
         sha if re.fullmatch(f"[0-9a-f]{{{len(head)}}}", sha) else repo.get_commit(sha).sha
         for sha in shas
@@ -183,6 +184,7 @@ def squash_commits(repo: RemoteRepositoryManager, shas: list[str], message: str)
     # compare-and-swap on the original branch. No other ref is moved.
     ensure_writable(repo)
     _move_head(repo, replacements[head], "squash: git-py")
+    repo.history_result = replacements[head], branch
     return result
 
 

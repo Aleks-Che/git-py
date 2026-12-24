@@ -1989,6 +1989,9 @@ class MainViewModel(QObject):
 
     def stash_single_file(self, path: str) -> None:
         """Stash a single file via :class:`StashSingleFileCommand`."""
+        if self.remote.tab:
+            self.remote.stash_single_file(path)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -3784,6 +3787,8 @@ class MainViewModel(QObject):
 
         Returns ``True`` on success, ``False`` on failure.
         """
+        if self.remote.tab:
+            return self.remote.stash_push(message)
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("stash", "Stash push failed: no repository", level="error")
@@ -3806,6 +3811,8 @@ class MainViewModel(QObject):
 
     def stash_pop(self, index: int = 0) -> bool:
         """Apply and drop the stash at ``index`` via :class:`StashPopCommand`."""
+        if self.remote.tab:
+            return self.remote.stash_pop(index)
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("stash", f"Stash pop @{index} failed: no repository", level="error")
@@ -3835,6 +3842,8 @@ class MainViewModel(QObject):
 
     def stash_apply(self, index: int = 0) -> bool:
         """Apply the stash at ``index`` without dropping it via :class:`StashApplyCommand`."""
+        if self.remote.tab:
+            return self.remote.stash_apply(index)
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("stash", f"Stash apply @{index} failed: no repository", level="error")
@@ -3863,6 +3872,8 @@ class MainViewModel(QObject):
 
     def stash_drop(self, index: int = 0) -> bool:
         """Drop the stash at ``index`` via :class:`StashDropCommand`."""
+        if self.remote.tab:
+            return self.remote.stash_drop(index)
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("stash", f"Stash drop @{index} failed: no repository", level="error")
@@ -3892,6 +3903,8 @@ class MainViewModel(QObject):
         user can see the attempt in the history. The undo path is
         safe — when no stash was actually created, undo is a no-op.
         """
+        if self.remote.tab:
+            return self.remote.stash_push_staged(message)
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("stash", "Stash staged failed: no repository", level="error")
@@ -3914,6 +3927,8 @@ class MainViewModel(QObject):
 
     def is_stash_sha(self, sha: str) -> bool:
         """Return ``True`` if ``sha`` corresponds to a stash entry."""
+        if self.remote.tab:
+            return self.remote.stash_for_sha(sha) is not None
         if self._repo_manager is None or not self._repo_manager.is_open:
             return False
         stash_list = self._repo_manager.stash_list
@@ -3927,6 +3942,9 @@ class MainViewModel(QObject):
         the working tree. The file is also staged so the user can review
         and commit it.
         """
+        if self.remote.tab:
+            self.remote.apply_stash_file(stash_sha, path)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -3956,6 +3974,9 @@ class MainViewModel(QObject):
         The right-click *Apply N stashed files* action in the
         commit-detail panel routes through this verb.
         """
+        if self.remote.tab:
+            self.remote.apply_stash_files(stash_sha, paths)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return

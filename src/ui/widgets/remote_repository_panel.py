@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.models import FileStatus
+from src.core.models import FileStatus, StashInfo
 from src.ui.widgets.conflict_editor_widget import ConflictEditorWidget
 from src.ui.widgets.conflict_panel import ConflictPanel
 from src.ui.widgets.diff_view_widget import DiffLineActionMode, DiffViewWidget
@@ -70,11 +70,18 @@ def _tree() -> QTreeWidget:
 class _RemoteGraphWidget(GraphTableWidget):
     """Keep row selection, scrolling, tooltips and column resizing."""
 
+    stash_menu_requested = Signal(str, object)
+
     def __init__(self, vm) -> None:
         super().__init__(vm)
         self.set_divider_positions([160, 320])
         self.setAcceptDrops(False)
-        self.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
+
+    def _on_context_menu(self, position) -> None:
+        # Never route SSH rows through the local graph's Git actions.
+        sha = self._hit_test_commit(position.x(), position.y())
+        if sha:
+            self.stash_menu_requested.emit(sha, self.mapToGlobal(position))
 
     def _on_branch_popup_select(self, full_name: str) -> None:
         sha = self._branch_popup_row_sha
@@ -119,6 +126,11 @@ class RemoteRepositoryPanel(QWidget):
         top.addWidget(copy)
         self._history = QHBoxLayout()
         top.addLayout(self._history)
+        self._stash = QPushButton("Stash")
+        self._stash_menu = QMenu(self._stash)
+        self._stash_menu.aboutToShow.connect(self._populate_stash_menu)
+        self._stash.setMenu(self._stash_menu)
+        top.addWidget(self._stash)
         self._create = QPushButton("New branch…")
         self._create.clicked.connect(lambda: self._new_branch())
         top.addWidget(self._create)
@@ -141,6 +153,7 @@ class RemoteRepositoryPanel(QWidget):
         splitter.addWidget(self._refs)
         self._center = QStackedWidget()
         self._graph = _RemoteGraphWidget(vm.graph)
+        self._graph.stash_menu_requested.connect(self._graph_stash_menu)
         self._center.addWidget(self._graph)
         self._center.addWidget(self._build_preview())
         splitter.addWidget(self._center)
@@ -250,9 +263,13 @@ class RemoteRepositoryPanel(QWidget):
         self._files.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self._files.itemClicked.connect(self._open_file)
         self._files.itemActivated.connect(self._open_file)
+        self._files.itemSelectionChanged.connect(self._update_stash_files)
         self._files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._files.customContextMenuRequested.connect(self._file_actions)
         layout.addWidget(self._files, 1)
+        self._apply_files = QPushButton("Apply selected files…")
+        self._apply_files.clicked.connect(self._apply_stash_files)
+        layout.addWidget(self._apply_files)
         self._form = QWidget()
         form = QVBoxLayout(self._form)
         form.setContentsMargins(0, 0, 0, 0)
@@ -338,6 +355,7 @@ class RemoteRepositoryPanel(QWidget):
             for stash in refs.stash_list():
                 item = QTreeWidgetItem(group, [f"{stash.index} · {stash.message}"])
                 item.setData(0, _DATA, stash.sha)
+                item.setData(0, _DATA + 3, stash.index)
         if refs.remotes():
             group = _group(self._refs, "Remotes")
             for remote in refs.remotes():
@@ -353,6 +371,9 @@ class RemoteRepositoryPanel(QWidget):
         self._controls()
         self._files.clear()
         commit = self._vm.commit
+        stash = self._vm.selected_stash
+        mode = QTreeWidget.SelectionMode
+        self._files.setSelectionMode(mode.ExtendedSelection if stash else mode.SingleSelection)
         self._details.setVisible(commit is not None)
         if self._vm.pending_sha:
             self._details.clear()
@@ -372,7 +393,8 @@ class RemoteRepositoryPanel(QWidget):
         if not self._vm.groups and self._vm.snapshot and self._vm.snapshot.rows:
             QTreeWidgetItem(self._files, ["Select a commit to view changes."])
         for name, changes in self._vm.groups.items():
-            group = _group(self._files, f"{name} ({len(changes)})")
+            label = "Stashed files" if stash else name
+            group = _group(self._files, f"{label} ({len(changes)})")
             for change in changes:
                 status = change.status.value.replace("_", " ").capitalize()
                 item = QTreeWidgetItem(group, [f"{status}  ·  {change.path}"])
@@ -440,6 +462,9 @@ class RemoteRepositoryPanel(QWidget):
         worktree = bool(snap and not snap.manager.is_bare and not snap.operation)
         wip = worktree and not vm.commit and not vm.pending_sha
         ready = vm.can_write
+        self._stash.setEnabled(bool(ready and (vm.can_stash or snap.manager.stash_list)))
+        self._revision_actions.setText("Stash actions" if vm.selected_stash else "Commit actions")
+        self._update_stash_files()
         self._conflict_panel.setEnabled(vm.can_resume)
         self._reload_file.setEnabled(vm.can_resume)
         self._delete_conflict.setEnabled(vm.can_resume)
@@ -558,8 +583,95 @@ class RemoteRepositoryPanel(QWidget):
         if ok and name and self._vm.snapshot is snapshot:
             self._vm.create_branch(name, sha)
 
+    def _populate_stash_menu(self) -> None:
+        self._stash_menu.clear()
+        if self._vm.can_write:
+            self._add_stash_choices(self._stash_menu)
+            items = self._vm.snapshot.manager.stash_list
+            if items:
+                self._stash_menu.addSeparator()
+                self._add_stash_actions(self._stash_menu, self._vm.selected_stash or items[0])
+
+    def _add_stash_choices(self, menu: QMenu) -> None:
+        all_files = menu.addAction("Stash all changes…", self.stash_changes)
+        all_files.setEnabled(self._vm.can_stash)
+        staged = menu.addAction("Stash staged changes…", lambda: self.stash_changes(staged=True))
+        staged.setEnabled(self._vm.can_stash and bool(self._vm.snapshot.groups.get("Staged")))
+
+    def stash_changes(self, *, staged: bool = False) -> None:
+        vm, snap = self._vm, self._vm.snapshot
+        if not vm.can_stash:
+            return
+        scope = "Staged changes only" if staged else "All changes including untracked files"
+        message, ok = QInputDialog.getText(
+            self, "Stash changes", f"{scope} on {vm.tab.target.label}\nStash message",
+            text="WIP staged" if staged else "WIP",
+        )
+        if ok and vm.snapshot is snap and vm.can_stash:
+            (vm.stash_push_staged if staged else vm.stash_push)(message)
+
+    def _add_stash_actions(self, menu: QMenu, stash: StashInfo) -> None:
+        for action in ("Apply", "Pop", "Drop"):
+            menu.addAction(
+                f"{action} stash@{{{stash.index}}}…",
+                lambda checked=False, a=action: self.run_stash_action(a, stash),
+            )
+
+    def run_stash_action(self, action: str, stash: StashInfo) -> None:
+        vm = self._vm
+        if not vm.can_write or stash not in vm.snapshot.manager.stash_list:
+            return
+        method, question = {
+            "Apply": (vm.stash_apply, "Apply these changes and keep the stash?"),
+            "Pop": (vm.stash_pop, "Apply these changes and remove the stash on success?"),
+            "Drop": (vm.stash_drop, "Remove this stash without applying it?"),
+        }[action]
+        label = f"stash@{{{stash.index}}} · {stash.sha[:12]}\n{stash.message}"
+        if self._confirm(f"{action} stash", f"{question}\n\n{label}"):
+            method(stash.index)
+
+    def _graph_stash_menu(self, sha: str, position) -> None:
+        if not self._vm.can_write:
+            return
+        menu = QMenu(self)
+        if sha == "WIP":
+            self._add_stash_choices(menu)
+        elif stash := self._vm.stash_for_sha(sha):
+            self._add_stash_actions(menu, stash)
+        if not menu.isEmpty():
+            menu.exec(position)
+        menu.deleteLater()
+
+    def _selected_files(self) -> list[str]:
+        return [data[0] for item in self._files.selectedItems() if (data := item.data(0, _DATA))]
+
+    def _update_stash_files(self) -> None:
+        visible = self._vm.selected_stash is not None
+        self._apply_files.setVisible(visible)
+        if visible:
+            count = len(self._selected_files())
+            self._apply_files.setEnabled(self._vm.can_write and count > 0)
+            self._apply_files.setText(
+                f"Apply {count} stashed files…" if count > 1 else "Apply stashed file…",
+            )
+
+    def _apply_stash_files(self) -> None:
+        stash = self._vm.selected_stash
+        paths = self._selected_files()
+        if not stash or not paths or not self._vm.can_write:
+            return
+        names = "\n".join(paths[:10])
+        if len(paths) > 10:
+            names += f"\n… and {len(paths) - 10} more"
+        message = f"Restore and stage these files from stash@{{{stash.index}}}?\n\n{names}"
+        if self._confirm("Apply stashed files", message) and self._vm.selected_stash == stash:
+            self._vm.apply_stash_files(stash.sha, paths)
+
     def _ref_actions(self, pos) -> None:
         item = self._refs.itemAt(pos)
+        if item and item.data(0, _DATA + 3) is not None:
+            self._graph_stash_menu(item.data(0, _DATA), self._refs.viewport().mapToGlobal(pos))
+            return
         name = item.data(0, _DATA + 1) if item else None
         if not name or not self._vm.can_write:
             return
@@ -610,6 +722,9 @@ class RemoteRepositoryPanel(QWidget):
         if not self._vm.commit or not self._vm.can_write:
             return
         sha = self._vm.commit.sha
+        if stash := self._vm.selected_stash:
+            self._add_stash_actions(menu, stash)
+            return
         menu.addAction("Create branch here…", lambda: self._new_branch(sha))
         menu.addAction("Check out detached HEAD…", lambda: self._detach(sha))
         reset = menu.addMenu(f"Reset to {sha[:8]}")
@@ -676,6 +791,16 @@ class RemoteRepositoryPanel(QWidget):
         item = self._files.itemAt(pos)
         data = item.data(0, _DATA) if item else None
         vm, snap = self._vm, self._vm.snapshot
+        if data and vm.can_write and vm.selected_stash:
+            if not item.isSelected():
+                self._files.setCurrentItem(item)
+            menu = QMenu(self)
+            restore = menu.addAction(self._apply_files.text())
+            chosen = menu.exec(self._files.viewport().mapToGlobal(pos))
+            menu.deleteLater()
+            if chosen is restore and vm.snapshot is snap:
+                self._apply_stash_files()
+            return
         if not data or not vm.can_write or vm.commit or not self._stage.isEnabled():
             return
         path, staged = data
@@ -683,6 +808,8 @@ class RemoteRepositoryPanel(QWidget):
         stage = menu.addAction("Unstage file" if staged else "Stage file")
         edit = menu.addAction("Edit working file…")
         edit.setEnabled(vm.can_edit(path))
+        stash = menu.addAction("Stash this file…")
+        stash.setEnabled(vm.can_stash)
         ignore = menu.addAction("Ignore this path")
         stop = menu.addAction("Stop tracking ignored file…")
         repair = menu.addAction("Repair file status")
@@ -700,6 +827,10 @@ class RemoteRepositoryPanel(QWidget):
             vm.stage_files([path], staged=not staged)
         elif action is edit:
             vm.review_files("edit", [path])
+        elif action is stash and self._confirm(
+            "Stash file", f"Save staged and working changes to {path} in a new stash?",
+        ):
+            vm.stash_single_file(path)
         elif action is ignore:
             vm.ignore_file(path)
         elif action is stop and self._confirm("Stop tracking", f"Remove {path} from the index?"):

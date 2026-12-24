@@ -102,6 +102,12 @@ class RemoteRepositoryManager(RemoteFilesMixin):
         self._count: int | None = None
         self.write_verified = False
         self.defer_refresh = False
+        # One worker's completed Git operation, pinned before a later refresh.
+        # A new reader must never inherit another command's result.
+        self.history_result: tuple[str, str] | None = None
+        # Git writes no operation marker for a conflicted stash apply.
+        # Retain only the stages witnessed by the session that started it.
+        self.stash_conflict: tuple[str, tuple[str, str], frozenset[bytes]] | None = None
 
     def __enter__(self) -> RemoteRepositoryManager:
         return self
@@ -124,6 +130,7 @@ class RemoteRepositoryManager(RemoteFilesMixin):
         other._snapshot = self._snapshot
         other._commits = self._commits.copy()
         other._count = self._count
+        other.stash_conflict = self.stash_conflict
         return other
 
     @property
@@ -189,6 +196,10 @@ class RemoteRepositoryManager(RemoteFilesMixin):
             worktree.index_signature if worktree else (),
         )
         self._commits = {commit.sha: commit for commit in commits}
+        if self.stash_conflict and not any(
+            item.status == FileStatus.CONFLICTED for item in self.get_status()
+        ):
+            self.stash_conflict = None
         self._count = None
 
     def refresh(self) -> None:

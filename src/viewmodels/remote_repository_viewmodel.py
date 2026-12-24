@@ -11,9 +11,9 @@ from src.core.conflict_resolution import ConflictSnapshot
 from src.core.discard import DiscardScope
 from src.core.exceptions import GitError, MergeConflictError, RebaseConflictError
 from src.core.file_edit import TextFileSnapshot, decode_text_file
-from src.core.models import CommitInfo, FileChange, FileContent, FileStatus
+from src.core.models import CommitInfo, FileChange, FileContent, FileStatus, StashInfo
 from src.core.remote.clone import validate_remote_path
-from src.core.remote.conflicts import load_conflict, read_conflict_state
+from src.core.remote.conflicts import load_conflict, read_conflict_state, remember_stash_conflict
 from src.core.remote.file_operations import (
     FileSnapshot,
     ignore_pattern,
@@ -22,6 +22,7 @@ from src.core.remote.file_operations import (
 )
 from src.core.remote.mutation import verify_snapshot
 from src.core.remote.repository import RemoteRepositoryManager
+from src.core.remote.stash_files import stash_files
 from src.core.remote.transport import SshTransport
 from src.utils.config import load_author_signature, load_config, normalize_config
 from src.utils.latest_worker import LatestWorker
@@ -59,6 +60,7 @@ from src.viewmodels.remote_history_commands import (
 )
 from src.viewmodels.remote_index_commands import StageFilesCommand
 from src.viewmodels.remote_reset_command import ResetCommand
+from src.viewmodels.remote_stash_commands import RemoteStashCommand, StashCommand
 from src.viewmodels.repo_tabs_viewmodel import RepoTab
 
 
@@ -199,6 +201,7 @@ class RemoteRepositoryViewModel(QObject):
         self.tab: RepoTab | None = None
         self.snapshot: RemoteSnapshot | None = None
         self.commit: CommitInfo | None = None
+        self._stash_revisions: dict[str, str] = {}
         self.pending_sha: str | None = None
         self.groups: dict[str, list[FileChange]] = {}
         self.preview: RemotePreview | None = None
@@ -270,6 +273,7 @@ class RemoteRepositoryViewModel(QObject):
 
     def _read_history(self, limit: int, previous: RemoteRepositoryManager | None = None) -> None:
         tab, timeout, multiplex = self.tab, self._timeout, self._multiplex
+        stash_conflict = self.snapshot.manager.stash_conflict if self.snapshot else None
 
         def read() -> RemoteSnapshot:
             validate_remote_path(tab.path)
@@ -278,6 +282,7 @@ class RemoteRepositoryViewModel(QObject):
                     repo = previous.reader(transport)
                 else:
                     repo = RemoteRepositoryManager(transport, timeout=timeout)
+                    repo.stash_conflict = stash_conflict
                     repo.open()
                 return _snapshot(repo, limit)
 
@@ -299,6 +304,7 @@ class RemoteRepositoryViewModel(QObject):
 
     def show_workdir(self) -> None:
         self.pending_sha = None
+        self._stash_revisions.clear()
         self.close_preview()
         self.commit = None
         self.groups = self.snapshot.groups if self.snapshot else {}
@@ -318,16 +324,21 @@ class RemoteRepositoryViewModel(QObject):
         # list now so a click cannot replace this read with a preview of it.
         self.pending_sha = sha
         self.commit = None
+        self._stash_revisions.clear()
         self.groups = {}
         self._clear_preview()
         self.selection_changed.emit()
         tab, repo, multiplex = self.tab, self.snapshot.manager, self._multiplex
 
-        def read() -> tuple[CommitInfo, list[FileChange]]:
+        def read() -> tuple[CommitInfo, list[FileChange], dict[str, str]]:
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
                 reader = repo.reader(transport)
                 commit = reader.get_commit(sha)
-                return commit, reader.get_commit_changes(commit.sha)
+                if any(s.sha == commit.sha for s in reader.stash_list):
+                    saved = stash_files(reader, commit.sha)
+                    return (commit, [f.change for f in saved],
+                            {f.change.path: f.revision for f in saved})
+                return commit, reader.get_commit_changes(commit.sha), {}
 
         self._detail.submit(sha, read)
 
@@ -337,7 +348,7 @@ class RemoteRepositoryViewModel(QObject):
         if self.preview and (self.preview.path, self.preview.staged) != (path, staged):
             self._clear_preview()
         tab, repo, multiplex = self.tab, self.snapshot.manager, self._multiplex
-        sha = self.commit.sha if self.commit else None
+        sha = self._stash_revisions.get(path, self.commit.sha) if self.commit else None
 
         def read() -> RemotePreview:
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
@@ -359,7 +370,7 @@ class RemoteRepositoryViewModel(QObject):
             self.preview_changed.emit()
             return
         self.pending_sha = None
-        self.commit, changes = result
+        self.commit, changes, self._stash_revisions = result
         self.groups = {"Changed files": changes}
         self.selection_changed.emit()
 
@@ -426,8 +437,12 @@ class RemoteRepositoryViewModel(QObject):
                         current.undo()
                     else:
                         current.execute()
-                except (MergeConflictError, RebaseConflictError):
-                    if not isinstance(current, HistoryCommand) or action != "execute":
+                except (MergeConflictError, RebaseConflictError) as error:
+                    if action != "execute":
+                        raise
+                    if isinstance(current, StashCommand) and isinstance(error, MergeConflictError):
+                        remember_stash_conflict(repo, error)
+                    elif not isinstance(current, HistoryCommand):
                         raise
                     paused = True
                 repo.defer_refresh = False
@@ -447,8 +462,10 @@ class RemoteRepositoryViewModel(QObject):
                     )
                 # Do not keep the whole cached graph in every history entry.
                 state = dict(vars(current), _repo=RemoteRepositoryManager(transport))
-                record = (not isinstance(current, HistoryCommand) or action != "execute"
-                          or bool(current.remote_result))
+                record = not paused and (
+                    not isinstance(current, HistoryCommand) or action != "execute"
+                    or bool(current.remote_result)
+                )
                 return WriteResult(state, updated, warning, record)
 
         return write
@@ -475,14 +492,61 @@ class RemoteRepositoryViewModel(QObject):
         message = str(error) if isinstance(error, GitError) else "Cannot update SSH repository."
         self.error_occurred.emit(f"{message} Refresh before retrying.")
 
-    def _request(self, command_type, *args, **kwargs) -> None:
+    def _request(self, command_type, *args, **kwargs) -> bool:
         if not self.can_write:
             self.error_occurred.emit("Wait for the current operation or refresh first.")
-            return
+            return False
         try:
             self.command_requested.emit(command_type(self.snapshot.manager, *args, **kwargs))
         except GitError as exc:
             self.error_occurred.emit(str(exc))
+            return False
+        return self.writing
+
+    def stash_for_sha(self, sha: str) -> StashInfo | None:
+        if not self.snapshot:
+            return None
+        return next((s for s in self.snapshot.manager.stash_list if s.sha == sha), None)
+
+    @property
+    def selected_stash(self) -> StashInfo | None:
+        return self.stash_for_sha(self.commit.sha) if self.commit else None
+
+    @property
+    def can_stash(self) -> bool:
+        return bool(self.can_write and self.snapshot.head[0] and self.snapshot.groups)
+
+    def _stash(self, action: str, **kwargs) -> bool:
+        return self._request(
+            RemoteStashCommand, action, max_backup_bytes=self._backup_limit, **kwargs,
+        )
+
+    def stash_push(self, message: str = "WIP", *, include_untracked: bool = True) -> bool:
+        return self._stash("push", message=message, include_untracked=include_untracked)
+
+    def stash_push_staged(self, message: str = "WIP staged") -> bool:
+        return self._stash("staged", message=message)
+
+    def stash_single_file(self, path: str) -> bool:
+        return self._stash("single", paths=(path,))
+
+    def stash_apply(self, index: int = 0) -> bool:
+        return self._stash("apply", index=index)
+
+    def stash_pop(self, index: int = 0) -> bool:
+        return self._stash("pop", index=index)
+
+    def stash_drop(self, index: int = 0) -> bool:
+        return self._stash("drop", index=index)
+
+    def apply_stash_files(self, stash_sha: str, paths: list[str]) -> bool:
+        if not paths or not self.stash_for_sha(stash_sha):
+            self.error_occurred.emit("Select files in an existing stash.")
+            return False
+        return self._stash("files", expected_oid=stash_sha, paths=paths)
+
+    def apply_stash_file(self, stash_sha: str, path: str) -> bool:
+        return self.apply_stash_files(stash_sha, [path])
 
     def commit_changes(self, message: str) -> None:
         config = load_config(self._config_path) if self._config_path else self._config
@@ -793,7 +857,7 @@ class RemoteRepositoryViewModel(QObject):
 
     def abort_operation(self, operation: str) -> None:
         state = self.conflict_state()
-        if not state or state["operation"] != operation:
+        if not state or state["operation"] != operation or operation == "stash":
             self.error_occurred.emit("The operation changed. Refresh the checkout.")
             return
         self._resume("abort")

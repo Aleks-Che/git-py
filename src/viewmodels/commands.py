@@ -111,6 +111,7 @@ from src.viewmodels.patch_commands import (
 )
 from src.viewmodels.remote_clone_command import RemoteCloneCommand
 from src.viewmodels.remote_history_commands import HistoryCommand
+from src.viewmodels.remote_stash_commands import StashCommand
 from src.viewmodels.selection_commands import (
     DiscardSelectionCommand as DiscardSelectionCommand,
 )
@@ -301,6 +302,7 @@ class CommandProcessor(QObject):
         # must not consume the Redo stack.
         transient = command.is_noop and (
             self.sequence_active
+            or (isinstance(command, StashCommand) and command.is_remote)
             or isinstance(
                 command, InteractiveRebaseCommand | PatchSeriesCommand | BisectCommand
                 | PreparePullCommand | PullCommand | AbortRebaseCommand,
@@ -1693,7 +1695,7 @@ class PreparePullCommand(GitCommand):
         return f"fetch {self._targets.fetch}/{self._targets.upstream} for pull"
 
 
-class PullCommand(GitCommand):
+class PullCommand(HistoryCommand):
     """Integrate a reviewed tip, or fetch and integrate in a single API call.
 
     Redo restores the exact result, even if the server has since advanced.
@@ -1702,7 +1704,7 @@ class PullCommand(GitCommand):
 
     def __init__(
         self,
-        repo: RepositoryManager,
+        repo: _RefRepository,
         remote_name: str = "origin",
         refspec: str | None = None,
         callbacks: pygit2.RemoteCallbacks | None = None,
@@ -1725,6 +1727,11 @@ class PullCommand(GitCommand):
         self._merge_source: str | None = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            if self._preview is None:
+                raise GitError("Review the fetched upstream before pulling over SSH.")
+            self._execute_remote("apply_pull", self._preview, self.strategy)
+            return
         if self._new_head and self._previous_head:
             self._restore_head(self._previous_head, self._new_head, "redo the pull")
             return
@@ -1759,9 +1766,15 @@ class PullCommand(GitCommand):
     @property
     def tips(self) -> tuple[str | None, str | None]:
         """Selection can follow the checked-out branch across Pull, Undo and Redo."""
+        if self.is_remote and self.remote_origin:
+            tip = self.remote_result[0] if self.remote_result else None
+            return self.remote_origin.checkout[0], tip
         return self._previous_head, self._new_head
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote()
+            return
         if self._had_conflict_in_execute:
             if is_merge_in_progress(self._repo):
                 _ensure_head_at(
@@ -1921,7 +1934,7 @@ class StashAllCommand(GitCommand):
         return "Stash All"
 
 
-class StashPushCommand(GitCommand):
+class StashPushCommand(StashCommand):
     """Push the current worktree changes onto the stash list.
 
     The pushed OID is retained so :meth:`undo` can remove that exact
@@ -1930,7 +1943,7 @@ class StashPushCommand(GitCommand):
 
     def __init__(
         self,
-        repo: RepositoryManager,
+        repo: _RefRepository,
         message: str = "WIP",
         include_untracked: bool = True,
     ) -> None:
@@ -1940,6 +1953,11 @@ class StashPushCommand(GitCommand):
         self._stash_oid_at_saved: str | None = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote_stash(
+                "push", message=self._message, include_untracked=self._include_untracked,
+            )
+            return
         self._stash_oid_at_saved = stash_push(
             self._repo,
             self._message,
@@ -1947,6 +1965,9 @@ class StashPushCommand(GitCommand):
         )
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote_stash()
+            return
         if self._stash_oid_at_saved is None:
             return
         pushed_oid = self._stash_oid_at_saved
@@ -1975,16 +1996,23 @@ class StashPushCommand(GitCommand):
         return f"stash push: {label}"
 
 
-class StashPopCommand(GitCommand):
+def _selected_stash(repo: _RefRepository, index: int) -> str | None:
+    if isinstance(repo, RemoteRepositoryManager):
+        return next((item.sha for item in repo.stash_list if item.index == index), "")
+    return None
+
+
+class StashPopCommand(StashCommand):
     """Apply the stash at ``index`` and remove it from the list.
 
     :meth:`undo` restores the pre-pop worktree/index snapshot first,
     then recreates the dropped stash entry via ``git stash store``.
     """
 
-    def __init__(self, repo: RepositoryManager, index: int = 0) -> None:
+    def __init__(self, repo: _RefRepository, index: int = 0) -> None:
         self._repo = repo
         self._index = index
+        self._expected_stash_oid = _selected_stash(repo, index)
         self._popped_oid: str | None = None
         self._captured_message: str | None = None
         self._applied_path_contents: dict[str, bytes] | None = None
@@ -1993,6 +2021,11 @@ class StashPopCommand(GitCommand):
         self._pop_completed = False
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote_stash(
+                "pop", index=self._index, expected_oid=self._expected_stash_oid,
+            )
+            return
         # Snapshot the OID, message, worktree, and index before pop removes
         # the stash entry and applies it.
         self._pop_completed = False
@@ -2023,6 +2056,9 @@ class StashPopCommand(GitCommand):
         self._pop_completed = True
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote_stash()
+            return
         if (
             not self._pop_completed
             or self._popped_oid is None
@@ -2052,7 +2088,7 @@ class StashPopCommand(GitCommand):
         return f"stash pop @{{{self._index}}}"
 
 
-class StashApplyCommand(GitCommand):
+class StashApplyCommand(StashCommand):
     """Apply the stash at ``index`` without removing it from the list.
 
     Only paths represented by the stash are snapshotted. Undo can
@@ -2060,15 +2096,21 @@ class StashApplyCommand(GitCommand):
     discarding unrelated dirty or untracked files.
     """
 
-    def __init__(self, repo: RepositoryManager, index: int = 0) -> None:
+    def __init__(self, repo: _RefRepository, index: int = 0) -> None:
         self._repo = repo
         self._index = index
+        self._expected_stash_oid = _selected_stash(repo, index)
         self._applied_path_contents: dict[str, bytes] | None = None
         self._applied_missing_paths: set[str] = set()
         self._applied_index_diff: dict[str, str] | None = None
         self._apply_completed = False
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote_stash(
+                "apply", index=self._index, expected_oid=self._expected_stash_oid,
+            )
+            return
         self._apply_completed = False
         if stash_oid_at(self._repo, self._index) is None:
             stash_apply(self._repo, self._index)
@@ -2082,6 +2124,9 @@ class StashApplyCommand(GitCommand):
         self._apply_completed = True
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote_stash()
+            return
         if (
             not self._apply_completed
             or self._applied_path_contents is None
@@ -2104,7 +2149,7 @@ class StashApplyCommand(GitCommand):
         return f"stash apply @{{{self._index}}}"
 
 
-class StashDropCommand(GitCommand):
+class StashDropCommand(StashCommand):
     """Drop the stash at ``index``; undo by restoring the stash via ``git stash store``.
 
     The dropped commit object survives in the object database (only
@@ -2115,13 +2160,19 @@ class StashDropCommand(GitCommand):
     user message.
     """
 
-    def __init__(self, repo: RepositoryManager, index: int = 0) -> None:
+    def __init__(self, repo: _RefRepository, index: int = 0) -> None:
         self._repo = repo
         self._index = index
+        self._expected_stash_oid = _selected_stash(repo, index)
         self._captured_oid: str | None = None
         self._captured_message: str | None = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote_stash(
+                "drop", index=self._index, expected_oid=self._expected_stash_oid,
+            )
+            return
         self._captured_oid = stash_oid_at(self._repo, self._index)
         if self._captured_oid is not None:
             try:
@@ -2138,6 +2189,9 @@ class StashDropCommand(GitCommand):
         stash_drop(self._repo, self._index)
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote_stash()
+            return
         if self._captured_oid is None:
             return
         if not self._captured_message:
@@ -2152,7 +2206,7 @@ class StashDropCommand(GitCommand):
         return f"stash drop @{{{self._index}}}"
 
 
-class StashPushStagedCommand(GitCommand):
+class StashPushStagedCommand(StashCommand):
     """Stash only the staged (index) changes via :func:`src.core.operations.stash_push_staged`.
 
     The undo path pops the stash we just pushed (the staged files
@@ -2160,15 +2214,21 @@ class StashPushStagedCommand(GitCommand):
     :class:`StashPushCommand`'s undo strategy.
     """
 
-    def __init__(self, repo: RepositoryManager, message: str = "WIP staged") -> None:
+    def __init__(self, repo: _RefRepository, message: str = "WIP staged") -> None:
         self._repo = repo
         self._message = message
         self._pushed_oid: str | None = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote_stash("staged", message=self._message)
+            return
         self._pushed_oid = stash_push_staged(self._repo, self._message)
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote_stash()
+            return
         if self._pushed_oid is None:
             return
         try:
@@ -2228,15 +2288,18 @@ class DiscardFileCommand(GitCommand):
         return f"discard {len(self._paths)} files"
 
 
-class StashSingleFileCommand(GitCommand):
+class StashSingleFileCommand(StashCommand):
     """Stash changes for a single file; undo via :func:`stash_pop`."""
 
-    def __init__(self, repo: RepositoryManager, path: str) -> None:
+    def __init__(self, repo: _RefRepository, path: str) -> None:
         self._repo = repo
         self._path = path
         self._pushed_oid: str | None = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote_stash("single", paths=(self._path,))
+            return
         self._pushed_oid = stash_push(
             self._repo,
             message=f"WIP: {self._path}",
@@ -2244,6 +2307,9 @@ class StashSingleFileCommand(GitCommand):
         )
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote_stash()
+            return
         if self._pushed_oid is None:
             return
         try:

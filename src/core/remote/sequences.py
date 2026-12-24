@@ -76,6 +76,27 @@ def _head(repo: RemoteRepositoryManager) -> str:
     return _oid(repo._git(["rev-parse", "--verify", "HEAD"]).stdout)
 
 
+def _record_result(
+    repo: RemoteRepositoryManager, branch: str, *, possible: tuple[str, ...] = (),
+    parents: tuple[str, ...] = (),
+) -> str:
+    """Pin the completed step before a later UI refresh can observe a different commit."""
+    head, symbolic = repo._batch((
+        ("rev-list", "--parents", "-1", "HEAD", "--"),
+        ("symbolic-ref", "--quiet", "--no-recurse", "HEAD"),
+    ))
+    head.raise_for_status()
+    if symbolic.returncode != 1:
+        symbolic.raise_for_status()
+    row = tuple(_oid(value) for value in head.stdout.split())
+    if (not row or (possible and row[0] not in possible) or (parents and row[1:] != parents)
+            or (branch == "HEAD" and symbolic.returncode != 1)
+            or (branch != "HEAD" and symbolic.stdout.strip() != f"refs/heads/{branch}".encode())):
+        raise GitError("The branch changed during the operation. Check the result on the server.")
+    repo.history_result = row[0], branch
+    return row[0]
+
+
 def _failed(
     repo: RemoteRepositoryManager, result: CompletedRemoteCommand, operation: str,
     source: str, target: str, before: str,
@@ -231,14 +252,16 @@ def _message(text: str) -> bytes:
 
 def _commit(
     repo: RemoteRepositoryManager, options: list[str], data: bytes,
-    *, author: pygit2.Signature | None = None,
+    *, author: pygit2.Signature | None = None, merge_parent: str | None = None,
 ) -> str:
+    before, branch = repo.head_info()
     args = [*options, "commit", "--no-verify", "--cleanup=verbatim", "-F", "-"]
     if author:
         identity, seconds, zone = _identity(author).rsplit(" ", 2)
         args.extend([f"--author={identity}", f"--date=@{seconds} {zone}"])
     run(repo, args, stdin_bytes=data)
-    result = _head(repo)
+    parents = (before, merge_parent) if merge_parent else (before,)
+    result = _record_result(repo, branch, parents=parents)
     repo.refresh_after_write()
     return result
 
@@ -278,6 +301,7 @@ def merge_branch(
         _failed(repo, result, "merge", original, name, before)
     state = read_conflict_state(repo)
     if not state:
+        _record_result(repo, name, possible=(before, original))
         repo.refresh_after_write()
         return False
     if (state["unsupported"] or state["operation"] != "merge" or state["source_oid"] != original
@@ -292,10 +316,11 @@ def merge_branch(
             if not diff.returncode:
                 run(repo, ["merge", "--quit"])
                 _move_head(repo, previous.sha, "redo merge")
+                repo.history_result = previous.sha, name
                 return True
             if diff.returncode != 1:
                 diff.raise_for_status()
-    _commit(repo, options, data)
+    _commit(repo, options, data, merge_parent=original)
     return True
 
 
@@ -308,7 +333,7 @@ def complete_merge(
     if name != state["target_branch"] or repo.get_commit(source).sha != state["source_oid"]:
         raise GitError("The merge source or target changed. Refresh before continuing.")
     data = _message(message or f"Merge {source} into {name}")
-    return _commit(repo, _resume_options(repo, state), data)
+    return _commit(repo, _resume_options(repo, state), data, merge_parent=state["source_oid"])
 
 
 def _check_replay_paths(repo: RemoteRepositoryManager, base: str, tip: str) -> None:
@@ -339,6 +364,7 @@ def rebase_branch(
     result = run(repo, [*args, original], check=False)
     if result.returncode:
         _failed(repo, result, "rebase", base, branch, head)
+    _record_result(repo, branch)
     repo.refresh_after_write()
 
 
@@ -354,6 +380,7 @@ def complete_rebase_continue(
                     state["target_oid"])
         except RebaseConflictError:
             return RebaseContinueResult.CONFLICTS_REMAIN
+    _record_result(repo, state["target_branch"])
     repo.refresh_after_write()
     return RebaseContinueResult.COMPLETED
 
@@ -370,13 +397,16 @@ def _has_staged_changes(repo: RemoteRepositoryManager) -> bool:
 def _finish_pick(
     repo: RemoteRepositoryManager, operation: str, options: list[str], create_commit: bool,
 ) -> CommitInfo:
+    before, branch = repo.head_info()
     if create_commit and _has_staged_changes(repo):
         run(repo, [*options, operation, "--continue"])
+        oid = _record_result(repo, branch, parents=(before,))
     else:
         # --quit keeps the resolved index. Choosing our side everywhere can
         # also leave a completely empty pick with nothing to commit.
         run(repo, [*options, operation, "--quit"])
-    result = repo.get_commit(_head(repo))
+        oid = _record_result(repo, branch, possible=(before,))
+    result = repo.get_commit(oid)
     repo.refresh_after_write()
     return result
 
@@ -396,7 +426,7 @@ def cherry_pick(
         _failed(repo, result, "cherry-pick", source.sha, branch, head)
     if not create_commit:
         return _finish_pick(repo, "cherry-pick", options, False)
-    commit = repo.get_commit(_head(repo))
+    commit = repo.get_commit(_record_result(repo, branch, parents=(head,)))
     repo.refresh_after_write()
     return commit
 

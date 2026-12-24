@@ -90,9 +90,9 @@ class FileSnapshot:
         changes = tuple(c.reversed() for c in self.changes) if undo else self.changes
         expected = {c.path: c.index for c in changes}
         updates = {c.path: c.head for c in changes if c.index != c.head}
-        if self.operation == "discard":
+        if self.operation in ("discard", "stash"):
             if snapshot_index_entries(repo, self.paths) != expected:
-                raise GitError("The index changed since review. Refresh before discarding.")
+                raise GitError("The index changed since review. Refresh before continuing.")
         # Validate the entire selection before publishing even its first file.
         # A single replacement already compares bytes and mode on the server.
         if len(changes) > 1 or updates:

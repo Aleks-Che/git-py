@@ -108,6 +108,12 @@ def _size(raw: bytes) -> int:
     return size
 
 
+@dataclass(frozen=True)
+class StashFile:
+    change: FileChange
+    revision: str
+
+
 class RemoteFilesMixin:
     """The repository supplies an open transport and its usual revision resolver."""
 
@@ -141,8 +147,53 @@ class RemoteFilesMixin:
         args = [*self._commit_diff(sha), "-p", _context(context_lines), "--"]
         return _patch_text(self._git(args).stdout)
 
+    def get_stash_files(self, sha: str) -> list[StashFile]:
+        """Include saved working files, index-only changes and untracked replacements."""
+        if not any(item.sha == sha for item in self.stash_list):
+            raise GitError("The selected stash is no longer available. Refresh the repository.")
+        commit = self.get_commit(sha)
+        if len(commit.parents) not in (2, 3):
+            raise GitError("Expected a stash with a base and an index.")
+        base, index, *untracked = commit.parents
+        # A renamed path has two independent endpoints when restoring one file.
+        # An untracked file can reappear at a staged deletion (same path).
+        args = [*_DIFF, "--no-renames", "--name-status", "-z"]
+        commands = [
+            ["diff", *args, base, index, "--"],
+            ["diff", *args, base, sha, "--"],
+        ]
+        if untracked:
+            commands.append([
+                "diff-tree", "--root", "--no-commit-id", "-r", *args, untracked[0], "--",
+            ])
+        files = {}
+        for revision, result in zip([index, sha, *untracked], self._batch(commands), strict=True):
+            result.raise_for_status()
+            for change in _changes(result.stdout):
+                files[change.path] = StashFile(FileChange(change.path, change.status), revision)
+        return [files[path] for path in sorted(files)]
+
     def get_stash_diff_text(self, sha: str, context_lines: int = 3) -> str:
-        return self.get_commit_diff_text(sha, context_lines)
+        commit = self.get_commit(sha)
+        context = _context(context_lines)
+        commands = [[*self._commit_diff(commit.sha), "-p", context, "--"]]
+        if any(item.sha == commit.sha for item in self.stash_list):
+            # A file can be edited in the index but match HEAD on disk.
+            files = self.get_stash_files(commit.sha)
+            base, index = commit.parents[:2]
+            paths = [f.change.path for f in files if f.revision == index]
+            if paths:
+                commands.append([
+                    "--literal-pathspecs", "diff", *_DIFF, "--no-renames", "-p",
+                    context, base, index, "--", *paths,
+                ])
+        if len(commit.parents) == 3:
+            # The third parent is a separate root containing untracked files.
+            commands.append([*self._commit_diff(commit.parents[2]), "-p", context, "--"])
+        results = self._batch(commands)
+        for result in results:
+            result.raise_for_status()
+        return _patch_text(b"".join(result.stdout for result in results))
 
     def get_commit_file_diff_text(
         self, sha: str, path: str, context_lines: int = 3,

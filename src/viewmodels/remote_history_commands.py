@@ -9,6 +9,7 @@ from src.core.conflict_resolution import ConflictSnapshot
 from src.core.exceptions import GitError, MergeConflictError, RebaseConflictError
 from src.core.operations import RebaseContinueResult
 from src.core.remote import ref_operations
+from src.core.remote.history import check_history
 from src.core.remote.mutation import ensure_writable
 from src.core.remote.repository import RemoteRepositoryManager
 from src.viewmodels.git_command import GitCommand
@@ -55,12 +56,17 @@ class HistoryCommand(GitCommand):
         if not checkout[0] or not target[0]:
             raise GitError("An existing checkout and target commit are required.")
         auto = operation != "revert" and kwargs.get("create_commit", True)
+        source = ""
+        if operation in ("merge_branch", "rebase_branch"):
+            source = args[0]
+        elif operation == "apply_pull":
+            source = f"{args[0].remote}/{args[0].upstream}"
         self.remote_origin = HistoryOrigin(
             operation, checkout, target, auto, kwargs.get("author"),
-            args[0] if operation in ("merge_branch", "rebase_branch") else "",
-            kwargs.get("message"),
+            source, kwargs.get("message"),
         )
         self.remote_pause = None
+        repo.history_result = None
         try:
             getattr(self.operations, operation)(repo, *args, **kwargs)
         except (MergeConflictError, RebaseConflictError):
@@ -72,7 +78,7 @@ class HistoryCommand(GitCommand):
                     self.remote_pause = state["operation"], state["identity"]
                     self._had_conflict_in_execute = state["operation"] == "merge"
             raise
-        if not repo.defer_refresh:
+        if auto or not repo.defer_refresh:
             self.capture_remote_result()
 
     def capture_remote_result(self) -> None:
@@ -81,19 +87,23 @@ class HistoryCommand(GitCommand):
             return
         repo = self._repo
         origin = self.remote_origin
-        if repo.write_blocker or repo.head_info()[1] != origin.target[1]:
-            self.is_noop = True
-            return
-        self.remote_result = repo.head_info()
+        # A concurrent commit can already be visible in the post-operation
+        # snapshot. Only the pinned command result belongs in Undo history.
+        if not repo.history_result or repo.history_result[1] != origin.target[1]:
+            raise GitError("Cannot verify the completed SSH operation. Check the server.")
         if not origin.auto_commit:
+            if repo.write_blocker or repo.head_info() != origin.checkout:
+                self.is_noop = True
+                return
             self.remote_index = repo.index_signature
+        self.remote_result = repo.history_result
         self.is_noop = self.remote_result == origin.checkout and not self.remote_index
 
     def _undo_remote(self) -> None:
         if self.remote_pause:
             origin = self.remote_origin
             operation, identity = self.remote_pause
-            _abort(self._repo, self.operations, operation, identity)
+            _abort(self._repo, self.operations, operation, identity, origin)
             _return_to_checkout(self._repo, origin)
             self.remote_pause = None
             self._had_conflict_in_execute = False
@@ -119,35 +129,37 @@ class HistoryCommand(GitCommand):
             else:
                 self.remote_unstage.restore(repo, undo=True)
             return
-        if origin.checkout != origin.target:
-            if undo:
-                _check_checkout(repo, origin.checkout)
-            else:
-                ref_operations.restore_checkout(repo, origin.checkout, origin.target)
-                if repo.defer_refresh:
-                    repo.refresh()
         destination = origin.target if undo else end
+        switch = origin.checkout != origin.target
+        ref_only = origin.kind == "squash_commits"
+        check_history(
+            repo, end if undo else origin.checkout, destination[0],
+            other=(origin.checkout if undo else origin.target) if switch else None,
+            ref_only=ref_only,
+        )
+        if switch and not undo:
+            ref_operations.restore_checkout(repo, origin.checkout, origin.target)
+            if repo.defer_refresh:
+                repo.refresh()
+            if repo.head_info() != origin.target:
+                raise GitError("The merge target changed during checkout. Review its new tip.")
         if repo.head_info() != destination:
-            mode = "soft" if origin.kind == "squash_commits" else "hard"
+            mode = "soft" if ref_only else "hard"
             self.operations.reset(repo, destination[0], mode)
         if undo:
             _return_to_checkout(repo, origin)
 
 
-def _abort(repo, ops, operation: str, identity: tuple) -> None:
+def _abort(repo, ops, operation: str, identity: tuple, origin: HistoryOrigin) -> None:
     abort = {
         "merge": ops.abort_merge, "rebase": ops.abort_rebase,
         "cherry-pick": ops.abort_cherry_pick, "revert": ops.abort_revert,
     }.get(operation)
     if not abort:
         raise GitError("Unsupported Git operation.")
+    if origin.checkout != origin.target:
+        check_history(repo, origin.target, origin.target[0], other=origin.checkout, abort=True)
     abort(repo, expected_identity=identity)
-
-
-def _check_checkout(repo, checkout: _Head) -> None:
-    sha, branch = checkout
-    if branch != "HEAD" and ref_operations.branch_tip(repo, branch) != sha:
-        raise GitError("The original branch has changed. Cannot switch back.")
 
 
 def _return_to_checkout(repo, origin: HistoryOrigin) -> None:
@@ -189,6 +201,7 @@ class RemoteConflictCommand(HistoryCommand):
             return
         repo = self._repo
         ops = self.operations
+        repo.history_result = None
         repo.refresh()
         state = ops.read_conflict_state(repo)
         if not state or state["identity"] != self._expected:
@@ -200,9 +213,7 @@ class RemoteConflictCommand(HistoryCommand):
         op = self._operation
         origin = self.remote_origin
         if self._action == "abort":
-            if origin.checkout != origin.target:
-                _check_checkout(repo, origin.checkout)
-            _abort(repo, ops, op, self._expected)
+            _abort(repo, ops, op, self._expected, origin)
             _return_to_checkout(repo, origin)
             return
         if self._action == "resolve":
@@ -218,6 +229,9 @@ class RemoteConflictCommand(HistoryCommand):
                 return
         elif state["conflicting_paths"]:
             self.warning = "Resolve all conflicting files before continuing."
+            return
+        if op == "stash":
+            # The stash stays available. There is no final commit or Undo entry.
             return
         source = state["source_oid"]
         if op == "merge":
@@ -236,7 +250,7 @@ class RemoteConflictCommand(HistoryCommand):
                 repo, source, author=origin.author, create_commit=origin.auto_commit, **guard,
             )
         self.finished = True
-        if not repo.defer_refresh:
+        if origin.auto_commit or not repo.defer_refresh:
             self.capture_remote_result()
 
     def undo(self) -> None:
