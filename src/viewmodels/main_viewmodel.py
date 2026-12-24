@@ -36,8 +36,9 @@ import functools
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pygit2
 from PySide6.QtCore import QAbstractEventDispatcher, QObject, QThreadPool, QTimer, Signal, Slot
@@ -62,6 +63,7 @@ from src.core.patch_series import SeriesPlan
 from src.core.rebase_plan import RebasePlan
 from src.core.remote_targets import RemoteTargets, remote_targets
 from src.core.repository import RepositoryManager
+from src.core.reviewed_stash import StashReview, review_stash
 from src.core.worktree_operations import common_worktree_lock
 from src.core.worktree_status import (
     read_branch_worktrees,
@@ -84,15 +86,20 @@ from src.viewmodels.bisect_commands import BisectCommand
 from src.viewmodels.bisect_viewmodel import BisectViewModel
 from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.commands import (
+    AbortRebaseCommand,
     AmendCommitCommand,
     ApplyPatchCommand,
     CommandProcessor,
     CommitCommand,
+    ContinueRebaseCommand,
     DiscardSelectionCommand,
     GitCommand,
     InteractiveRebaseCommand,
     PatchSeriesCommand,
+    PreparePullCommand,
+    PullCommand,
     StageSelectionCommand,
+    StashAllCommand,
     UnstageSelectionCommand,
 )
 from src.viewmodels.commit_hooks_viewmodel import CommitHooksViewModel
@@ -110,6 +117,9 @@ from src.viewmodels.submodule_commands import SubmoduleCommand
 from src.viewmodels.submodule_viewmodel import SubmoduleViewModel
 from src.viewmodels.worktree_commands import WorktreeCommand
 from src.viewmodels.worktree_viewmodel import WorktreeViewModel
+
+if TYPE_CHECKING:
+    from src.core.operations import PullPreview
 
 _ReviewedCommand = (
     InteractiveRebaseCommand | ApplyPatchCommand | PatchSeriesCommand
@@ -193,6 +203,9 @@ class DiscardRequest:
     staged: tuple[str, ...]
     untracked: tuple[str, ...]
     scope: DiscardScope
+    # Changes outside the selection invalidate Stash All only.
+    stash: StashReview | None = field(default=None, compare=False)
+    stash_error: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -220,6 +233,7 @@ class MainViewModel(QObject):
     selection_changed = Signal(object)  # str | None — currently selected SHA, or WIP_SHA, or None
     open_worktree_requested = Signal(str)  # worktree path to open in a repository tab
     publication_requested = Signal(object)  # PublicationRequest
+    pull_preview_ready = Signal(object)  # PullPreview
     branch_published = Signal(str)
     # Commit-detail loading (right panel). The payload is the requested
     # SHA, the ``CommitInfo`` (or ``None`` when unknown) and the list of
@@ -296,6 +310,9 @@ class MainViewModel(QObject):
         # Removed in :meth:`_on_async_finished`.
         self._active_workers: set[object] = set()
         self._mutation_worker: AsyncWorker | None = None
+        self._pending_pull: PullPreview | None = None
+        self.checkout_activity = ""
+        self.active_remote_operation: str | None = None
         self._history_busy = False
         self._repo_load_worker: AsyncWorker | None = None
         self._continue_after_repo_load: Callable[[], None] | None = None
@@ -588,6 +605,7 @@ class MainViewModel(QObject):
             return
 
         self._async_generation += 1
+        self._pending_pull = None
         self.diff_preferences.set_wip_filtered(False)
         self._continue_after_repo_load = None
         self.stop_worktree_refresh()
@@ -1293,7 +1311,9 @@ class MainViewModel(QObject):
         """
         if self._repo_manager is None or not self._repo_manager.is_open:
             return
-        if self._is_busy:
+        # A modal Pull review can regain focus after a pending activation
+        # refresh. Do not start a competing worker just before confirmation.
+        if self._is_busy or self._pending_pull is not None:
             self._refresh_pending = True
             return
         self._log("refresh", "Refreshing repository state from disk")
@@ -1386,7 +1406,7 @@ class MainViewModel(QObject):
                 worker_manager.close()
 
         def apply(result):
-            if revision != self._worktree_refresh_revision:
+            if not isValid(self) or revision != self._worktree_refresh_revision:
                 return
             self._worktree_refresh_error = ""
             snapshot, changes, staged, rows, graph_error, conflict_state, bisect_session = result
@@ -1410,7 +1430,7 @@ class MainViewModel(QObject):
                     panel.recompute_selected_diff()
 
         def fail(error):
-            if revision != self._worktree_refresh_revision:
+            if not isValid(self) or revision != self._worktree_refresh_revision:
                 return
             message = f"Working-tree refresh failed: {error}"
             if message != self._worktree_refresh_error:
@@ -1418,6 +1438,8 @@ class MainViewModel(QObject):
                 self.error_occurred.emit(message)
 
         def finish():
+            if not isValid(self):
+                return
             self._worktree_refresh_worker = None
             # Leave a full idle interval after a slow scan instead of polling
             # continuously whenever its duration exceeds the timer interval.
@@ -1725,11 +1747,21 @@ class MainViewModel(QObject):
             self.error_occurred.emit("No matching changes. Select untracked files explicitly.")
             return None
         ordered = tuple(sorted(scope))
+        stash = None
+        stash_error = ""
+        try:
+            stash = review_stash(
+                manager, head, branch or "HEAD",
+                tuple((p, panel.status_flags(p)) for p in sorted(dirty)),
+            )
+        except GitError as exc:
+            stash_error = str(exc)
         return DiscardRequest(
             self._async_generation, manager.path or "", branch or "HEAD", head,
             paths is None, ordered, tuple(sorted(scope & staged)),
             tuple(sorted(scope & untracked)),
             DiscardScope(branch or "HEAD", tuple((p, panel.status_flags(p)) for p in ordered)),
+            stash, stash_error,
         )
 
     def apply_discard(self, request: DiscardRequest) -> None:
@@ -1743,6 +1775,30 @@ class MainViewModel(QObject):
             )
         elif current is not None:
             self.error_occurred.emit("The discard scope changed. Review the files again.")
+
+    def stash_all(self, request: DiscardRequest) -> None:
+        """Stash the entire reviewed WIP instead of discarding the selected group."""
+        if self._async_generation != request.generation:
+            return
+        current = self.prepare_discard(None if request.all_tracked else list(request.paths))
+        if current is None:
+            return
+        if current != request or request.stash is None or request.stash != current.stash:
+            self.error_occurred.emit(
+                current.stash_error or "The working files, index or branch changed. Review again."
+            )
+            return
+        command = StashAllCommand(self._repo_manager, request.stash)
+        self._invalidate_worktree_refresh()
+        if self._async_enabled:
+            self._run_async(command, self._refresh_all_views, log_tag="stash")
+            return
+        try:
+            self._command_processor.execute(command)
+        except GitError as exc:
+            self._report_stash_save_error(exc, "Stash All")
+            return
+        self._refresh_all_views()
 
     def discard_changes(self) -> None:
         """Discard the displayed tracked changes as one bounded, reversible operation."""
@@ -2774,19 +2830,22 @@ class MainViewModel(QObject):
 
     def _execute_pull_sync(
         self,
-        command: object,
+        command: PullCommand,
         remote_name: str,
         refspec: str | None,
     ) -> None:
         try:
-            self._command_processor.execute(command)  # type: ignore[arg-type]
+            self._command_processor.execute(command)
+        except RebaseConflictError as exc:
+            self._on_async_failed(command, exc, log_tag="pull")
+            return
         except MergeConflictError as exc:
             self._log("pull", "Pull produced merge conflicts", level="warn")
             self._set_conflict_state(
                 "merge",
                 conflicting_paths=exc.conflicting_paths,
                 source=(
-                    f"{remote_name}/{refspec}"
+                    f"{remote_name}/{refspec.removeprefix('refs/heads/')}"
                     if refspec
                     else f"{remote_name}/{self._current_branch_shorthand()}"
                 ),
@@ -2799,8 +2858,15 @@ class MainViewModel(QObject):
             self.error_occurred.emit(str(exc))
             self._log("pull", f"Pull failed: {exc}", level="error")
             return
-        self._refresh_all_views()
+        self._after_pull(command)
         self._log("pull", "Pull succeeded")
+
+    def _after_pull(self, command: PullCommand) -> None:
+        self._invalidate_worktree_refresh()
+        self._refresh_all_views()
+        before, after = command.tips
+        if before and after and self._selected_commit_sha == before:
+            self.set_selected_commit(after)
 
     def _execute_fetch_sync(self, command: object, silent: bool) -> None:
         try:
@@ -3511,23 +3577,21 @@ class MainViewModel(QObject):
             return
         if self._resume_interactive_rebase(abort=True):
             return
-        from src.core.operations import abort_rebase as core_abort_rebase
-
         self._log("rebase", "Aborting in-progress rebase")
-        try:
-            core_abort_rebase(self._repo_manager)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("rebase", f"Abort rebase failed: {exc}", level="error")
-            return
-        self._clear_conflict_state()
-        self._refresh_all_views()
-        self._log("rebase", "Rebase aborted")
+
+        def aborted() -> None:
+            self._clear_conflict_state()
+            self._refresh_all_views()
+            self._log("rebase", "Rebase aborted")
+
+        self._execute_wip_command(AbortRebaseCommand(self._repo_manager), aborted, "rebase")
 
     # ----- stash: push / pop / apply / drop -----------------------------
 
-    def _report_stash_save_error(self, error: GitError, action: str) -> None:
-        if isinstance(error, StashSaveError):
+    def _report_stash_save_error(
+        self, error: GitError, action: str, *, refresh: bool = False,
+    ) -> None:
+        if refresh or isinstance(error, StashSaveError):
             # A save can fail after creating a stash and removing some files.
             # Reject an older status worker before publishing the actual state.
             self._invalidate_worktree_refresh()
@@ -3766,6 +3830,19 @@ class MainViewModel(QObject):
             self._log("remote", str(exc), level="error")
             return RemoteTargets(push_error=str(exc))
 
+    def remote_commit_counts(self, targets: RemoteTargets) -> tuple[int | None, int | None]:
+        """Return incoming and outgoing counts only for a matching tracking ref."""
+        if not targets.branch or not targets.fetch or not targets.upstream:
+            return None, None
+        upstream = f"{targets.fetch}/{targets.upstream}"
+        head = self._branch_panel_view_model.current_branch()
+        if not head or head.name != targets.branch or head.upstream != upstream:
+            return None, None
+        # A fork can pull from upstream/main but push to origin/topic.
+        same_target = (targets.push_remote == targets.fetch
+                       and targets.push_branch == targets.upstream)
+        return head.behind, head.ahead if same_target else None
+
     @staticmethod
     def remote_action_labels(targets: RemoteTargets) -> dict[str, str]:
         push_label = "Push"
@@ -3794,7 +3871,7 @@ class MainViewModel(QObject):
             if not shown.upstream:
                 self.error_occurred.emit("Check out a branch with a configured upstream to pull.")
                 return
-            self.pull_changes(shown.fetch, f"refs/heads/{shown.upstream}")
+            self.request_pull(shown)
         elif action == "push":
             if shown.branch and not shown.upstream:
                 self.request_branch_publication()
@@ -3915,18 +3992,70 @@ class MainViewModel(QObject):
             return
         self._execute_push_sync(command)
 
+    @_guard_mutation
+    def request_pull(self, shown: RemoteTargets) -> None:
+        """Fetch the displayed source once before asking how to integrate it."""
+        manager = self._repo_manager
+        if not manager or not manager.is_open:
+            self.error_occurred.emit("No repository open.")
+            return
+        if manager.cli:
+            self.error_occurred.emit("Pull is unavailable for SHA-256 repositories.")
+            return
+        if self._pending_pull is not None:
+            self.error_occurred.emit("Finish reviewing the current pull first.")
+            return
+        if not shown.fetch or not shown.upstream:
+            self.error_occurred.emit("Check out a branch with a configured upstream to pull.")
+            return
+        command = PreparePullCommand(manager, shown, self._ssh_key_path())
+        self._log("pull", f"Fetching {shown.fetch}/{shown.upstream} for review")
+
+        def fetched() -> None:
+            # Fetch changes the graph and tracking refs even on Cancel.
+            self._refresh_all_views()
+            if manager is self._repo_manager and command.preview is not None:
+                self._pending_pull = command.preview
+                self.pull_preview_ready.emit(command.preview)
+
+        if self._async_enabled:
+            self._run_async(command, fetched, log_tag="pull")
+            return
+        try:
+            self._command_processor.execute(command)
+        except GitError as exc:
+            self.error_occurred.emit(str(exc))
+            self._log("pull", str(exc), level="error")
+            return
+        fetched()
+
+    def cancel_pull(self, preview: PullPreview) -> None:
+        if self._pending_pull is preview:
+            self._pending_pull = None
+            if self._refresh_pending:
+                QTimer.singleShot(0, self._retry_pending_refresh)
+
+    @_guard_mutation
+    def apply_pull(self, preview: PullPreview, strategy: str) -> None:
+        """Consume this review once. The worker verifies both tips and the checkout again."""
+        if preview is not self._pending_pull or self._repo_manager is None:
+            self.error_occurred.emit("Pull review expired. Review the current branch again.")
+            return
+        self._pending_pull = None
+        self._start_pull(
+            preview.remote, f"refs/heads/{preview.upstream}", strategy, preview=preview,
+        )
+        if not self._is_busy and self._refresh_pending:
+            QTimer.singleShot(0, self._retry_pending_refresh)
+
     def pull_changes(
         self,
         remote_name: str | None = None,
         refspec: str | None = None,
+        *,
+        strategy: str = "merge",
     ) -> None:
-        """Pull ``refspec`` from ``remote_name`` via :class:`PullCommand`.
-
-        Always routed through :class:`AsyncWorker` when
-        ``async_enabled`` is true. A conflict leaves the VM in the
-        conflict state and the command is not pushed onto the undo
-        stack.
-        """
+        """Programmatic Pull. Interactive callers use request_pull and apply_pull."""
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("pull", f"Pull from {remote_name!r} failed: no repository", level="error")
@@ -3934,8 +4063,12 @@ class MainViewModel(QObject):
         if self._is_busy:
             self.error_occurred.emit("Another operation is already in progress.")
             return
-        from src.viewmodels.commands import PullCommand
-
+        if self._pending_pull is not None:
+            self.error_occurred.emit("Finish reviewing the current pull first.")
+            return
+        if self._repo_manager.cli:
+            self.error_occurred.emit("Pull is unavailable for SHA-256 repositories.")
+            return
         if remote_name is None:
             target = self.remote_targets()
             if not target.fetch or not target.upstream:
@@ -3943,15 +4076,23 @@ class MainViewModel(QObject):
                 return
             remote_name = target.fetch
             refspec = refspec or f"refs/heads/{target.upstream}"
+        self._start_pull(remote_name, refspec, strategy)
+
+    def _start_pull(
+        self, remote_name: str, refspec: str | None, strategy: str,
+        *, preview: PullPreview | None = None,
+    ) -> None:
         spec = refspec or "HEAD"
-        self._log("pull", f"Pull from {remote_name}/{spec.removeprefix('refs/heads/')}")
+        source = f"{remote_name}/{spec.removeprefix('refs/heads/')}"
+        self._log("pull", f"Pull from {source} ({strategy})")
         command = PullCommand(
-            self._repo_manager, remote_name, refspec, ssh_key_path=self._ssh_key_path(),
+            self._repo_manager, remote_name, refspec, strategy=strategy, preview=preview,
+            ssh_key_path=None if preview else self._ssh_key_path(),
         )
         if self._async_enabled:
             self._run_async(
                 command,
-                on_success=lambda: self._refresh_all_views(),
+                on_success=lambda: self._after_pull(command),
                 log_tag="pull",
             )
             return
@@ -4167,7 +4308,8 @@ class MainViewModel(QObject):
         """
         if self._repo_manager is None or not self._repo_manager.is_open:
             return
-        if self._is_busy or self._command_processor.sequence_active:
+        if (self._is_busy or self._pending_pull is not None
+                or self._command_processor.sequence_active):
             return
         try:
             if self._repo_manager.get_raw_status():
@@ -4303,8 +4445,6 @@ class MainViewModel(QObject):
         if operation == "rebase":
             if self._resume_interactive_rebase():
                 return
-            from src.viewmodels.commands import ContinueRebaseCommand
-
             command = ContinueRebaseCommand(self._repo_manager)
 
             def continued() -> None:
@@ -4670,12 +4810,17 @@ class MainViewModel(QObject):
                         and not isinstance(command, WorktreeCommand | RecoverBranchCommand)):
                     manager.repo.index.read(force=True)
             except (OSError, pygit2.GitError) as read_error:
-                if not trusted_commit:
+                if isinstance(command, StashAllCommand):
+                    self.error_occurred.emit(
+                        f"Stash All completed. Cannot refresh index: {read_error}"
+                    )
+                elif not trusted_commit:
                     self._on_async_failed(command, read_error, silent_on_failure, log_tag=log_tag)
                     return
-                # The ref already moved. Do not retain an actionable draft
-                # or report a failed commit because a later refresh failed.
-                self.error_occurred.emit(f"Commit created. Cannot refresh index: {read_error}")
+                else:
+                    # The ref already moved. Do not retain an actionable draft
+                    # or report a failed commit because a later refresh failed.
+                    self.error_occurred.emit(f"Commit created. Cannot refresh index: {read_error}")
             if log_tag:
                 self._log(log_tag, "Operation succeeded")
             on_success()
@@ -4695,7 +4840,29 @@ class MainViewModel(QObject):
         self._active_workers.add(worker)
         worker.signals.lifespan_finished.connect(lambda: self._on_async_finished(worker))
         self._mutation_worker = worker
+        if history_action == "execute":
+            from src.viewmodels.commands import (
+                FetchCommand,
+                PublishBranchCommand,
+                PushCommand,
+            )
+
+            self.active_remote_operation = {
+                FetchCommand: "fetch", PullCommand: "pull", PreparePullCommand: "pull",
+                PushCommand: "push", PublishBranchCommand: "push",
+            }.get(type(command))
         self._is_busy = True
+        if isinstance(command, PreparePullCommand):
+            self.checkout_activity = "Fetching upstream to compare branches…"
+        elif isinstance(command, PullCommand):
+            self.checkout_activity = f"Pull ({command.strategy})…"
+        elif isinstance(command, AbortRebaseCommand | ContinueRebaseCommand):
+            self.checkout_activity = "Updating rebase…"
+        elif isinstance(command, StashAllCommand):
+            self.checkout_activity = (
+                "Restoring changes from stash…" if history_action == "undo"
+                else "Saving changes to stash…"
+            )
         if trusted_commit:
             self.commit_hooks.start(trusted_commit, amend=isinstance(command, AmendCommitCommand))
         self.busy_changed.emit(True)
@@ -4706,14 +4873,12 @@ class MainViewModel(QObject):
         """Return whether executing or undoing a command can block on Git."""
         from src.viewmodels.commands import (
             AbortRevertCommand,
-            ContinueRebaseCommand,
             DiscardFileCommand,
             DropCommitCommand,
             EditCommitMessageCommand,
             FetchAndCheckoutCommand,
             FetchCommand,
             MergeCommand,
-            PullCommand,
             PushCommand,
             RebaseCommand,
             RevertCommitCommand,
@@ -4728,7 +4893,7 @@ class MainViewModel(QObject):
             ContinueRebaseCommand | DropCommitCommand | EditCommitMessageCommand
             | FetchAndCheckoutCommand | FetchCommand | MergeCommand | PullCommand
             | PushCommand | RebaseCommand | RevertCommitCommand | AbortRevertCommand
-            | SquashCommitsCommand | StopTrackingCommand | DiscardFileCommand
+            | SquashCommitsCommand | StopTrackingCommand | DiscardFileCommand | StashAllCommand
             | AmendCommitCommand | StageSelectionCommand
             | UnstageSelectionCommand | DiscardSelectionCommand | WorktreeCommand
             | RecoverBranchCommand | InteractiveRebaseCommand
@@ -4760,13 +4925,16 @@ class MainViewModel(QObject):
             self._commit_panel_view_model.recompute_selected_diff()
         else:
             self._commit_panel_view_model.refresh_selected_diff()
-        if isinstance(command, AmendCommitCommand):
+        if isinstance(command, PullCommand):
+            targets = command.tips
+        elif isinstance(command, AmendCommitCommand):
             targets = (command.old_sha, command.new_sha)
         elif isinstance(command, CommitCommand) and command.hook_result:
             targets = (command.hook_result.previous_sha, command.hook_result.sha)
         else:
             return
-        if self._repo_manager is not None and self._selected_commit_sha in targets:
+        if (self._repo_manager is not None and self._selected_commit_sha
+                and self._selected_commit_sha in targets):
             self.set_selected_commit(self._repo_manager.head_info()[0])
 
     def _on_async_failed(
@@ -4787,6 +4955,10 @@ class MainViewModel(QObject):
         (R2.2) is both faster and race-free.
         """
         message = str(exc)
+        if isinstance(command, StashAllCommand) and isinstance(exc, GitError):
+            # A failed restore can also leave partial changes. Show the real state.
+            self._report_stash_save_error(exc, "Stash All", refresh=True)
+            return
         if isinstance(command, CommitCommand | AmendCommitCommand) and self.commit_hooks.active:
             self._commit_hook_failed(exc, log_tag)
             return
@@ -4929,6 +5101,8 @@ class MainViewModel(QObject):
         self._active_workers.discard(worker)
         if self._mutation_worker is worker:
             self._mutation_worker = None
+            self.active_remote_operation = None
+            self.checkout_activity = ""
         self._update_worker_busy()
 
     def _set_conflict_state(

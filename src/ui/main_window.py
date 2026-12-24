@@ -48,17 +48,15 @@ from dataclasses import replace
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
     QLabel,
-    QLineEdit,
     QMainWindow,
     QMessageBox,
     QProgressBar,
-    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QStatusBar,
@@ -87,7 +85,6 @@ from src.ui.dialogs.revision_compare_dialog import RevisionCompareDialog
 from src.ui.dialogs.settings_dialog import SettingsDialog
 from src.ui.dialogs.worktree_dialog import WorktreeDialog
 from src.ui.diff_preferences import bind_diff_preferences
-from src.ui.icons import toolbar_icon
 from src.ui.widgets.action_history_widget import ActionHistoryWidget
 from src.ui.widgets.commit_hooks_panel import CommitHooksPanel
 from src.ui.widgets.commit_panel import confirm_discard
@@ -97,6 +94,7 @@ from src.ui.widgets.diff_view_widget import (
     DiffViewMode,
     DiffViewWidget,
 )
+from src.ui.widgets.git_toolbar import GitToolbarPanel
 from src.ui.widgets.graph_panel import GraphTableWidget
 from src.ui.widgets.image_diff_widget import ImageDiffWidget
 from src.ui.widgets.left_panel import LeftPanel
@@ -121,7 +119,7 @@ from src.utils.config import (
 from src.utils.debug_mode import debug_print
 from src.utils.image_preview import ImageDiff, is_image_path
 from src.utils.settings_transfer import SETTINGS_KEYS
-from src.utils.theme import Theme, apply_theme, current_theme, theme_from_config, watch_theme
+from src.utils.theme import apply_theme, current_theme, theme_from_config, watch_theme
 from src.viewmodels.main_viewmodel import MainViewModel
 from src.viewmodels.repo_tabs_viewmodel import RepoTabViewModel
 from src.viewmodels.revision_compare_viewmodel import RevisionCompareViewModel
@@ -217,7 +215,7 @@ class MainWindow(QMainWindow):
         self._main_vm.repository_changed.connect(self._reset_search)
         self._set_action_shortcuts()
         self._build_toolbar()
-        watch_theme(self._refresh_icons)
+        watch_theme(self._git_toolbar.refresh_icons)
         self._build_central()
         self._default_graph_dividers = self._graph_table.divider_positions()
         self._build_status_bar()
@@ -498,6 +496,7 @@ class MainWindow(QMainWindow):
             lambda: self._main_vm.run_remote_action("push", self._action_push.data()),
         )
         self._main_vm.publication_requested.connect(self._open_publish_dialog)
+        self._main_vm.pull_preview_ready.connect(self._open_pull_dialog)
         self._main_vm.branch_published.connect(lambda text: self._status.showMessage(text, 9000))
         remote_menu.addAction(self._action_push)
 
@@ -631,100 +630,20 @@ class MainWindow(QMainWindow):
         ):
             action.setShortcut(QKeySequence(self._config["hotkeys"][key]))
 
-    def _refresh_icons(self, _theme: Theme) -> None:
-        for bar in (self._edit_toolbar, self._remote_toolbar, self._stash_toolbar):
-            for action in bar.actions():
-                self._apply_toolbar_icon(action, action.property("iconName"))
-        self._search_icon.setIcon(toolbar_icon("search"))
-
-    def _apply_toolbar_icon(self, action: QAction, icon_name: str) -> None:
-        """Give ``action`` a themed icon and a text + shortcut tooltip."""
-        action.setProperty("iconName", icon_name)
-        action.setIcon(toolbar_icon(icon_name))
-        text = action.text().replace("&", "")
-        shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
-        tip = f"{text} ({shortcut})" if shortcut else text
-        action.setToolTip(tip)
-        action.setStatusTip(tip)
-
     def _build_toolbar(self) -> None:
-        """Icon toolbars (Undo/Redo, Remote, Stash) + right-aligned search."""
-        icon_size = QSize(18, 18)
-
-        def icon_toolbar(title: str, object_name: str) -> QToolBar:
-            tb = QToolBar(title, self)
-            tb.setObjectName(object_name)
-            tb.setMovable(False)
-            tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
-            tb.setIconSize(icon_size)
-            self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
-            return tb
-
-        edit_toolbar = icon_toolbar("Edit", "edit-toolbar")
-        for action, name in ((self._action_undo, "undo"), (self._action_redo, "redo")):
-            self._apply_toolbar_icon(action, name)
-            edit_toolbar.addAction(action)
-        self._edit_toolbar = edit_toolbar
-
-        # Use the same actions as the Remote menu so the enabled
-        # state stays in sync (one source of truth).
-        toolbar = icon_toolbar("Remote", "remote-toolbar")
-        for action, name in (
-            (self._action_fetch, "fetch"),
-            (self._action_pull, "pull"),
-            (self._action_push, "push"),
-        ):
-            self._apply_toolbar_icon(action, name)
-            toolbar.addAction(action)
-        self._remote_toolbar = toolbar
-
-        # Stage 7: Stash toolbar with Push / Pop shortcuts.
-        stash_toolbar = icon_toolbar("Stash", "stash-toolbar")
-        for action, name in (
-            (self._action_stash_push, "stash_push"),
-            (self._action_stash_pop, "stash_pop"),
-        ):
-            self._apply_toolbar_icon(action, name)
-            stash_toolbar.addAction(action)
-        self._stash_toolbar = stash_toolbar
-
-        # Stage 7: commit search bar, pushed to the right edge of the
-        # row by an expanding spacer and kept at a fixed compact width
-        # instead of stretching across the whole window.
-        self._search_bar.setMaximumHeight(28)
-        self._search_bar.setObjectName("commitSearch")
-        self._search_bar.setFixedWidth(398)
-        self._search_icon = self._search_bar.addAction(
-            toolbar_icon("search"),
-            QLineEdit.ActionPosition.LeadingPosition,
-        )
-        search_toolbar = QToolBar("Search", self)
-        search_toolbar.setObjectName("search-toolbar")
-        search_toolbar.setMovable(False)
-        spacer = QWidget(search_toolbar)
-        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        search_toolbar.addWidget(spacer)
-        search_toolbar.addWidget(self._search_bar)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, search_toolbar)
-        self._search_toolbar = search_toolbar
-
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt override
-        super().resizeEvent(event)
-        if not hasattr(self, "_search_toolbar"):
-            return
-        # A QLineEdit inside QToolBar disappears into the overflow menu if
-        # it cannot fit. Keep Find, More and filter controls keyboard accessible.
-        icons = sum(toolbar.sizeHint().width() for toolbar in (
-            self._edit_toolbar, self._remote_toolbar, self._stash_toolbar,
-        ))
-        width = event.size().width()
-        search = self._search_toolbar
-        wrap = width < icons + 340
-        self._search_bar.setFixedWidth(min(398, max(260, width - (0 if wrap else icons) - 24)))
-        if wrap and not self.toolBarBreak(search):
-            self.insertToolBarBreak(search)
-        elif not wrap and self.toolBarBreak(search):
-            self.removeToolBarBreak(search)
+        """One dock row keeps the commands centred independently of search."""
+        bar = QToolBar("Git", self)
+        bar.setObjectName("git-toolbar")
+        bar.setMovable(False)
+        self._git_toolbar = GitToolbarPanel({
+            "undo": self._action_undo, "redo": self._action_redo,
+            "fetch": self._action_fetch, "pull": self._action_pull, "push": self._action_push,
+            "stash_push": self._action_stash_push, "stash_pop": self._action_stash_pop,
+        }, self._search_bar, bar)
+        self._remote_toolbar = self._git_toolbar.groups["Remote"]
+        self._search_icon = self._git_toolbar.search_icon
+        bar.addWidget(self._git_toolbar)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, bar)
 
     def _update_undo_redo_actions(self) -> None:
         if hasattr(self, "_diff_view") and self._diff_view.is_editing():
@@ -2382,7 +2301,8 @@ class MainWindow(QMainWindow):
 
     def _protect_checkout(self) -> bool:
         vm = self._main_vm
-        return (vm.commit_hooks.active or vm.worktrees.mutating or vm.reflog.mutating
+        return (bool(vm.checkout_activity) or vm.commit_hooks.active
+                or vm.worktrees.mutating or vm.reflog.mutating
                 or vm.interactive_rebase_mutating
                 or vm.patch_mutating or vm.bisect_mutating or vm.submodules.mutating)
 
@@ -2393,6 +2313,7 @@ class MainWindow(QMainWindow):
         re-enable close if a repo is open (R2.3 / R2.6 M13).
         """
         self._update_activity_indicators(busy)
+        self._git_toolbar.set_progress(self._main_vm.active_remote_operation if busy else None)
         protect = busy and self._protect_checkout()
         self._terminal.setDisabled(protect)
         self._repo_bar.setDisabled(protect)
@@ -2400,7 +2321,8 @@ class MainWindow(QMainWindow):
             self._conflict_panel.setDisabled(busy)
         if busy:
             hooks = self._main_vm.commit_hooks
-            self._status.showMessage(hooks.report.title if hooks.active else "Working…")
+            message = hooks.report.title if hooks.active else self._main_vm.checkout_activity
+            self._status.showMessage(message or "Working…")
         else:
             # Restore enabled state for undo/redo based on actual
             # command-processor state; close action is enabled only if
@@ -2659,12 +2581,12 @@ class MainWindow(QMainWindow):
             label = labels[key]
             action.setData(targets)
             action.setText("&" + label.replace("&", "&&"))
-            shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
-            tip = f"{label} ({shortcut})" if shortcut else label
-            action.setToolTip(tip)
-            action.setStatusTip(tip)
             action.setEnabled(repo_open and not busy and not paused
                               and (key != "pull" or manager.cli is None))
+        incoming, outgoing = self._main_vm.remote_commit_counts(targets)
+        self._git_toolbar.set_remote_state(
+            bool(targets.branch and not targets.upstream), incoming, outgoing,
+        )
         self._action_manage_remotes.setEnabled(repo_open and not busy and not paused)
         self._update_stash_actions()
 
@@ -2804,7 +2726,7 @@ class MainWindow(QMainWindow):
         unchanged = current_theme() == theme
         apply_theme(QApplication.instance(), theme)
         if unchanged:
-            self._refresh_icons(theme)
+            self._git_toolbar.refresh_icons(theme)
         self._diff_view.set_save_shortcut(QKeySequence(interface["hotkeys"]["save_file"]))
         if self._interactive_rebase_dialog is not None:
             self._interactive_rebase_dialog.set_shortcuts(interface["hotkeys"])
@@ -2815,6 +2737,18 @@ class MainWindow(QMainWindow):
             else DiffViewMode.CHANGES_ONLY,
         )
         self._update_repo_actions()
+
+    def _open_pull_dialog(self, preview) -> None:
+        from src.ui.dialogs.pull_dialog import PullDialog
+
+        dialog = PullDialog(preview, self)
+        self._main_vm.repository_changed.connect(dialog.reject)
+        try:
+            if dialog.exec() == PullDialog.DialogCode.Accepted:
+                self._main_vm.apply_pull(preview, dialog.strategy())
+        finally:
+            self._main_vm.cancel_pull(preview)
+            dialog.deleteLater()
 
     def _open_publish_dialog(self, request) -> None:
         from src.ui.dialogs.publish_branch_dialog import PublishBranchDialog

@@ -94,6 +94,14 @@ class BranchPanelViewModel(QObject):
         """``HEAD`` shorthand (``"main"`` on a branch, ``None`` if unborn)."""
         return self._current_branch_name
 
+    def current_branch(self) -> BranchInfo | None:
+        """Return the head from this repository's loaded reference snapshot."""
+        # A deferred tab switch invalidates tips before the new data arrives.
+        if not self._branch_tips or not self._current_branch_name:
+            return None
+        return next((b for b in self._local_branches
+                     if b.is_head and b.name == self._current_branch_name), None)
+
     def repository_manager(self) -> RepositoryManager | None:
         return self._repo
 

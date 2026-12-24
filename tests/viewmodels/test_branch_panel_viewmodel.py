@@ -70,6 +70,16 @@ def test_local_branches_populated(
     assert vm.remote_branches() == []
 
 
+def test_head_snapshot_is_unavailable_during_deferred_tab_load(qtbot, committed_repo):
+    vm = BranchPanelViewModel()
+    vm.set_repository(committed_repo)
+    assert vm.current_branch().name == "main"
+    vm.set_repository(committed_repo, refresh=False)
+    assert vm.current_branch() is None
+    vm.refresh()
+    assert vm.current_branch().name == "main"
+
+
 def test_local_branches_filters_out_remotes(
     qtbot, tmp_git_repo: Path,
 ) -> None:

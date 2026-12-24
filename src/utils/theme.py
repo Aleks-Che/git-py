@@ -88,6 +88,8 @@ class Theme:
     stage: ActionColors
     discard: ActionColors
     commit_bg: str
+    stash_text: str
+    stash_hover: str
     branch_colors: tuple[str, ...] = BRANCH_PALETTE
     graph_font_size: int = 0
     diff_font_size: int = 0
@@ -142,6 +144,7 @@ DARK_THEME = Theme(
     discard=ActionColors("#B43137", "#99262C", "#99262C", "#B43137", "#FFFFFF",
                          row_fills=("#E8685A", "#ED7A6E")),
     commit_bg="#19763B",
+    stash_text="#D9C4FF", stash_hover="#403558",
 )
 
 
@@ -174,6 +177,7 @@ LIGHT_THEME = Theme(
     stage=ActionColors("#C5F2D9", "#94E7B8", "#72DCA3", "#71C99A", "#105937"),
     discard=ActionColors("#FFD6D8", "#FFC0C3", "#FFB0B7", "#F39CA2", "#932733"),
     commit_bg="#A8EFC7",
+    stash_text="#6041A1", stash_hover="#EBE5FF",
     branch_colors=_LIGHT_LANES,
 )
 
@@ -413,6 +417,51 @@ QToolButton:disabled {{
     color: {text_disabled};
 }}
 
+QToolBar#git-toolbar {{
+    background: {bg_panel};
+    padding: 0;
+    spacing: 0;
+    border: none;
+    border-bottom: 1px solid {border};
+}}
+QToolBar[gitGroup="true"] {{
+    background: transparent;
+    padding: 0;
+    border: none;
+    spacing: 1px;
+}}
+QToolBar[gitGroup="true"] QToolButton {{
+    padding: 1px;
+    font-size: 12px;
+    font-weight: bold;
+    border-radius: 6px;
+}}
+QToolBar[gitGroup="true"] QToolButton:enabled:hover {{
+    background-color: {bg_hover};
+    border-color: {border};
+}}
+QToolButton[gitAction="fetch"]:enabled,
+QToolButton[gitAction="pull"]:enabled {{ color: {link}; }}
+QToolButton[gitAction="push"]:enabled {{ color: {success}; }}
+QToolBar#stash-toolbar QToolButton:enabled {{ color: {stash_text}; }}
+QToolBar#remote-toolbar QToolButton:enabled:hover {{ background-color: {bg_info}; }}
+QToolBar#remote-toolbar QToolButton[gitAction="push"]:enabled:hover {{
+    background-color: {bg_added};
+}}
+QToolBar#stash-toolbar QToolButton:enabled:hover {{ background-color: {stash_hover}; }}
+QToolBar[gitGroup="true"] QToolButton:enabled:focus {{ border-color: {border_focus}; }}
+QToolBar[gitGroup="true"] QToolButton:enabled:pressed {{ color: {text}; }}
+QFrame#git-group-divider {{ background: {border}; border: none; }}
+QLabel[gitCount] {{
+    font-size: 10px;
+    font-weight: bold;
+    border-radius: 6px;
+    background-color: {bg_info};
+    color: {link};
+}}
+QLabel[gitCount="push"] {{ background-color: {bg_added}; color: {success}; }}
+QLabel[gitCount]:disabled {{ background-color: {bg_elevated}; color: {text_disabled}; }}
+QLineEdit#commitSearch {{ border-radius: 6px; }}
 QLineEdit#commitSearch QToolButton {{
     padding: 2px 4px;
 }}

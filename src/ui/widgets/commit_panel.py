@@ -78,6 +78,10 @@ from src.viewmodels.main_viewmodel import MainViewModel
 _FILTERED_HINT = "Turn off Ignore spaces to stage, unstage or discard changes."
 
 
+def _file_count(count: int, qualifier: str = "") -> str:
+    return f"{count} {qualifier}{'file' if count == 1 else 'files'}"
+
+
 def confirm_discard(
     parent: QWidget, vm: MainViewModel, paths: list[str] | None = None,
 ) -> None:
@@ -90,26 +94,46 @@ def confirm_discard(
     if len(request.paths) > 8:
         preview += f"<br>… and {len(request.paths) - 8} more"
     extra = (
-        f"Remove the current contents of {len(request.untracked)} selected untracked file(s)."
+        f"Remove {_file_count(len(request.untracked), 'selected untracked ')}."
         if request.untracked else "Untracked files will be kept."
     )
-    answer = QMessageBox.question(
-        parent, title,
+    prompt = QMessageBox(
+        QMessageBox.Icon.Warning, title, "", QMessageBox.StandardButton.Cancel, parent,
+    )
+    prompt.setObjectName("discardChangesDialog")
+    prompt.setTextFormat(Qt.TextFormat.RichText)
+    prompt.setText(
         f"<b>{escape(request.repository)}</b><br>"
         f"{escape(request.branch)} · {request.head[:12]}<br><br>"
-        f"Discard changes to <b>{len(request.paths)}</b> file(s)?<br>{preview}<br><br>"
-        f"Restore the working files and index to HEAD ({len(request.staged)} staged). "
+        f"Discard changes to <b>{_file_count(len(request.paths))}</b>?<br>{preview}<br><br>"
+        f"Discard restores the working files and index to HEAD ({len(request.staged)} staged). "
         f"New staged files in this group will be removed. {extra}<br><br>"
         "Undo restores this group while its backup is in history and files are unchanged."
-        + (
-            "<br>For a persistent copy, choose No and use Stash Changes "
-            "(includes staged, unstaged and untracked files)."
-            if request.all_tracked else ""
-        ),
-        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-        QMessageBox.StandardButton.No,
     )
-    if answer == QMessageBox.StandardButton.Yes:
+    prompt.setInformativeText(
+        "<b>Stash All</b> saves and clears the entire WIP "
+        f"({_file_count(len(request.stash.status))}), "
+        "including staged, unstaged and untracked files outside the selection. "
+        "Ignored files stay in place."
+        if request.stash else f"<b>Stash All unavailable.</b> {escape(request.stash_error)}"
+    )
+    stash = prompt.addButton("Stash All", QMessageBox.ButtonRole.ActionRole)
+    stash.setObjectName("stashAllButton")
+    stash.setEnabled(request.stash is not None)
+    discard = QPushButton(
+        "Discard All Tracked" if request.all_tracked else "Discard Selected", prompt,
+    )
+    discard.setObjectName("discardChangesButton")
+    discard.setProperty("role", "danger")
+    prompt.addButton(discard, QMessageBox.ButtonRole.DestructiveRole)
+    prompt.setDefaultButton(QMessageBox.StandardButton.Cancel)
+    prompt.setEscapeButton(QMessageBox.StandardButton.Cancel)
+    prompt.exec()
+    clicked = prompt.clickedButton()
+    prompt.deleteLater()
+    if clicked is stash:
+        vm.stash_all(request)
+    elif clicked is discard:
         vm.apply_discard(request)
 
 

@@ -8,12 +8,9 @@ re-rendering (no SVG engine dependency).
 Each :func:`toolbar_icon` returns a :class:`QIcon` with three mode
 pixmaps so Qt picks the right colour automatically:
 
-* **Normal** — theme text colour (``#D4D4D4``).
-* **Disabled** — theme disabled text colour (``#6A6A6A``); Qt shows
-  it when the owning ``QAction`` is greyed out.
-* **Active** — theme hover accent (``#1F8AD2``); the default widget
-  style uses the Active pixmap on mouse-over, so buttons highlight
-  on hover without any extra stylesheet rules.
+* **Normal** — the action colour or the theme's text colour.
+* **Disabled** — the theme's disabled text colour.
+* **Active** — the action colour or the theme's hover accent.
 """
 from __future__ import annotations
 
@@ -73,11 +70,24 @@ def _draw_redo(p: QPainter) -> None:
     p.drawLine(tip, QPointF(8.5, 11.0))
 
 
+def _cloud(p: QPainter) -> None:
+    path = QPainterPath(QPointF(4, 11))
+    path.cubicTo(0.2, 11, 0.1, 5.8, 3.8, 5.6)
+    path.cubicTo(4.5, 0.5, 11.6, 0.5, 12.2, 6)
+    path.cubicTo(15.8, 6.1, 15.6, 10.9, 12.1, 11)
+    p.drawPath(path)
+
+
 def _draw_fetch(p: QPainter) -> None:
-    # Down arrow onto a detached baseline ("download").
-    p.drawLine(QPointF(8.0, 2.0), QPointF(8.0, 10.5))
-    _head_down(p, QPointF(8.0, 10.5))
-    p.drawLine(QPointF(2.5, 14.0), QPointF(13.5, 14.0))
+    _cloud(p)
+    p.drawLine(QPointF(8, 7), QPointF(8, 14))
+    _head_down(p, QPointF(8, 14), 2.3)
+
+
+def _draw_publish(p: QPainter) -> None:
+    _cloud(p)
+    p.drawLine(QPointF(8, 14), QPointF(8, 7))
+    _head_up(p, QPointF(8, 7), 2.3)
 
 
 def _draw_pull(p: QPainter) -> None:
@@ -92,20 +102,28 @@ def _draw_push(p: QPainter) -> None:
     _head_up(p, QPointF(8.0, 2.5))
 
 
-def _stash_box(p: QPainter) -> None:
-    p.drawRoundedRect(QRectF(2.5, 5.0, 11.0, 9.0), 1.4, 1.4)
-
-
 def _draw_stash_push(p: QPainter) -> None:
-    _stash_box(p)
-    p.drawLine(QPointF(8.0, 7.0), QPointF(8.0, 10.5))
-    _head_down(p, QPointF(8.0, 11.2), wing=1.8)
+    p.drawRoundedRect(QRectF(1.5, 2.5, 13, 3), 0.8, 0.8)
+    p.drawRoundedRect(QRectF(2.5, 5.5, 11, 8), 0.9, 0.9)
+    p.drawLine(QPointF(8, 7.6), QPointF(8, 11.4))
+    p.drawLine(QPointF(6.1, 9.5), QPointF(9.9, 9.5))
 
 
 def _draw_stash_pop(p: QPainter) -> None:
-    _stash_box(p)
-    p.drawLine(QPointF(8.0, 11.5), QPointF(8.0, 8.0))
-    _head_up(p, QPointF(8.0, 7.3), wing=1.8)
+    p.drawLine(QPointF(8, 8.5), QPointF(8, 1.5))
+    _head_up(p, QPointF(8, 1.5), 2.6)
+    _tray(p)
+    for x, dx in ((1.5, 3), (14.5, -3)):
+        path = QPainterPath(QPointF(x + dx, 7))
+        path.lineTo(x, 7)
+        path.lineTo(x, 9.5)
+        path.lineTo(x + dx, 9.5)
+        p.drawPath(path)
+
+
+def _draw_filters(p: QPainter) -> None:
+    for x, y in ((1.5, 4), (4, 8), (6.5, 12)):
+        p.drawLine(QPointF(x, y), QPointF(16 - x, y))
 
 
 def _draw_search(p: QPainter) -> None:
@@ -139,8 +157,11 @@ def _draw_sparkles(p: QPainter) -> None:
 
 def spinner_icon(angle: int) -> QIcon:
     """An animated progress arc on the same high-DPI grid as toolbar icons."""
-    return QIcon(_render(lambda p: p.drawArc(QRectF(3, 3, 10, 10), angle * 16, 270 * 16),
-                         current_theme().accent_hover))
+    pm = _render(lambda p: p.drawArc(QRectF(3, 3, 10, 10), angle * 16, 270 * 16),
+                 current_theme().accent_hover)
+    icon = QIcon(pm)
+    icon.addPixmap(pm, QIcon.Mode.Disabled)
+    return icon
 
 
 _DRAWERS: dict[str, DrawFn] = {
@@ -150,9 +171,11 @@ _DRAWERS: dict[str, DrawFn] = {
     "fetch": _draw_fetch,
     "pull": _draw_pull,
     "push": _draw_push,
+    "publish": _draw_publish,
     "stash_push": _draw_stash_push,
     "stash_pop": _draw_stash_pop,
     "search": _draw_search,
+    "filters": _draw_filters,
     "copy": _draw_copy,
 }
 
@@ -175,17 +198,19 @@ def _render(draw: DrawFn, color: str) -> QPixmap:
     return pm
 
 
-def toolbar_icon(name: str) -> QIcon:
+def toolbar_icon(name: str, *, color: str | None = None) -> QIcon:
     """Return the themed :class:`QIcon` for ``name`` (see ``_DRAWERS``)."""
     theme = current_theme()
-    key = (name, theme.text, theme.text_disabled, theme.accent_hover)
+    normal = color or theme.text
+    active = color or theme.accent_hover
+    key = (name, normal, theme.text_disabled, active)
     icon = _CACHE.get(key)
     if icon is None:
         draw = _DRAWERS[name]
         icon = QIcon()
-        icon.addPixmap(_render(draw, theme.text), QIcon.Mode.Normal, QIcon.State.Off)
+        icon.addPixmap(_render(draw, normal), QIcon.Mode.Normal, QIcon.State.Off)
         icon.addPixmap(_render(draw, theme.text_disabled), QIcon.Mode.Disabled, QIcon.State.Off)
-        icon.addPixmap(_render(draw, theme.accent_hover), QIcon.Mode.Active, QIcon.State.Off)
+        icon.addPixmap(_render(draw, active), QIcon.Mode.Active, QIcon.State.Off)
         _CACHE[key] = icon
     return icon
 

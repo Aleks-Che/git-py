@@ -1,9 +1,11 @@
 """Debounced commit search with inline status and result navigation."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QLineEdit, QToolButton
+
+from src.ui.icons import toolbar_icon
 
 
 class SearchBar(QLineEdit):
@@ -19,8 +21,7 @@ class SearchBar(QLineEdit):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._filtered = False
-        self.setPlaceholderText("Search commits (SHA, message, author)…")
+        self._filter_description = ""
         self.setToolTip("Search by SHA, message, author or email. Enter / Shift+Enter to navigate.")
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 4, 0)
@@ -32,6 +33,8 @@ class SearchBar(QLineEdit):
         self._next = self._button("↓", "Next (Enter)")
         self._more = self._button("More", "Search older commits")
         self._filters = self._button("Filters", "Search filters and presets")
+        self._filters.setIconSize(QSize(14, 14))
+        self._filters.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._clear = self._button("×", "Clear (Esc)")
         self._previous.clicked.connect(lambda: self.match_requested.emit(-1))
         self._next.clicked.connect(lambda: self.match_requested.emit(1))
@@ -50,7 +53,7 @@ class SearchBar(QLineEdit):
     def _on_text_changed(self, text: str) -> None:
         self.show_status()
         self._debounce.stop()
-        if text.strip() or self._filtered:
+        if text.strip() or self._filter_description:
             self._debounce.start()
 
     def _emit_search(self) -> None:
@@ -73,24 +76,47 @@ class SearchBar(QLineEdit):
         self.clear_requested.emit()
 
     def set_filters(self, description: str = "") -> None:
-        self._filtered = bool(description)
+        self._filter_description = description
         self._filters.setToolTip(
             f"Search filters and presets\n{description}" if description
             else "Search filters and presets",
         )
-        self.setPlaceholderText(description or "Search commits (SHA, message, author)…")
         self.show_status()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._update_placeholder()
+
+    def _update_placeholder(self) -> None:
+        hint = "Search commits (SHA, message, author)…"
+        # Leave room for the leading search icon and the inline controls.
+        available = self.width() - self.textMargins().right() - 38
+        if self.fontMetrics().horizontalAdvance(hint) > available:
+            hint = "Search commits…"
+        self.setPlaceholderText(self._filter_description or hint)
+
+    def refresh_icon(self) -> None:
+        self._filters.setIcon(toolbar_icon("filters"))
+        self._update_margins()
+
+    def _update_margins(self) -> None:
+        self.setTextMargins(0, 0, self.layout().sizeHint().width() + 6, 0)
+        self._update_placeholder()
 
     def show_status(self, text: str = "", *, matches: bool = False, more: bool = False) -> None:
         label = "≡" if matches and more else "Filters"
-        self._filters.setText(label + (" •" if self._filtered else ""))
+        self._filters.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextOnly if matches and more
+            else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self._filters.setText(label + (" •" if self._filter_description else ""))
         self._counter.setText(text)
         self._counter.setVisible(bool(text))
         self._previous.setVisible(matches)
         self._next.setVisible(matches)
         self._more.setVisible(more)
-        self._clear.setVisible(bool(self.text()) or self._filtered)
-        self.setTextMargins(0, 0, self.layout().sizeHint().width() + 6, 0)
+        self._clear.setVisible(bool(self.text() or self._filter_description))
+        self._update_margins()
 
     def show_position(
         self, current: int, total: int, *, scanned: int = 0, more: bool = False, limit: int = 0,
@@ -118,7 +144,7 @@ class SearchBar(QLineEdit):
                 self.match_requested.emit(-1 if backwards else 1)
             elif not self._more.isHidden():
                 self.more_requested.emit()
-            elif self.text().strip() or self._filtered:
+            elif self.text().strip() or self._filter_description:
                 self.cancel_pending()
                 self._emit_search()
         else:

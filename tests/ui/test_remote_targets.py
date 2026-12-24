@@ -22,10 +22,14 @@ def test_remote_actions_use_the_displayed_targets(qtbot, tmp_path, committed_rep
     vm.error_occurred.connect(errors.append)
     window.set_repository(committed_repo)
     calls = []
-    for key in ("fetch", "pull", "push"):
+    for key in ("fetch", "push"):
         monkeypatch.setattr(
             vm, f"{key}_changes", lambda *args, k=key: calls.append((k, *args)),
         )
+    monkeypatch.setattr(
+        vm, "request_pull",
+        lambda target: calls.append(("pull", target.fetch, f"refs/heads/{target.upstream}")),
+    )
     for action, text in (
         (window._action_fetch, "Fetch from mirror"),
         (window._action_pull, "Pull from mirror/team/topic"),

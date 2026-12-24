@@ -56,6 +56,14 @@ from src.core.exceptions import (
 )
 from src.core.file_diff import MAX_PATCH_CONTEXT, extract_file_patch
 from src.core.models import BranchAttribution, CommitInfo, RemoteInfo
+from src.core.pull_strategy import (
+    PullPreview,
+    _check_strategy,
+    apply_pull,
+    prepare_pull,
+    restore_pull,
+    resume_pull_rebase,
+)
 from src.core.repository import RepositoryManager, unwrap
 
 if TYPE_CHECKING:
@@ -1123,7 +1131,9 @@ def abort_rebase(repo: RepositoryManager | pygit2.Repository) -> None:
         if not is_rebase_in_progress(r):
             raise GitError("No rebase in progress.")
         _require_plain_rebase(r)
-        completed = _run_git_in_workdir(r, ["rebase", "--abort"])
+        completed = resume_pull_rebase(r, "--abort")
+        if completed is None:
+            completed = _run_git_in_workdir(r, ["rebase", "--abort"])
     if completed.returncode != 0:
         raise GitError(
             f"git rebase --abort failed: "
@@ -1230,13 +1240,12 @@ def complete_rebase_continue(
         _require_plain_rebase(r)
         if r.workdir is None:
             raise GitError("Cannot continue a rebase in a bare repository.")
-        env = {**os.environ, "GIT_EDITOR": "true"}
-        completed = _run_git_in_workdir(
-            r,
-            ["rebase", "--continue"],
-            timeout=300.0,
-            env=env,
-        )
+        completed = resume_pull_rebase(r, "--continue")
+        if completed is None:
+            completed = _run_git_in_workdir(
+                r, ["rebase", "--continue"], timeout=300.0,
+                env={**os.environ, "GIT_EDITOR": "true"},
+            )
     if completed.returncode != 0:
         if "conflict" in (completed.stderr + completed.stdout).lower():
             # Not an error per se: there are more commits to apply and
@@ -3239,54 +3248,18 @@ def pull(
     refspec: str | None = None,
     callbacks: pygit2.RemoteCallbacks | None = None,
     ssh_key_path: str | None = None,
+    *,
+    strategy: str = "merge",
 ) -> bool:
-    """Fetch + merge ``remote_name``/``refspec`` into the current branch.
-
-    Returns ``True`` for a real merge, ``False`` for up-to-date/fast-forward.
-    Raises :class:`GitError` when the current branch has no configured upstream.
-    """
-    from src.core.remote_targets import remote_targets
-
+    """Fetch once and apply the requested strategy. True only for a merge commit."""
+    _check_strategy(strategy)
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        raise GitError("Pull is unavailable for SHA-256. Use the repository terminal.")
     with unwrap(repo) as r:
         if r.head_is_unborn:
             return False
-        before = (r.head.name, r.head.target)
-    target = remote_targets(repo)
-    if not target.branch:
-        raise GitError("Check out a local branch before pulling.")
-    if not target.fetch or not target.upstream:
-        raise GitError(
-            f"No upstream branch configured for {target.branch}. Set upstream with git branch "
-            "--set-upstream-to or configure remote tracking."
-        )
-    source = f"refs/heads/{target.upstream}"
-    tracking = f"refs/remotes/{target.fetch}/{target.upstream}"
-    mapping = f"{source}:{tracking}"
-    if (
-        remote_name not in (None, target.fetch)
-        or refspec not in (None, source, target.upstream, mapping, "+" + mapping)
-    ):
-        raise GitError(f"Pull must fetch the configured upstream {target.fetch}/{target.upstream}.")
-    fetch(
-        repo, target.fetch, ["+" + mapping],
-        callbacks=callbacks, ssh_key_path=ssh_key_path,
-    )
-    with unwrap(repo) as r:
-        try:
-            if r.head_is_unborn or (r.head.name, r.head.target) != before:
-                raise GitError("HEAD changed while fetching. Pull stopped before merging.")
-            current = remote_targets(repo)
-            if current != target:
-                raise GitError("Upstream changed while fetching. Pull stopped before merging.")
-            # A missing server ref can leave a stale remote-tracking ref behind.
-            # Require the SHA from this exact fetch before merging it.
-            oid = str(r.lookup_reference(tracking).target)
-            fetched = (Path(r.path) / "FETCH_HEAD").read_bytes().splitlines()
-            if not fetched or fetched[0].split(b"\t")[0] != oid.encode("ascii"):
-                raise GitError(f"Fetch did not update {tracking}. Nothing was merged.")
-        except (pygit2.GitError, OSError, KeyError, ValueError) as exc:
-            raise GitError(f"Cannot verify the fetched branch {tracking}: {exc}") from exc
-    return merge_branch(repo, oid)
+    preview = prepare_pull(repo, remote_name, refspec, callbacks, ssh_key_path)
+    return apply_pull(repo, preview, strategy)
 
 
 # ----- tags ----------------------------------------------------------------
@@ -3478,6 +3451,7 @@ def apply_file_from_stash(
 
 __all__ = [
     "DEFAULT_PUSH_TIMEOUT_SECONDS",
+    "PullPreview",
     "RebaseContinueResult",
     "abort_merge",
     "branch_of_commit",
@@ -3486,6 +3460,7 @@ __all__ = [
     "add_remote",
     "add_to_gitignore",
     "apply_file_from_stash",
+    "apply_pull",
     "cherry_pick",
     "checkout_branch",
     "checkout_commit",
@@ -3505,6 +3480,7 @@ __all__ = [
     "list_remotes",
     "merge_branch",
     "merge_head_oid",
+    "prepare_pull",
     "pull",
     "push",
     "rebase_branch",
@@ -3514,6 +3490,7 @@ __all__ = [
     "revert",
     "revert_commit",
     "revert_head_oid",
+    "restore_pull",
     "restore_stash",
     "stash_apply",
     "stash_drop",

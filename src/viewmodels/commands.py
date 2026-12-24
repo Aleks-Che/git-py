@@ -38,11 +38,13 @@ from src.core.file_edit import TextFileSnapshot, replace_text_file
 from src.core.index_repair import repair_file_status
 from src.core.operations import (
     DEFAULT_PUSH_TIMEOUT_SECONDS,
+    PullPreview,
     abort_merge,
     abort_rebase,
     abort_revert,
     add_remote,
     add_to_gitignore,
+    apply_pull,
     checkout_branch,
     checkout_commit,
     cherry_pick,
@@ -63,6 +65,8 @@ from src.core.operations import (
     is_rebase_in_progress,
     list_remotes,
     merge_branch,
+    merge_head_oid,
+    prepare_pull,
     pull,
     push,
     rebase_branch,
@@ -70,6 +74,7 @@ from src.core.operations import (
     rename_branch,
     reset,
     restore_index_entry,
+    restore_pull,
     restore_stash,
     restore_stash_apply_state,
     revert,
@@ -86,7 +91,10 @@ from src.core.operations import (
     stash_push_staged,
     unstage_diff_line,
 )
+from src.core.pull_strategy import is_pull_rebase
+from src.core.remote_targets import RemoteTargets, remote_targets
 from src.core.repository import RepositoryManager
+from src.core.reviewed_stash import SavedWip, StashReview, save_reviewed_wip, undo_reviewed_wip
 from src.core.tracking import TrackingSnapshot, set_tracking, snapshot_tracking
 from src.viewmodels.amend_command import AmendCommitCommand as AmendCommitCommand
 from src.viewmodels.bisect_commands import (
@@ -286,11 +294,14 @@ class CommandProcessor(QObject):
         command._timestamp = time.time()
         if not command.is_noop:
             self._undo_stack.append(command)
-        # A pause, a partial resolution or Abort must not consume the Redo
-        # stack that existed before this interactive session.
+        # A pause, a partial resolution, Abort or reviewing a fetched tip
+        # must not consume the Redo stack.
         transient = command.is_noop and (
             self.sequence_active
-            or isinstance(command, InteractiveRebaseCommand | PatchSeriesCommand | BisectCommand)
+            or isinstance(
+                command, InteractiveRebaseCommand | PatchSeriesCommand | BisectCommand
+                | PreparePullCommand | PullCommand | AbortRebaseCommand,
+            )
         )
         if action == "execute" and not transient:
             self._redo_stack.clear()
@@ -1519,16 +1530,40 @@ class PushCommand(GitCommand):
         return f"push {self._remote_name}/{spec}"
 
 
+class PreparePullCommand(GitCommand):
+    """Fetch the displayed upstream once, leaving the local branch untouched."""
+
+    is_noop = True  # Like Fetch, there is no local edit to undo.
+
+    def __init__(
+        self, repo: RepositoryManager, targets: RemoteTargets, ssh_key_path: str | None,
+    ) -> None:
+        self._repo = repo
+        self._targets = targets
+        self._ssh_key_path = ssh_key_path
+        self.preview: PullPreview | None = None
+
+    def execute(self) -> None:
+        if self._targets != remote_targets(self._repo):
+            raise GitError("Remote settings or branch changed. Review the target again.")
+        self.preview = prepare_pull(
+            self._repo, self._targets.fetch, f"refs/heads/{self._targets.upstream}",
+            ssh_key_path=self._ssh_key_path,
+        )
+
+    def undo(self) -> None:
+        pass
+
+    @property
+    def name(self) -> str:
+        return f"fetch {self._targets.fetch}/{self._targets.upstream} for pull"
+
+
 class PullCommand(GitCommand):
-    """Fetch + merge ``refspec`` from ``remote_name`` into HEAD.
+    """Integrate a reviewed tip, or fetch and integrate in a single API call.
 
-    Undo captures the pre-pull HEAD SHA on :meth:`execute` and
-    rewinds via ``reset --hard``. If the pull was up-to-date (no
-    SHA change) the undo is a no-op so we do not accidentally nuke
-    the worktree.
-
-    Conflicts surface as :class:`MergeConflictError` from the core
-    layer — the processor does not push the command in that case.
+    Redo restores the exact result, even if the server has since advanced.
+    A conflicted merge retains its Abort entry until the user resolves it.
     """
 
     def __init__(
@@ -1538,60 +1573,81 @@ class PullCommand(GitCommand):
         refspec: str | None = None,
         callbacks: pygit2.RemoteCallbacks | None = None,
         ssh_key_path: str | None = None,
+        *,
+        strategy: str = "merge",
+        preview: PullPreview | None = None,
     ) -> None:
         self._repo = repo
         self._remote_name = remote_name
         self._refspec = refspec
         self._callbacks = callbacks
         self._ssh_key_path = ssh_key_path
+        self.strategy = strategy
+        self._preview = preview
         self._previous_head: str | None = None
         self._new_head: str | None = None
         self._new_head_ref: str | None = None
-        self._head_moved = False
         self._had_conflict_in_execute = False
+        self._merge_source: str | None = None
 
     def execute(self) -> None:
+        if self._new_head and self._previous_head:
+            self._restore_head(self._previous_head, self._new_head, "redo the pull")
+            return
         pygit2_repo = self._repo.repo
         if not pygit2_repo.head_is_unborn:
             self._previous_head = str(pygit2_repo.head.target)
         else:
             self._previous_head = None
         try:
-            pull(
-                self._repo, self._remote_name, self._refspec,
-                callbacks=self._callbacks, ssh_key_path=self._ssh_key_path,
-            )
-        except MergeConflictError:
+            if self._preview is not None:
+                apply_pull(self._repo, self._preview, self.strategy)
+            else:
+                pull(
+                    self._repo, self._remote_name, self._refspec, callbacks=self._callbacks,
+                    ssh_key_path=self._ssh_key_path, strategy=self.strategy,
+                )
+        except MergeConflictError as exc:
             self._had_conflict_in_execute = True
-            self._head_moved = False
+            self._new_head_ref = pygit2_repo.head.name
+            self._merge_source = exc.source_oid
             self.is_noop = False
             raise
         self._new_head = _current_head_oid(self._repo)
-        self._new_head_ref = self._repo.repo.head.name
-        if self._previous_head is None:
-            self._head_moved = False
-        else:
-            try:
-                self._head_moved = str(pygit2_repo.head.target) != self._previous_head
-            except pygit2.GitError:
-                self._head_moved = False
+        self._new_head_ref = pygit2_repo.head.name if self._new_head else None
+        self.is_noop = self._new_head == self._previous_head
+
+    def _restore_head(self, expected: str, target: str, action: str) -> None:
+        if not self._new_head_ref:
+            raise GitError(f"Cannot {action}: missing local branch.")
+        restore_pull(self._repo, self._new_head_ref, expected, target, action)
+
+    @property
+    def tips(self) -> tuple[str | None, str | None]:
+        """Selection can follow the checked-out branch across Pull, Undo and Redo."""
+        return self._previous_head, self._new_head
 
     def undo(self) -> None:
-        if getattr(self, "_had_conflict_in_execute", False):
+        if self._had_conflict_in_execute:
             if is_merge_in_progress(self._repo):
+                _ensure_head_at(
+                    self._repo, self._previous_head, "abort the pull", self._new_head_ref,
+                )
+                if merge_head_oid(self._repo) != self._merge_source:
+                    raise GitError("A different merge is now in progress.")
                 abort_merge(self._repo)
             self._had_conflict_in_execute = False
             return
-        if self._previous_head is None or not self._head_moved:
-            return
-        _ensure_head_at(self._repo, self._new_head, "undo the pull", self._new_head_ref)
-        _ensure_no_uncommitted_changes(self._repo, "undo the pull", self._previous_head)
-        reset(self._repo, self._previous_head, mode="hard")
+        if self._previous_head and self._new_head and not self.is_noop:
+            self._restore_head(self._new_head, self._previous_head, "undo the pull")
 
     @property
     def name(self) -> str:
+        if self._preview is not None:
+            return f"pull {self._preview.remote}/{self._preview.upstream} ({self.strategy})"
         spec = self._refspec or "HEAD"
-        return f"pull {self._remote_name}/{spec}"
+        suffix = "" if self.strategy == "merge" else f" ({self.strategy})"
+        return f"pull {self._remote_name}/{spec}{suffix}"
 
 
 class FetchCommand(GitCommand):
@@ -1708,6 +1764,27 @@ class RemoveRemoteCommand(GitCommand):
 
 
 # ----- stash: push / pop / apply / drop -----------------------------------
+
+
+class StashAllCommand(GitCommand):
+    """Save exactly the reviewed WIP and restore both staged and unstaged versions."""
+
+    def __init__(self, repo: RepositoryManager, review: StashReview) -> None:
+        self._repo = repo
+        self._review = review
+        self._saved: SavedWip | None = None
+
+    def execute(self) -> None:
+        self._saved = save_reviewed_wip(self._repo, self._review, self._saved)
+
+    def undo(self) -> None:
+        if self._saved is None:
+            raise GitError("No saved stash to undo.")
+        undo_reviewed_wip(self._repo, self._review, self._saved)
+
+    @property
+    def name(self) -> str:
+        return "Stash All"
 
 
 class StashPushCommand(GitCommand):
@@ -2278,11 +2355,31 @@ class FetchAndCheckoutCommand(GitCommand):
             raise GitError(f"Cannot undo remote checkout: {exc}") from exc
 
 
+class AbortRebaseCommand(GitCommand):
+    """Abort the paused plain rebase without creating an Undo step."""
+
+    is_noop = True
+    name = "abort rebase"
+
+    def __init__(self, repo: RepositoryManager):
+        self._repo = repo
+        self._pull = is_pull_rebase(repo)
+
+    def execute(self) -> None:
+        if self._pull != is_pull_rebase(self._repo):
+            raise GitError("Rebase changed. Review the current operation before aborting.")
+        abort_rebase(self._repo)
+
+    def undo(self) -> None:
+        pass
+
+
 class ContinueRebaseCommand(GitCommand):
     """Continue a resolved rebase and make its completed result undoable."""
 
     def __init__(self, repo: RepositoryManager):
         self._repo = repo
+        self._pull = is_pull_rebase(repo)
         self._previous_oid: str | None = None
         self._head_ref: str | None = None
         self._new_head: str | None = None
@@ -2296,10 +2393,17 @@ class ContinueRebaseCommand(GitCommand):
         from src.core.operations import RebaseContinueResult, complete_rebase_continue
 
         if self._new_head is not None:
+            if self._pull:
+                restore_pull(
+                    self._repo, self._head_ref, self._previous_oid, self._new_head, "redo rebase",
+                )
+                return
             _ensure_head_at(self._repo, self._previous_oid, "redo rebase", self._head_ref)
             ensure_safe_tree_update(self._repo, self._new_head, "redo rebase")
             reset(self._repo, self._new_head, mode="hard")
             return
+        if self._pull != is_pull_rebase(self._repo):
+            raise GitError("Rebase changed. Review the current operation before continuing.")
         r = self._repo.repo
         for dirname in ("rebase-merge", "rebase-apply"):
             directory = Path(r.path) / dirname
@@ -2317,9 +2421,14 @@ class ContinueRebaseCommand(GitCommand):
             self._head_ref = r.head.name
 
     def undo(self) -> None:
-        _ensure_head_at(self._repo, self._new_head, "undo rebase", self._head_ref)
         if self._previous_oid is None:
             raise GitError("Original rebase HEAD is missing; cannot undo.")
+        if self._pull:
+            restore_pull(
+                self._repo, self._head_ref, self._new_head, self._previous_oid, "undo rebase",
+            )
+            return
+        _ensure_head_at(self._repo, self._new_head, "undo rebase", self._head_ref)
         ensure_safe_tree_update(self._repo, self._previous_oid, "undo rebase")
         reset(self._repo, self._previous_oid, mode="hard")
 
@@ -2431,6 +2540,7 @@ __all__ = [
     "GitCommand",
     "IgnoreCommand",
     "MergeCommand",
+    "PreparePullCommand",
     "PullCommand",
     "PublishBranchCommand",
     "PushCommand",
@@ -2440,10 +2550,12 @@ __all__ = [
     "RenameBranchCommand",
     "RevertCommand",
     "RevertCommitCommand",
+    "AbortRebaseCommand",
     "AbortRevertCommand",
     "StashApplyCommand",
     "StashDropCommand",
     "StashPopCommand",
+    "StashAllCommand",
     "StashPushCommand",
     "StashPushStagedCommand",
     "StashSingleFileCommand",
