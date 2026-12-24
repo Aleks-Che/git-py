@@ -27,6 +27,7 @@ from src.core.models import (
     FileChange,
     FileContent,
     FileStatus,
+    RemoteInfo,
     StashInfo,
     TagInfo,
 )
@@ -312,6 +313,11 @@ class RepositoryManager:
             raise GitError(f"Cannot resolve HEAD: {exc}") from exc
         return self._to_commit_info(commit)
 
+    def list_remotes(self) -> list[RemoteInfo]:
+        from src.core.operations import list_remotes
+
+        return list_remotes(self)
+
     @property
     def branches(self) -> list[BranchInfo]:
         """All local and remote-tracking branches known to the repository."""
@@ -580,9 +586,10 @@ class RepositoryManager:
             ref = self.repo.lookup_reference(ref_name)
             try:
                 tip_oids.add(ref.peel(pygit2.Commit).id)
-            except Exception:
-                if isinstance(ref.target, pygit2.Oid):
-                    tip_oids.add(ref.target)
+            except (KeyError, ValueError, pygit2.GitError):
+                # Git also permits tags on trees and blobs. Passing their
+                # object IDs to revwalk.push would break the entire graph.
+                continue
         return tip_oids
 
     def get_all_history(

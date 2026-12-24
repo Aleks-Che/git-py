@@ -30,6 +30,7 @@ from PySide6.QtCore import QObject, Signal
 
 from src.core.exceptions import GitError
 from src.core.models import BranchInfo, RemoteInfo, StashInfo, TagInfo
+from src.core.remote.repository import RemoteRepositoryManager
 from src.core.repository import RepositoryManager
 
 
@@ -50,7 +51,7 @@ class BranchPanelViewModel(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._repo: RepositoryManager | None = None
+        self._repo: RepositoryManager | RemoteRepositoryManager | None = None
         self._local_branches: list[BranchInfo] = []
         self._remote_branches: list[BranchInfo] = []
         self._branch_tips: dict[str, str] = {}
@@ -102,14 +103,14 @@ class BranchPanelViewModel(QObject):
         return next((b for b in self._local_branches
                      if b.is_head and b.name == self._current_branch_name), None)
 
-    def repository_manager(self) -> RepositoryManager | None:
+    def repository_manager(self) -> RepositoryManager | RemoteRepositoryManager | None:
         return self._repo
 
     # ----- repository binding -----------------------------------------
 
     def set_repository(
         self,
-        manager: RepositoryManager | None,
+        manager: RepositoryManager | RemoteRepositoryManager | None,
         *,
         refresh: bool = True,
     ) -> None:
@@ -163,43 +164,26 @@ class BranchPanelViewModel(QObject):
         collapse back to its placeholder, and :attr:`error_occurred`
         carries the failure message.
         """
-        if self._repo is None or not self._repo.is_open:
-            self._branch_tips = {}
-            self._local_branches = []
-            self._remote_branches = []
-            self._tags = []
-            self._stash_list = []
-            self._remotes = []
-            self._current_branch_name = None
-            self.references_changed.emit()
-            return
-        try:
-            all_branches = self._repo.branches
-            self._branch_tips = self._tips(all_branches)
-            local = [b for b in all_branches if not b.is_remote]
-            remote = [b for b in all_branches if b.is_remote]
-            self._local_branches = local
-            self._remote_branches = self._suppress_same_name_remotes(local, remote)
-            self._tags = self._repo.tags
-            self._stash_list = self._repo.stash_list
-            from src.core.operations import list_remotes
-
-            self._remotes = list_remotes(self._repo)
-            self._current_branch_name = self._head_shorthand()
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._branch_tips = {}
-            self._local_branches = []
-            self._remote_branches = []
-            self._tags = []
-            self._stash_list = []
-            self._remotes = []
-            self._current_branch_name = None
+        if self._repo is not None and self._repo.is_open:
+            try:
+                data = self._compute_branch_data(self._repo)
+            except GitError as exc:
+                self.error_occurred.emit(str(exc))
+            else:
+                self._apply_branch_data(data)
+                return
+        self._branch_tips = {}
+        self._local_branches = []
+        self._remote_branches = []
+        self._tags = []
+        self._stash_list = []
+        self._remotes = []
+        self._current_branch_name = None
         self.references_changed.emit()
 
     @staticmethod
     def _compute_branch_data(
-        repo: RepositoryManager,
+        repo: RepositoryManager | RemoteRepositoryManager,
     ) -> dict:
         """Read branches / tags / stash / remotes from *repo* and
         return a snapshot ``dict``.
@@ -208,8 +192,6 @@ class BranchPanelViewModel(QObject):
         from a background thread. The dict has the keys expected by
         :meth:`_apply_branch_data`.
         """
-        from src.core.operations import list_remotes
-
         all_branches = repo.branches
         local = [b for b in all_branches if not b.is_remote]
         remote = [b for b in all_branches if b.is_remote]
@@ -221,7 +203,7 @@ class BranchPanelViewModel(QObject):
             "remote_branches": remote,
             "tags": repo.tags,
             "stash_list": repo.stash_list,
-            "remotes": list_remotes(repo),
+            "remotes": repo.list_remotes(),
             "current_branch_name": current,
         }
 
@@ -256,14 +238,6 @@ class BranchPanelViewModel(QObject):
         # Fall back: return the prefix anyway. Callers that need strict
         # matching can use ``in {r.name for r in remotes()}``.
         return prefix
-
-    # ----- internals ---------------------------------------------------
-
-    def _head_shorthand(self) -> str | None:
-        """Return the symbolic ref name for ``HEAD`` (``None`` if unborn)."""
-        if self._repo is None:
-            return None
-        return self._repo.head_info()[1]
 
 
 __all__ = ["BranchPanelViewModel"]

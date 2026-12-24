@@ -23,6 +23,10 @@ class LatestWorker(QObject):
         self._pending = None
         self._workers: dict[QObject, tuple[AsyncWorker, int, object]] = {}
 
+    @property
+    def busy(self) -> bool:
+        return self._busy
+
     def invalidate(self) -> None:
         """Discard queued work and ignore late results without waiting for a thread."""
         self._revision += 1
@@ -37,6 +41,8 @@ class LatestWorker(QObject):
         self._revision += 1
         request = (self._revision, key, work)
         self._set_busy(True)
+        if request[0] != self._revision:
+            return  # The busy listener replaced or cancelled this request.
         if len(self._workers) < 2:
             self._start(request)
         else:
@@ -61,14 +67,17 @@ class LatestWorker(QObject):
         _, revision, key = self._workers[self.sender()]
         if revision == self._revision:
             self._set_busy(False)
-            self.finished.emit(key, result)
+            # A direct busy_changed slot may switch tabs or submit a new read.
+            if revision == self._revision:
+                self.finished.emit(key, result)
 
     @Slot(object)
     def _on_failure(self, error: object) -> None:
         _, revision, key = self._workers[self.sender()]
         if revision == self._revision:
             self._set_busy(False)
-            self.failed.emit(key, error)
+            if revision == self._revision:
+                self.failed.emit(key, error)
 
     @Slot()
     def _on_finished(self) -> None:

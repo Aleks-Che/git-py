@@ -115,6 +115,7 @@ from src.viewmodels.patch_viewmodel import PatchViewModel
 from src.viewmodels.reflog_commands import RecoverBranchCommand
 from src.viewmodels.reflog_viewmodel import ReflogViewModel
 from src.viewmodels.remote_clone_command import RemoteCloneCommand
+from src.viewmodels.remote_repository_viewmodel import RemoteRepositoryViewModel
 from src.viewmodels.submodule_commands import SubmoduleCommand
 from src.viewmodels.submodule_viewmodel import SubmoduleViewModel
 from src.viewmodels.worktree_commands import WorktreeCommand
@@ -270,6 +271,8 @@ class MainViewModel(QObject):
         super().__init__(parent)
         self._config_path = Path(config_path) if config_path is not None else None
         config = load_config(self._config_path or default_config_path())
+        self.remote = RemoteRepositoryViewModel(config, self)
+        self.remote.error_occurred.connect(self.error_occurred)
         if merge_async_threshold is None:
             merge_async_threshold = config["merge_async_threshold"]
         if auto_fetch_enabled is None:
@@ -608,6 +611,7 @@ class MainViewModel(QObject):
             return
 
         self._async_generation += 1
+        self.remote.deactivate()
         self._pending_pull = None
         self.diff_preferences.set_wip_filtered(False)
         self._continue_after_repo_load = None

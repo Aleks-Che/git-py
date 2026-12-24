@@ -78,6 +78,7 @@ from src.ui.dialogs.file_history_dialog import FileHistoryDialog
 from src.ui.dialogs.history_filter_dialog import HistoryFilterDialog
 from src.ui.dialogs.interactive_rebase_dialog import InteractiveRebaseDialog
 from src.ui.dialogs.open_or_clone_dialog import OpenOrCloneDialog
+from src.ui.dialogs.open_remote_dialog import OpenRemoteDialog
 from src.ui.dialogs.patch_dialog import PatchDialog
 from src.ui.dialogs.reflog_dialog import ReflogDialog
 from src.ui.dialogs.remote_manage_dialog import RemoteManageDialog
@@ -99,7 +100,7 @@ from src.ui.widgets.graph_panel import GraphTableWidget
 from src.ui.widgets.image_diff_widget import ImageDiffWidget
 from src.ui.widgets.left_panel import LeftPanel
 from src.ui.widgets.log_widget import LogWidget
-from src.ui.widgets.remote_clone_panel import RemoteClonePanel
+from src.ui.widgets.remote_repository_panel import RemoteRepositoryPanel
 from src.ui.widgets.repo_bar_widget import RepoBarWidget
 from src.ui.widgets.right_panel import RightPanel
 from src.ui.widgets.search_bar import SearchBar
@@ -222,6 +223,7 @@ class MainWindow(QMainWindow):
         self._build_status_bar()
         self._activity_active = False
         self._main_vm.busy_changed.connect(self._on_busy_changed)
+        self._main_vm.remote.busy_changed.connect(self._on_remote_read_busy)
         # Lightweight background reads (commit detail, per-file diff)
         # drive the same status-bar spinner but never touch the
         # mutation guard / toolbar state.
@@ -349,6 +351,8 @@ class MainWindow(QMainWindow):
             self._open_repository_dialog()
         elif choice == "clone":
             self._open_clone_dialog()
+        elif choice == "remote":
+            self._open_remote_dialog()
 
     def _on_tab_changed(self, index: int) -> None:
         """Switch the active repository to the tab at *index*.
@@ -385,6 +389,11 @@ class MainWindow(QMainWindow):
         # A server path must never be resolved or opened on the local machine.
         path = self._repo_tabs_vm.active_path
         if path is None:
+            # Closing/reordering a sibling can change the active index while
+            # leaving the SSH destination and its current preview untouched.
+            active = self._repo_tabs_vm.active_tab
+            if active is not None and active == self._main_vm.remote.tab:
+                return
             self.set_repository(None)
             return
         current = self._main_vm.repository_manager()
@@ -409,6 +418,8 @@ class MainWindow(QMainWindow):
         self._action_open.setShortcut(QKeySequence.StandardKey.Open)
         self._action_open.triggered.connect(self._open_repository_dialog)
         file_menu.addAction(self._action_open)
+        self._action_open_remote = file_menu.addAction("Open Remote…")
+        self._action_open_remote.triggered.connect(self._open_remote_dialog)
 
         self._action_close = QAction("&Close Repository", self)
         self._action_close.setEnabled(False)
@@ -598,6 +609,7 @@ class MainWindow(QMainWindow):
         commands = [(action, reason) for action in self._history_actions()]
         commands.extend([
             (self._action_open, ""),
+            (self._action_open_remote, ""),
             (self._action_clone, ""),
             (self._action_init, ""),
             (self._action_worktrees, reason),
@@ -1009,7 +1021,7 @@ class MainWindow(QMainWindow):
 
         self._workspace = QStackedWidget(self)
         self._workspace.addWidget(main_splitter)
-        self._remote_panel = RemoteClonePanel(self._workspace)
+        self._remote_panel = RemoteRepositoryPanel(self._main_vm.remote, self._workspace)
         self._remote_panel.copy_requested.connect(self._on_copy_repo_path)
         self._workspace.addWidget(self._remote_panel)
         self.setCentralWidget(self._workspace)
@@ -2128,6 +2140,7 @@ class MainWindow(QMainWindow):
         self._main_vm.patches.close()
         self._main_vm.release_repository_handles()
         self._terminal.close()
+        self._main_vm.remote.deactivate()
         super().closeEvent(event)
 
     def _on_app_state_changed(self, state: Qt.ApplicationState) -> None:
@@ -2321,6 +2334,12 @@ class MainWindow(QMainWindow):
                 or vm.interactive_rebase_mutating
                 or vm.patch_mutating or vm.bisect_mutating or vm.submodules.mutating)
 
+    def _on_remote_read_busy(self, busy: bool) -> None:
+        remote = self._main_vm.remote
+        if remote.tab and self._main_vm.active_remote_operation != "clone":
+            self._repo_bar.set_clone_busy(busy, remote.tab.key)
+        self._update_activity_indicators()
+
     def _on_busy_changed(self, busy: bool) -> None:
         """Show / hide the spinner and toggle the re-entrancy guard.
 
@@ -2333,6 +2352,8 @@ class MainWindow(QMainWindow):
         source = self._repo_tabs_vm.active_tab
         if cloning or not busy:
             self._repo_bar.set_clone_busy(cloning, source.key if cloning and source else None)
+            if not busy and self._main_vm.remote.busy and source:
+                self._repo_bar.set_clone_busy(True, source.key)
         # A server tab has no local manager to restore a refused switch from.
         # Release before remote_cloned opens the new tab.
         lock_tabs = cloning or (busy and self._remote_tab_active())
@@ -2340,7 +2361,9 @@ class MainWindow(QMainWindow):
         protect = lock_tabs or (busy and self._protect_checkout())
         self._terminal.setDisabled(protect)
         self._repo_bar.setDisabled(protect)
-        for action in (self._action_open, self._action_init, self._action_clone):
+        for action in (
+            self._action_open, self._action_open_remote, self._action_init, self._action_clone,
+        ):
             action.setEnabled(not lock_tabs)
         if self._main_vm.interactive_rebase_mutating or self._main_vm.patch_mutating:
             self._conflict_panel.setDisabled(busy)
@@ -2396,7 +2419,8 @@ class MainWindow(QMainWindow):
             busy = self._main_vm.is_busy()
         modules = self._main_vm.submodules
         self._busy_spinner.setVisible(
-            busy or self._activity_active or self._search_active or modules.loading,
+            busy or self._activity_active or self._search_active or modules.loading
+            or self._main_vm.remote.busy,
         )
         if self._compare_dialog is not None:
             enabled = modules.available and not (busy or modules.busy)
@@ -2569,6 +2593,7 @@ class MainWindow(QMainWindow):
             tab = self._repo_tabs_vm.active_tab
             self._remote_panel.set_tab(tab)
             self._workspace.setCurrentWidget(self._remote_panel)
+            self._main_vm.remote.activate(tab)
             self._status.showMessage(f"SSH · {tab.label}")
             self._action_close.setEnabled(True)
         elif path is None:
@@ -2706,6 +2731,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Open Repository", str(exc))
             return
         self._open_repository_async(manager)
+
+    def _open_remote_dialog(self) -> None:
+        dialog = OpenRemoteDialog(self)
+        dialog.remote_open_requested.connect(self._repo_tabs_vm.add_remote_tab)
+        dialog.exec()
+        dialog.deleteLater()
 
     def _open_clone_dialog(self) -> None:
         """Show the :class:`CloneDialog`; on accept, fire the VM clone."""

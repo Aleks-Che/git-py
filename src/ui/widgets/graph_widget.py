@@ -59,6 +59,7 @@ from src.ui.widgets.graph_panel import (
     _icon_pen,
     _monitor_path,
     _row_color,
+    _row_kind,
 )
 from src.utils.avatar import make_avatar_pixmap
 from src.utils.theme import DARK_THEME, Theme, current_theme, watch_theme
@@ -301,7 +302,7 @@ class GraphWidget(QGraphicsView):
         if is_wip:
             radius = self._cfg.wip_node_radius
             pen = QPen(color, 1, Qt.PenStyle.SolidLine)
-            brush = QBrush(QColor(self._cfg.background_color))
+            brush = QBrush(Qt.BrushStyle.NoBrush)
         else:
             radius = self._cfg.node_radius
             pen = QPen(QColor(self._cfg.background_color), 1)
@@ -317,6 +318,7 @@ class GraphWidget(QGraphicsView):
         node.setBrush(brush)
         node.setPen(pen)
         node.setData(0, row["sha"])  # tag the item with its SHA for hit-testing
+        node.setData(1, _row_kind(row))
         node.setCursor(Qt.CursorShape.PointingHandCursor)
         self._scene.addItem(node)
         self._node_items[row["sha"]] = node
@@ -548,18 +550,19 @@ class GraphWidget(QGraphicsView):
         cx, cy = self._lane_x(child["lane"]), self._row_y(child["row"])
         px, py = self._lane_x(parent["lane"]), self._row_y(parent["row"])
         r = self._cfg.node_radius
-        if abs(cx - px) < 0.5:
-            # Straight vertical: from below the child to above the parent.
-            path = QPainterPath()
-            path.moveTo(cx, cy + r)
+        straight = abs(cx - px) < 0.5
+        is_wip = child["sha"] == "WIP"
+        path = QPainterPath()
+        # Even a bent edge must start outside a transparent WIP circle.
+        start_offset = self._cfg.wip_node_radius if is_wip else (r if straight else 0)
+        path.moveTo(cx, cy + start_offset)
+        if straight:
             path.lineTo(px, py - r)
         else:
             # Rounded L-shape: from child center, with rounded corners, to parent center.
             mid_y = (cy + py) / 2
             cr = 8
             k = 0.5522847498
-            path = QPainterPath()
-            path.moveTo(cx, cy)
             path.lineTo(cx, mid_y - cr)
             if px > cx:
                 path.cubicTo(
@@ -588,7 +591,7 @@ class GraphWidget(QGraphicsView):
                     px, mid_y + cr,
                 )
             path.lineTo(px, py)
-        if child["sha"] == "WIP":
+        if is_wip:
             edge_color = QColor(self._cfg.wip_color)
         elif parent["sha"] == child["parents"][0]:
             # First parent, same lineage or a branch-off: the child's
@@ -641,9 +644,11 @@ class GraphWidget(QGraphicsView):
     def _refresh_selection_rings(self) -> None:
         for sha, node in self._node_items.items():
             if sha == self._selected_sha:
-                node.setPen(
-                    QPen(QColor(self._cfg.selection_color), self._cfg.selection_ring_width),
+                color = (
+                    node.brush().color() if node.data(1) == "stash"
+                    else QColor(self._cfg.selection_color)
                 )
+                node.setPen(QPen(color, self._cfg.selection_ring_width))
             elif sha in self._highlighted_shas:
                 node.setPen(QPen(QColor(self._theme.success), 2))
             elif sha == "WIP":

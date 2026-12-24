@@ -867,7 +867,7 @@ LeftPanel получил ту же drag-and-drop + context-menu функцион
 - [x] R1 — Диалог клонирования с вкладками Local/Remote (галочка
   «~/.ssh/config найден» + список серверов), remote-clone через
   `ssh target "git clone …"`, вкладка со значком глобуса.
-- [ ] R2 — Read-API remote: `RemoteRepositoryManager` (дубль интерфейса
+- [x] R2 — Read-API remote: `RemoteRepositoryManager` (дубль интерфейса
   `RepositoryManager`), батч-парсеры porcelain/log/for-each-ref, «Open
   remote…».
 - [ ] R3 — Сессии вкладок: `RepoSessionRegistry` + `QStackedWidget` по
@@ -892,6 +892,16 @@ LeftPanel получил ту же drag-and-drop + context-menu функцион
 и [контракты реализации](REMOTE_REPOSITORIES_PLAN.md).
 На Windows по итогам прогонов по слоям прошли 3612 тестов,
 два теста для POSIX пропущены.
+
+**R2 завершён 24 декабря 2026 года.** Существующий репозиторий
+открывается через `File → Open Remote…` или «+». После клонирования
+доступна та же вкладка с графом, ссылками, статусом, diff и просмотром
+файлов. Все операции в ней доступны только для чтения.
+[Снимки интерфейса](../../!researches/gitkraken/analysis/after/ssh-read/index.html)
+и [контракты R2](REMOTE_REPOSITORIES_PLAN.md).
+По итогам прогонов по слоям и повторных проверок прошли 3726 тестов
+из 3728. На Windows пропущены две проверки для POSIX. Команды SSH
+исполнялись на временных репозиториях через локальную POSIX-оболочку.
 
 ## План F: возможности по итогам сравнения Git-клиентов (2026-11-22)
 

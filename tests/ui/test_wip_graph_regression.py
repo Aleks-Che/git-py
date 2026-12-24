@@ -32,6 +32,11 @@ def test_wip_and_neighbouring_branch_have_no_breaks(qtbot, marker_kind):
 
     head_lane = layout.nodes[by_sha["head"]].lane
     assert layout.nodes[0].lane == head_lane
+    for i, node in enumerate(layout.nodes):
+        if node.is_uncommitted:
+            x = int(widget._lane_x(node.lane, lane_width))
+            y = int(widget._row_y(i) + cfg.row_height / 2)
+            assert image.pixelColor(x, y).alpha() == 0
     for lane, first, last in (
         (head_lane, 0, by_sha["head-parent"]),
         (layout.nodes[by_sha["side"]].lane, by_sha["head"], by_sha["side"]),

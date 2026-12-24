@@ -102,7 +102,7 @@ def git_argv(git_args: Sequence[str], path: str | None = None) -> list[str]:
     return ["git", *(["-C", path] if path is not None else []), *args]
 
 
-def _check_urls(args: list[str]) -> None:
+def check_urls(args: Sequence[str]) -> None:
     for arg in args:
         if not arg.lower().startswith(("http://", "https://", "ssh://", "git+ssh://")):
             continue
@@ -115,21 +115,22 @@ def _check_urls(args: list[str]) -> None:
             raise RemoteTransportError("Invalid Git URL.") from None
 
 
-def ssh_argv(
-    target: SshTarget, git_args: Sequence[str], path: str | None = None, *,
-    connect_timeout: int = 10, control_path: str | None = None,
-) -> list[str]:
-    """One SSH command string, quoted once for the remote shell, never a local shell."""
-    target.validate()
-    if type(connect_timeout) is not int or connect_timeout < 1:
-        raise RemoteTransportError("Invalid SSH connection timeout.")
+def ssh_directory(path: str | None) -> str | None:
     if isinstance(path, str) and path.startswith("~/"):
         # A quoted tilde wouldn't expand. SSH starts in the login directory.
         if path.startswith("~//"):
             raise RemoteTransportError("Invalid server path. Use ~/ followed by a relative path.")
-        path = path[2:] or "."
-    git = git_argv(git_args, path)
-    _check_urls(git)
+        return path[2:] or "."
+    return path
+
+
+def ssh_prefix(
+    target: SshTarget, *, connect_timeout: int = 10, control_path: str | None = None,
+) -> list[str]:
+    """Share the exact same connection and quoting policy across all SSH reads."""
+    target.validate()
+    if type(connect_timeout) is not int or connect_timeout < 1:
+        raise RemoteTransportError("Invalid SSH connection timeout.")
     options = [
         "ssh", "-T", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={connect_timeout}",
         "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
@@ -148,5 +149,16 @@ def ssh_argv(
                             "-S", control_path))
         else:
             options.extend(("-o", "ControlMaster=no", "-S", "none"))
+    return [*options, "--", target.host]
+
+
+def ssh_argv(
+    target: SshTarget, git_args: Sequence[str], path: str | None = None, *,
+    connect_timeout: int = 10, control_path: str | None = None,
+) -> list[str]:
+    """One SSH command string, quoted once for the remote shell, never a local shell."""
+    prefix = ssh_prefix(target, connect_timeout=connect_timeout, control_path=control_path)
+    git = git_argv(git_args, ssh_directory(path))
+    check_urls(git)
     command = shlex.join(["env", *(f"{k}={v}" for k, v in GIT_ENV.items()), *git])
-    return [*options, "--", target.host, command]
+    return [*prefix, command]

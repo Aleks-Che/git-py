@@ -8,10 +8,19 @@ from threading import Event
 import pytest
 from PySide6.QtWidgets import QDialogButtonBox
 from src.core.remote.target import SshTarget
+from src.core.remote.transport import LocalTransport
 from src.ui.dialogs.clone_dialog import CloneDialog
 from src.ui.dialogs.open_or_clone_dialog import OpenOrCloneDialog
 from src.ui.main_window import MainWindow
 from src.utils.config import load_config, save_config
+
+
+@pytest.fixture(autouse=True)
+def remote_reads(monkeypatch, committed_repo):
+    monkeypatch.setattr(
+        "src.viewmodels.remote_repository_viewmodel.SshTransport",
+        lambda target, path, *, control_master: LocalTransport(committed_repo.path),
+    )
 
 
 @pytest.mark.parametrize("configured", [False, True])
@@ -84,7 +93,8 @@ def test_clone_dialog_to_server_tab_and_back(
         assert tabs.count == int(configured)
     finally:
         release.set()
-    qtbot.waitUntil(lambda: not vm.is_busy())
+    qtbot.waitUntil(lambda: not vm.is_busy() and not vm.remote.busy)
+    assert vm.remote.snapshot and vm.remote.snapshot.rows
     host = "forge" if configured else "git.example.org"
     assert calls == [(host, ["--version"]), (host, ["clone", "--", source, path])]
     assert not errors and not bar._spin_timer.isActive() and window._action_clone.isEnabled()
@@ -107,6 +117,7 @@ def test_clone_dialog_to_server_tab_and_back(
         assert vm.repository_manager().repo.head.target == initial_head
         assert window._action_fetch.isEnabled() and window._git_bar.isVisible()
         bar._tab_bar.setCurrentIndex(1)
+        qtbot.waitUntil(lambda: not vm.remote.busy)
         assert window._remote_panel.isVisible() and vm.repository_manager() is None
     else:
         window._action_close.trigger()
@@ -134,6 +145,7 @@ def test_ssh_failure_does_not_open_a_tab_or_rebind_the_source(
     tabs = window.repo_tabs_view_model()
     if from_remote:
         tabs.add_remote_tab(SshTarget("first"), "~/previous")
+        qtbot.waitUntil(lambda: not vm.remote.busy)
     previous = tabs.active_tab
     errors = []
     vm.error_occurred.connect(errors.append)

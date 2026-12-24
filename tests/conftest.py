@@ -15,6 +15,7 @@ history shape (merge targets, conflict scenarios, ...).
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
 from collections.abc import Callable
@@ -32,6 +33,35 @@ if os.name == "nt" and "QT_QPA_FONTDIR" not in os.environ:
 import pygit2
 import pytest
 from src.core.repository import RepositoryManager
+
+
+@pytest.fixture
+def ssh_shell(monkeypatch, tmp_path):
+    """Intercept OpenSSH entirely, including the login-shell command parsing."""
+    run = subprocess.run
+    shell = Path("/bin/sh")
+    if os.name == "nt":
+        git = Path(shutil.which("git")).resolve()
+        shell = git.parents[1] / "bin" / "sh.exe"
+        if not shell.is_file():
+            pytest.skip("The Git for Windows POSIX shell is unavailable")
+    calls = []
+
+    def local(argv, **kwargs):
+        if argv[0] != "ssh":
+            return run(argv, **kwargs)
+        assert kwargs["shell"] is False
+        assert argv[-2] == "example.invalid"
+        calls.append(argv[-1])
+        kwargs["cwd"] = tmp_path
+        kwargs["env"].update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        if os.name == "nt":
+            env = kwargs["env"]
+            env["PATH"] = str(shell.parents[1] / "usr" / "bin") + os.pathsep + env["PATH"]
+        return run([str(shell), "-c", argv[-1]], **kwargs)
+
+    monkeypatch.setattr("src.core.remote.transport.subprocess.run", local)
+    return calls
 
 
 @pytest.fixture

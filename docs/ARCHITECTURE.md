@@ -16,7 +16,10 @@
 - `core/remote/` выполняет Git на SSH-сервере. В R0–R1 парсер
   `ssh_config.py` перечисляет псевдонимы, `target.py` формирует аргументы,
   `transport.py` выполняет команды, `clone.py` проверяет версию и клонирует.
-  `LocalTransport` позволяет проверить тот же протокол на тестовом репозитории.
+  В R2 `RemoteRepositoryManager` читает согласованный набор метаданных
+  и историю. `parsers.py` преобразует вывод Git в доменные модели,
+  `files.py` читает diff и версии файлов. `LocalTransport` позволяет
+  проверить тот же интерфейс на тестовом репозитории.
 - `core/repository.py` содержит класс `RepositoryManager` для открытия, создания, клонирования и получения состояния репозитория (HEAD, ветки, теги, stash, статус файлов).
 - `core/submodules.py` и `core/submodule_inventory*.py` сопоставляют объявления
   подмодулей, адреса, gitlink и состояние рабочих копий. `core/submodule_operations.py`
@@ -48,15 +51,20 @@
   `CommandProcessor` в очередь мутаций. Команда не имеет локального
   дескриптора. Успех передаётся сигналом `remote_cloned`. Отмена через
   Undo не может удалить созданную на сервере папку.
+- `MainViewModel.remote` владеет активным `RemoteRepositoryViewModel`.
+  Граф и панель ссылок используют общие вычисления над двумя типами
+  менеджеров. Чтение по SSH выполняют фоновые задачи. У каждой свой
+  транспорт. На смене вкладки модель отбрасывает запоздавшие результаты.
+  В этот момент локальный менеджер и `CommandProcessor` отвязаны от Git.
 
 ### 3. UI / View (Qt Widgets)
 Полностью пассивные компоненты, только отображают данные из ViewModel и передают пользовательские действия.
 **Модули:**
 - `ui/main_window.py` – главное окно: меню, тулбар, размещение основных панелей (левая, граф, правая, нижний терминал).
 - `RepoBarWidget` выбирает локальную или SSH-вкладку по `RepoTab`.
-  Для SSH в R1 окно показывает `RemoteClonePanel` на отдельной странице
-  и отвязывает локальную рабочую папку. Чтение по SSH и отдельные
-  `MainViewModel` на вкладку предусмотрены в R2 и R3.
+  Для SSH окно показывает `RemoteRepositoryPanel` с графом, ссылками,
+  файлами и diff только для чтения. Отдельные `MainViewModel` на каждую
+  вкладку предусмотрены в R3.
 - `ui/widgets/graph_widget.py` – кастомный виджет на `QGraphicsView/QGraphicsScene`, рендерит коммиты как узлы, ветки как цветные линии, позволяет клик, перетаскивание (drag&drop для merge/rebase).
 - `ui/widgets/graph_panel.py` – `GraphTableWidget` (активный рендер графа), `BranchStackPopup` (frameless hover-popup со списком веток на multi-branch чипе). Каждая multi-branch строка сворачивается в один priority-чип + `▼`-индикатор (`_branch_priority_key`, `_suppress_dup_remotes`); popup поднимается через debounce `_HOVER_POPUP_DELAY_MS`; тройная защита закрытия (`leaveEvent` + глобальный event-filter + `ApplicationDeactivate`); eventFilter на родителе ловит `Move` для следования за окном.
 - `ui/widgets/commit_panel.py` – панель коммита: список файлов с чекбоксами, просмотр диффа выбранного файла, поле сообщения, кнопка commit.

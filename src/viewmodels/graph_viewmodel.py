@@ -28,6 +28,7 @@ from src.core.graph_v2 import (
 )
 from src.core.history_query import HistoryCursor, HistoryPage, HistoryQuery, search_history
 from src.core.models import CommitInfo, StashInfo
+from src.core.remote.repository import RemoteRepositoryManager
 from src.core.repository import RepositoryManager
 from src.core.worktree_status import (
     WorktreeChanges,
@@ -661,7 +662,7 @@ class GraphViewModel(QObject):
 
     @staticmethod
     def _compute_graph(
-        repo: RepositoryManager,
+        repo: RepositoryManager | RemoteRepositoryManager,
         error_callback: Callable[[str], None] | None = None,
         history_limit: int = DEFAULT_GRAPH_HISTORY_LIMIT,
         other_worktrees: list[WorktreeChanges] | None = None,
@@ -679,6 +680,10 @@ class GraphViewModel(QObject):
         independent size and can continue past this graph window.
         """
         try:
+            # A server path has no meaning on this machine. Linked worktrees
+            # are a local-only feature until the SSH API exposes them.
+            if isinstance(repo, RemoteRepositoryManager):
+                branch_worktrees, other_worktrees = {}, []
             if branch_worktrees is None:
                 branch_worktrees = read_branch_worktrees(repo, error_callback)
             if other_worktrees is None:
@@ -970,7 +975,9 @@ class GraphViewModel(QObject):
         return self._repo.head_info() if self._repo else (None, None)
 
     @staticmethod
-    def _head_info_from(repo: RepositoryManager) -> tuple[str | None, str | None]:
+    def _head_info_from(
+        repo: RepositoryManager | RemoteRepositoryManager,
+    ) -> tuple[str | None, str | None]:
         return repo.head_info()
 
     @staticmethod

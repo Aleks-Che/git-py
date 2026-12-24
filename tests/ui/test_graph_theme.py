@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import replace
 
 import pytest
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QGraphicsPathItem, QGraphicsSimpleTextItem, QLabel
 from src.core.graph_v2 import BRANCH_PALETTE, UNCOMMITTED_COLOR_INDEX, _pick_branch_color
@@ -65,6 +66,75 @@ def _graph(qtbot, cls, rows, **kwargs):
 def _pixel(image, x, y):
     scale = image.devicePixelRatio()
     return image.pixelColor(round(x * scale), round(y * scale))
+
+
+def test_uncommitted_circle_shows_the_row_background_through_its_center(qtbot, qapp):
+    rows = _rows(3)
+    rows[0].update(
+        sha="WIP", commit=None, is_uncommitted=True, color_index=UNCOMMITTED_COLOR_INDEX,
+        refs=[], branch_refs=[], cells=[{"t": 2, "c": UNCOMMITTED_COLOR_INDEX}],
+    )
+    table = _graph(qtbot, GraphTableWidget, rows)
+    table.set_divider_positions([280, 500])
+    for theme in (LIGHT_THEME, DARK_THEME):
+        apply_theme(qapp, theme)
+        cfg = table._cfg
+        x = int(table._column_left_x())
+        y = int(table._row_y(0) + cfg.row_height / 2)
+        table.set_selected_sha(None)
+        table._hovered_sha = "WIP"
+        for selected in (False, True):
+            if selected:
+                qtbot.mouseClick(table, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+                assert table.selected_sha() == "WIP"
+            image = table.grab().toImage()
+            bg = QColor(theme.graph_selected if selected else theme.graph_hover)
+            assert _pixel(image, 460, y) == bg
+            for dx, dy in ((0, 0), (0, -8), (0, 8), (-9, 0), (9, 0)):
+                assert _pixel(image, x + dx, y + dy) == bg
+            rim = QColor(theme.graph_selection if selected else theme.graph_wip)
+            # At fractional scales the outermost pixel may be antialiased.
+            assert any(
+                _pixel(image, x + dx, y + dy) == rim
+                for dx in (cfg.wip_node_radius - 1, cfg.wip_node_radius)
+                for dy in range(-4, 5)
+            )
+            assert _pixel(image, x, y + cfg.row_height // 2) == QColor(theme.graph_wip)
+
+
+@pytest.mark.parametrize("index", [0, 2, 4])
+def test_stash_keeps_its_lane_color_when_selected(qtbot, qapp, index):
+    rows = _rows(4)
+    rows[1]["commit"]["kind"] = "stash"
+    rows[1].update(
+        kind="stash", lane=1, color_index=index, color=BRANCH_PALETTE[index],
+        cells=[{"t": 1, "c": _MAIN}, {"t": 0}, {"t": 2, "c": index}],
+    )
+    rows[2]["cells"].extend([{"t": 0}, {"t": 1, "c": index}])
+    table = _graph(qtbot, GraphTableWidget, rows)
+    table.set_divider_positions([280, 500])
+    for theme in (LIGHT_THEME, DARK_THEME):
+        apply_theme(qapp, theme)
+        cfg = table._cfg
+        x = int(table._lane_x(1, cfg.node_radius * 2 + 8))
+        y = int(table._row_y(1) + cfg.row_height / 2)
+        line_y = y + cfg.row_height // 2
+        image = table.grab().toImage()
+        lane = _pixel(image, x, line_y)
+        assert lane == QColor(theme.branch_colors[index])
+        assert all(_pixel(image, x, y + dy) == lane for dy in (-3, 0, 3))
+        ring_x = x + cfg.wip_node_radius - 1
+        assert _pixel(image, ring_x, y + 2) == lane
+
+        qtbot.mouseClick(table, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
+        assert table.selected_sha() == "1"
+        image = table.grab().toImage()
+        assert _pixel(image, 460, y) == QColor(theme.graph_selected)
+        assert all(_pixel(image, x, y + dy) == lane for dy in (-3, 0, 3))
+        assert _pixel(image, ring_x, y + 2) == lane
+        assert _pixel(image, x, line_y) == lane
+        table.set_selected_sha("2")
+        assert _pixel(table.grab().toImage(), x, y) == lane
 
 
 def test_light_branch_tag_and_popup_share_a_paler_fill_than_the_lane(qtbot, qapp):
@@ -199,8 +269,15 @@ def test_scene_restyles_edges_text_selection_and_labels_in_place(qtbot, qapp):
     assert widget._node_items["0"].pen().color() == QColor(_CUSTOM.graph_selection)
     assert widget._node_items["1"].pen().color() == QColor(_CUSTOM.success)
     assert widget._node_items["1"].brush().color() == QColor("#FFFF00")
-    assert widget._node_items["2"].brush().color() == QColor(_CUSTOM.graph_stash)
+    stash = widget._node_items["2"]
+    assert stash.brush().color() == QColor("#FFFF00")
+    widget.set_selected_sha("2")
+    assert stash.pen().color() == stash.brush().color()
+    assert stash.brush().color() == QColor("#FFFF00")
+    widget.set_selected_sha("0")
+    assert stash.brush().color() == QColor("#FFFF00")
     assert widget._node_items["WIP"].pen().color() == QColor(_CUSTOM.graph_wip)
+    assert widget._node_items["WIP"].brush().style() == Qt.BrushStyle.NoBrush
     assert widget.backgroundBrush().color() == QColor(_CUSTOM.bg)
     items = widget.scene().items()
     assert any(isinstance(i, QGraphicsPathItem) and i.zValue() < 0

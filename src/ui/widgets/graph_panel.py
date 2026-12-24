@@ -50,6 +50,7 @@ from PySide6.QtCore import (
     QPoint,
     QPointF,
     QRect,
+    QRectF,
     QSignalBlocker,
     Qt,
     QTimer,
@@ -2161,6 +2162,18 @@ class GraphTableWidget(QWidget):
             # (``BRANCH_RIGHT``, ``BRANCH_LEFT``) do not draw a stub
             # dangling into the empty space below the root commit.
             bot_half_h = nr if row_idx == len(self._rows) - 1 else None
+            is_wip = row_data.get("is_uncommitted", False)
+            if is_wip:
+                # The odd-even clip keeps lines and bends out of the hollow WIP node.
+                painter.save()
+                clip = QPainterPath()
+                clip.addRect(
+                    painter.clipBoundingRect() if painter.hasClipping() else QRectF(self.rect())
+                )
+                radius = self._cfg.wip_node_radius
+                center = QPointF(self._lane_x(lane, lane_w), int(y_center))
+                clip.addEllipse(center, radius, radius)
+                painter.setClipPath(clip, Qt.ClipOperation.IntersectClip)
             _draw_cell_row(
                 painter,
                 cells,
@@ -2173,6 +2186,8 @@ class GraphTableWidget(QWidget):
                 bottom_half_h=bot_half_h,
                 theme=self._theme,
             )
+            if is_wip:
+                painter.restore()
 
     def _draw_row_backgrounds(self, painter: QPainter, header_h: int) -> None:
         dh = self._cfg.row_height
@@ -2541,7 +2556,7 @@ class GraphTableWidget(QWidget):
             radius = self._cfg.wip_node_radius
             wip_c = QColor(self._cfg.selection_color) if is_selected else color
             painter.setPen(QPen(wip_c, 1.5, Qt.PenStyle.DashLine))
-            painter.setBrush(QColor(self._cfg.background_color))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawEllipse(
                 int(cx - radius),
                 int(y_center - radius),
@@ -2550,8 +2565,8 @@ class GraphTableWidget(QWidget):
             )
         elif is_stash:
             radius = self._cfg.wip_node_radius
-            stash_c = QColor(self._cfg.selection_color) if is_selected else color
-            painter.setPen(QPen(stash_c, 1.5, Qt.PenStyle.DashLine))
+            # Selection highlights the row. The stash always matches its lane.
+            painter.setPen(QPen(color, 1.5, Qt.PenStyle.DashLine))
             painter.setBrush(QColor(self._cfg.background_color))
             painter.drawEllipse(
                 int(cx - radius),
@@ -2565,7 +2580,7 @@ class GraphTableWidget(QWidget):
             total_h = bar_h * 3 + gap * 2
             start_y = int(y_center - total_h / 2)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(stash_c)
+            painter.setBrush(color)
             for i in range(3):
                 w = bar_w - abs(i - 1) * int(radius * 0.14)
                 bx = int(cx - w / 2)
@@ -3722,10 +3737,11 @@ def _row_color(row: dict, theme: Theme | None = None) -> QColor:
     kind = _row_kind(row)
     if kind == "wip" or row.get("sha") == "WIP":
         return QColor(theme.graph_wip)
-    if kind == "stash":
-        return QColor(theme.graph_stash)
     if "color_index" in row:
         return _cell_color(row["color_index"], theme)
+    if kind == "stash" and "color" not in row:
+        # Legacy payloads may lack a lane colour altogether.
+        return QColor(theme.graph_stash)
     color = row.get("color", BRANCH_PALETTE[0])
     index = _COLOR_INDICES.get(color.lower())
     return _cell_color(index, theme) if index is not None else QColor(color)

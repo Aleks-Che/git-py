@@ -41,15 +41,28 @@ def _valid_source(url: str) -> bool:
     return bool(path and path.isprintable() and not path.startswith("-"))
 
 
+def looks_like_remote_url(text: str) -> bool:
+    """Recognize URLs and scp-style destinations pasted into a server field."""
+    first = text.partition("/")[0]
+    return bool(re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", text) or "@" in first and ":" in first)
+
+
+def validate_remote_path(remote_path: str) -> None:
+    """Validate a POSIX directory on the selected server, never a repository URL."""
+    if (not isinstance(remote_path, str) or not remote_path.strip() or not remote_path.isprintable()
+            or remote_path.startswith("~") and not remote_path.startswith("~/")
+            or remote_path.startswith("~//") or looks_like_remote_url(remote_path)
+            or re.match(r"^[A-Za-z]:", remote_path) or "\\" in remote_path):
+        raise GitError("Enter a server directory, for example /srv/repos/project or ~/project.")
+
+
 def validate_remote_clone(remote_path: str, url: str) -> None:
     """Check user input before either SSH call. Never echo a rejected URL."""
     if not _valid_source(url):
         raise GitError(_URL_ERROR)
-    if (not remote_path.strip() or not remote_path.isprintable()
-            or remote_path.startswith("~") and not remote_path.startswith("~/")
-            or remote_path in ("~", "~/", "/") or remote_path.startswith("~//")
-            or re.match(r"^[A-Za-z]:", remote_path) or "\\" in remote_path):
-        raise GitError("Enter a server directory, for example /srv/repos/project or ~/project.")
+    validate_remote_path(remote_path)
+    if remote_path in ("~/", "/"):
+        raise GitError("Enter a destination directory like /srv/repos/project or ~/project.")
 
 
 def clone_on_server(
