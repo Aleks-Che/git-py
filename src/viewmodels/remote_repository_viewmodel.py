@@ -7,11 +7,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from src.core.conflict_resolution import ConflictSnapshot
 from src.core.discard import DiscardScope
-from src.core.exceptions import GitError
+from src.core.exceptions import GitError, MergeConflictError, RebaseConflictError
 from src.core.file_edit import TextFileSnapshot, decode_text_file
 from src.core.models import CommitInfo, FileChange, FileContent, FileStatus
 from src.core.remote.clone import validate_remote_path
+from src.core.remote.conflicts import load_conflict, read_conflict_state
 from src.core.remote.file_operations import (
     FileSnapshot,
     ignore_pattern,
@@ -27,21 +29,34 @@ from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.commands import (
     CheckoutCommand,
     CheckoutCommitCommand,
+    CherryPickCommand,
     CommitCommand,
     CreateBranchCommand,
     DeleteBranchCommand,
     DiscardFileCommand,
+    DropCommitCommand,
     GitCommand,
     IgnoreCommand,
+    MergeCommand,
+    RebaseCommand,
     RenameBranchCommand,
     RepairFileStatusCommand,
+    RevertCommand,
+    RevertCommitCommand,
+    SquashCommitsCommand,
     StageDiffLineCommand,
     StopTrackingCommand,
     UnstageDiffLineCommand,
 )
 from src.viewmodels.commit_panel_viewmodel import CommitPanelViewModel
+from src.viewmodels.conflict_editor_viewmodel import ConflictEditorViewModel
 from src.viewmodels.graph_viewmodel import WIP_SHA, GraphViewModel
 from src.viewmodels.remote_file_commands import DeleteFileCommand, RemoteSaveFileCommand
+from src.viewmodels.remote_history_commands import (
+    HistoryCommand,
+    HistoryOrigin,
+    RemoteConflictCommand,
+)
 from src.viewmodels.remote_index_commands import StageFilesCommand
 from src.viewmodels.remote_reset_command import ResetCommand
 from src.viewmodels.repo_tabs_viewmodel import RepoTab
@@ -57,6 +72,7 @@ class RemoteSnapshot:
     operation: str
     total: int
     limit: int
+    conflict: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +88,7 @@ class WriteResult:
     state: dict
     snapshot: RemoteSnapshot | None
     warning: str = ""
+    record: bool = True
 
 
 @dataclass(frozen=True)
@@ -118,19 +135,29 @@ def _workdir_groups(raw: dict[str, int]) -> dict[str, list[FileChange]]:
     return {name: changes for name, changes in groups.items() if changes}
 
 
+def _tip(repo: RemoteRepositoryManager, name: str) -> str | None:
+    return next((b.target_sha for b in repo.branches if b.name == name and not b.is_remote),
+                next((b.target_sha for b in repo.branches if b.name == name), None))
+
+
 def _snapshot(repo: RemoteRepositoryManager, limit: int) -> RemoteSnapshot:
     raw = repo.get_raw_status()
     rows, error = GraphViewModel._compute_graph(repo, history_limit=limit, raw_status=raw)
     if error:
         raise GitError(error)
     operation = repo.write_blocker if not repo.is_bare else ""
+    conflict = read_conflict_state(repo) if operation else None
     if repo.is_rebase_in_progress():
         operation = "Rebase in progress"
     elif repo.is_merge_in_progress():
         operation = "Merge in progress"
+    elif conflict:
+        operation = f"{conflict['operation'].capitalize()} in progress"
+    if conflict and conflict.get("unsupported"):
+        operation = conflict["unsupported"]
     return RemoteSnapshot(
         repo, rows, BranchPanelViewModel._compute_branch_data(repo), _workdir_groups(raw),
-        repo.head_info(), operation, repo.count_all_history(), limit,
+        repo.head_info(), operation, repo.count_all_history(), limit, conflict,
     )
 
 
@@ -144,6 +171,8 @@ class RemoteRepositoryViewModel(QObject):
     error_occurred = Signal(str)
     command_requested = Signal(object)
     review_ready = Signal(object)
+    conflict_state_changed = Signal(object)
+    conflict_editor_changed = Signal(object)
     commit_created = Signal()
     file_saved = Signal()
 
@@ -160,6 +189,9 @@ class RemoteRepositoryViewModel(QObject):
         self._editor_limit = self._config["file_editor_max_bytes"]
         self.writing = False
         self._stale = False
+        self._origin: HistoryOrigin | None = None
+        self._editors: dict[str, ConflictEditorViewModel] = {}
+        self._active_editor: ConflictEditorViewModel | None = None
         self.graph = _RemoteGraphViewModel(parent=self, history_limit=self._page)
         self.graph.more_requested.connect(self._more)
         self.graph.commit_selected.connect(self.select_commit)
@@ -175,15 +207,18 @@ class RemoteRepositoryViewModel(QObject):
         self._history = LatestWorker(self)
         self._detail = LatestWorker(self)
         self._review = LatestWorker(self)
+        self._conflict_read = LatestWorker(self)
+        self._conflict_read.finished.connect(self._conflict_loaded)
         self._review.finished.connect(self._reviewed)
         self._history.finished.connect(self._apply)
         self._detail.finished.connect(self._show_detail)
-        for worker in (self._history, self._detail, self._review):
+        for worker in (self._history, self._detail, self._review, self._conflict_read):
             worker.failed.connect(self._failed)
             worker.busy_changed.connect(self._activity)
 
     def _activity(self) -> None:
-        busy = self.writing or self._history.busy or self._detail.busy or self._review.busy
+        busy = (self.writing or self._history.busy or self._detail.busy
+                or self._review.busy or self._conflict_read.busy)
         if self.busy != busy:
             self.busy = busy
             self.busy_changed.emit(self.busy)
@@ -212,8 +247,10 @@ class RemoteRepositoryViewModel(QObject):
         self._history.invalidate()
         self._detail.invalidate()
         self._review.invalidate()
+        self._conflict_read.invalidate()
         self.tab = None
         self.snapshot = None
+        self._update_conflicts(None)
         self.pending_review = None
         self.branches.set_repository(None)
         self.graph.apply(None)
@@ -223,10 +260,12 @@ class RemoteRepositoryViewModel(QObject):
     def refresh(self) -> None:
         if self.tab and not self.writing and not self._history.busy:
             self._review.invalidate()
+            self._conflict_read.invalidate()
             self._read_history(self.snapshot.limit if self.snapshot else self._page)
 
     def _more(self) -> None:
-        if self.snapshot and not self.writing and not self._history.busy and not self._stale:
+        if (self.snapshot and not self.writing and not self._history.busy and not self._stale
+                and not self.snapshot.conflict):
             self._read_history(self.snapshot.limit + self._page, self.snapshot.manager)
 
     def _read_history(self, limit: int, previous: RemoteRepositoryManager | None = None) -> None:
@@ -244,10 +283,12 @@ class RemoteRepositoryViewModel(QObject):
 
         self._history.submit((tab.key, limit, previous is not None), read)
 
-    def _apply(self, key, snapshot: RemoteSnapshot) -> None:
+    def _apply(self, key, snapshot: RemoteSnapshot, origin: HistoryOrigin | None = None) -> None:
         _, _, more = key
+        previous = self.conflict_state()
         self._stale = False
         self.snapshot = snapshot
+        self._update_conflicts(previous, origin)
         self.pending_review = None
         self.branches.set_repository(snapshot.manager, refresh=False)
         self.branches._apply_branch_data(snapshot.references)
@@ -265,6 +306,8 @@ class RemoteRepositoryViewModel(QObject):
 
     def select_commit(self, sha: str) -> None:
         if not self.snapshot or self.writing:
+            return
+        if self.can_resolve:
             return
         if sha == WIP_SHA:
             self.show_workdir()
@@ -368,33 +411,57 @@ class RemoteRepositoryViewModel(QObject):
         def write() -> WriteResult:
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
                 repo = snap.manager.reader(transport)
-                verify_snapshot(repo)
+                resuming = isinstance(current, RemoteConflictCommand) and action == "execute"
+                if not resuming:
+                    verify_snapshot(repo)
+                    if isinstance(current, MergeCommand | RebaseCommand) and action == "execute":
+                        for name in current.reviewed_refs:
+                            if _tip(repo, name) != _tip(snap.manager, name):
+                                raise GitError("A selected branch changed. Review its new tip.")
                 repo.defer_refresh = True
                 current._repo = repo
-                if action == "undo":
-                    current.undo()
-                else:
-                    current.execute()
-                # Do not keep the whole cached graph in every history entry.
-                state = dict(vars(current), _repo=RemoteRepositoryManager(transport))
+                paused = False
+                try:
+                    if action == "undo":
+                        current.undo()
+                    else:
+                        current.execute()
+                except (MergeConflictError, RebaseConflictError):
+                    if not isinstance(current, HistoryCommand) or action != "execute":
+                        raise
+                    paused = True
                 repo.defer_refresh = False
+                warning = getattr(current, "warning", "")
+                updated = None
                 try:
                     repo.refresh()
-                    return WriteResult(state, _snapshot(repo, snap.limit))
+                    if (isinstance(current, HistoryCommand) and action == "execute"
+                            and not paused and (not resuming or current.finished)):
+                        current.capture_remote_result()
+                    updated = _snapshot(repo, snap.limit)
                 except Exception:
-                    return WriteResult(
-                        state, None,
-                        "Saved on the server, but refresh failed. Refresh before continuing.",
+                    warning = (
+                        "Conflict on the server. Refresh to load the operation."
+                        if paused else
+                        "Saved on the server, but refresh failed. Refresh before continuing."
                     )
+                # Do not keep the whole cached graph in every history entry.
+                state = dict(vars(current), _repo=RemoteRepositoryManager(transport))
+                record = (not isinstance(current, HistoryCommand) or action != "execute"
+                          or bool(current.remote_result))
+                return WriteResult(state, updated, warning, record)
 
         return write
 
     def write_succeeded(self, command: GitCommand, action: str, result: WriteResult) -> None:
         if result.snapshot:
-            self._apply((self.tab.key, result.snapshot.limit, False), result.snapshot)
+            origin = (command.remote_origin if isinstance(command, HistoryCommand)
+                      and not result.warning else None)
+            self._apply((self.tab.key, result.snapshot.limit, False), result.snapshot, origin)
         else:
             self._stale = True
             self.show_workdir()
+        if result.warning:
             self.error_occurred.emit(result.warning)
         if action == "execute":
             if isinstance(command, CommitCommand):
@@ -564,3 +631,169 @@ class RemoteRepositoryViewModel(QObject):
                 RemoteSaveFileCommand, data.path, data.data, text,
                 original=data, limit=self._editor_limit,
             )
+
+    def merge_branch(self, source: str, target: str | None = None, *, no_ff: bool = False) -> None:
+        self._request(MergeCommand, source, target=target, no_ff=no_ff)
+
+    def rebase_branch(self, upstream: str) -> None:
+        self._request(RebaseCommand, upstream)
+
+    def cherry_pick(self, sha: str, *, auto_commit: bool = False) -> None:
+        self._request(CherryPickCommand, sha, auto_commit=auto_commit)
+
+    def revert(self, sha: str) -> None:
+        self._request(RevertCommand, sha)
+
+    def revert_commit(self, sha: str, mainline: int = 0) -> None:
+        config = load_config(self._config_path) if self._config_path else self._config
+        try:
+            author = (None if config["use_default_git_credentials"]
+                      else load_author_signature(config))
+        except (TypeError, ValueError):
+            self.error_occurred.emit("Check the configured Git author.")
+            return
+        self._request(RevertCommitCommand, sha, author=author, mainline=mainline)
+
+    def drop_commit(self, sha: str) -> None:
+        self._request(DropCommitCommand, sha)
+
+    def squash_commits(self, shas: list[str], message: str) -> None:
+        self._request(SquashCommitsCommand, shas, message)
+
+    @property
+    def can_resolve(self) -> bool:
+        state = self.snapshot.conflict if self.snapshot else None
+        return bool(state and not state.get("unsupported"))
+
+    @property
+    def can_resume(self) -> bool:
+        return self.can_resolve and not self.busy and not self._stale
+
+    def allows(self, command: GitCommand, action: str) -> bool:
+        if action == "execute" and isinstance(command, RemoteConflictCommand):
+            return self.can_resume
+        return self.can_write
+
+    def conflict_state(self) -> dict | None:
+        state = self.snapshot.conflict if self.snapshot else None
+        if not state:
+            return None
+        result = dict(state, conflicting_paths=list(state["conflicting_paths"]))
+        result["can_continue"] = self.can_resolve
+        result["auto_commit"] = self._origin.auto_commit if self._origin else True
+        label = self._origin.source if self._origin else ""
+        if state["operation"] == "merge":
+            result.update(source=label or state["source_oid"][:12], target=state["target_branch"])
+        elif state["operation"] == "rebase":
+            result["upstream"] = label or state["onto_oid"][:12]
+        return result
+
+    def _update_conflicts(
+        self, previous: dict | None, origin: HistoryOrigin | None = None,
+    ) -> None:
+        state = self.snapshot.conflict if self.snapshot else None
+        same = bool(previous and state and previous["identity"] == state["identity"])
+        if not same:
+            self._origin = origin if state else None
+        paths = state["conflicting_paths"] if same else ()
+        for path in list(self._editors):
+            if path not in paths:
+                editor = self._editors.pop(path)
+                if self._active_editor is editor:
+                    self.close_conflict_editor()
+                editor.cancel_ai()
+                editor.deleteLater()
+        if previous or state:
+            self.conflict_state_changed.emit(self.conflict_state() or {
+                "in_progress": False, "conflicting_paths": [],
+            })
+
+    @property
+    def active_editor(self) -> ConflictEditorViewModel | None:
+        return self._active_editor
+
+    def has_conflict_editor(self, editor: ConflictEditorViewModel) -> bool:
+        return editor in self._editors.values()
+
+    def close_conflict_editor(self) -> None:
+        self._conflict_read.invalidate()
+        self._active_editor = None
+        self.conflict_editor_changed.emit(None)
+
+    def open_conflict(self, path: str, *, reload: bool = False) -> ConflictEditorViewModel | None:
+        state = self.conflict_state()
+        if not self.can_resume or path not in state["conflicting_paths"]:
+            return None
+        if not reload and path in self._editors:
+            self._active_editor = self._editors[path]
+            self.conflict_editor_changed.emit(self._active_editor)
+            return self._active_editor
+        tab, snap, multiplex = self.tab, self.snapshot, self._multiplex
+
+        def read():
+            with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
+                repo = snap.manager.reader(transport)
+                current = read_conflict_state(repo)
+                if not current or current["identity"] != state["identity"]:
+                    raise GitError("The operation changed. Refresh the checkout.")
+                return load_conflict(repo, path)
+
+        self._conflict_read.submit((state["identity"], path), read)
+        return None
+
+    def _conflict_loaded(self, key, file: ConflictSnapshot) -> None:
+        state = self.conflict_state()
+        if not state or key != (state["identity"], file.path):
+            return
+        editor = ConflictEditorViewModel(self, self._config_path)
+        editor.error_occurred.connect(self.error_occurred)
+        editor.set_snapshot(file)
+        if not editor.snapshot:
+            editor.deleteLater()
+            return
+        # A failed reload must leave the current draft available for copying.
+        previous = self._editors.get(file.path)
+        self._editors[file.path] = self._active_editor = editor
+        self.conflict_editor_changed.emit(editor)
+        if previous:
+            previous.cancel_ai()
+            previous.deleteLater()
+
+    def _resume(self, action: str, **kwargs) -> bool:
+        if not self.can_resume:
+            self.error_occurred.emit("Wait for the current operation or refresh first.")
+            return False
+        command = RemoteConflictCommand(
+            self.snapshot.manager, self.conflict_state(), self._origin, action, **kwargs,
+        )
+        self.command_requested.emit(command)
+        return self.writing
+
+    def resolve_conflict_bytes(
+        self, path: str, resolution: bytes | None, *, snapshot: ConflictSnapshot | None = None,
+        side: str | None = None,
+    ) -> bool:
+        return self._resume("resolve", path=path, data=resolution, snapshot=snapshot, side=side)
+
+    def continue_operation(self) -> None:
+        self._resume("continue")
+
+    def complete_merge_after_conflict(
+        self, source: str, parent_oid: str | None, target: str | None,
+    ) -> None:
+        state = self.conflict_state()
+        if (not state or state["operation"] != "merge"
+                or parent_oid is not None and parent_oid != state["target_oid"]
+                or target is not None and target != state["target_branch"]
+                or (source not in (state["source_oid"], state["source_oid"][:12])
+                    and _tip(self.snapshot.manager, source) != state["source_oid"])):
+            self.error_occurred.emit("The merge changed. Refresh before continuing.")
+            return
+        self.continue_operation()
+
+    def abort_operation(self, operation: str) -> None:
+        state = self.conflict_state()
+        if not state or state["operation"] != operation:
+            self.error_occurred.emit("The operation changed. Refresh the checkout.")
+            return
+        self._resume("abort")

@@ -202,12 +202,16 @@ def test_interface_settings_apply_to_open_window_and_survive_restart(
             assert isinstance(dialog, SettingsDialog)
             appearance = dialog._appearance
             dialog._tabs.setCurrentWidget(appearance)
+            assert appearance._fields["repo_tab_layout"].currentData() == "inline"
             for key, value in (
                 ("theme", "light"), ("graph_font_size", 15), ("diff_font_size", 14),
+                ("repo_tab_layout", "stacked"),
                 ("diff_split", True), ("image_diff_mode", "swipe"),
             ):
                 field = appearance._fields[key]
                 field.setCurrentIndex(field.findData(value))
+            assert appearance._tab_label.stacked
+            assert not window._repo_bar._tab_bar.stacked
             appearance._swatches[1].click()
             dialog._tabs.setCurrentWidget(dialog._shortcuts)
             for key, sequence in (
@@ -229,6 +233,7 @@ def test_interface_settings_apply_to_open_window_and_survive_restart(
 
     def check(view):
         assert current_theme().name == "light"
+        assert view._repo_bar._tab_bar.stacked
         assert current_theme().branch_colors[1] == "#694FA0"
         assert view._graph_table.font().pointSize() == 15
         assert view._diff_view._editor.font().pointSize() == 14
@@ -263,6 +268,8 @@ def test_failed_settings_write_and_cancel_preserve_live_theme(
     dialog.settings_saved.connect(window._apply_interface_settings)
     field = dialog._appearance._fields["theme"]
     field.setCurrentIndex(field.findData("dark"))
+    layout = dialog._appearance._fields["repo_tab_layout"]
+    layout.setCurrentIndex(layout.findData("stacked"))
     dialog._shortcuts._editors["undo"].setKeySequence(QKeySequence("Alt+F8"))
     warning = Mock()
     monkeypatch.setattr(QMessageBox, "warning", warning)
@@ -271,6 +278,7 @@ def test_failed_settings_write_and_cancel_preserve_live_theme(
     warning.assert_called_once()
     dialog.reject()
     assert current_theme().name == "light"
+    assert not window._repo_bar._tab_bar.stacked
     assert window._action_undo.shortcut() == QKeySequence("Ctrl+Z")
     assert window.close()
     assert load_config(path)["theme"] == "light"

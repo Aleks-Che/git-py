@@ -69,6 +69,7 @@ _CONFIG_REPLACE_LOCK = Lock()
 _DEFAULT_CONFIG: dict[str, Any] = {
     "ai": AISettings().to_dict(),
     "theme": "dark",
+    "repo_tab_layout": "inline",
     "branch_colors": [],  # Empty selects the current theme's default palette.
     "graph_font_size": 0,  # 0 inherits the default point size.
     "diff_font_size": 0,
@@ -298,6 +299,8 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
     ]
     if config["theme"] not in ("dark", "light"):
         config["theme"] = defaults["theme"]
+    if config["repo_tab_layout"] not in ("inline", "stacked"):
+        config["repo_tab_layout"] = defaults["repo_tab_layout"]
     colors = config["branch_colors"]
     if (not isinstance(colors, list) or len(colors) not in (0, len(BRANCH_PALETTE))
             or any(not isinstance(c, str) or not re.fullmatch(r"#[a-fA-F0-9]{6}", c)

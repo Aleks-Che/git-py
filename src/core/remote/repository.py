@@ -215,7 +215,9 @@ class RemoteRepositoryManager(RemoteFilesMixin):
     def write_blocker(self) -> str:
         if self.is_bare:
             return "A working tree is required for this operation."
-        if self._state.markers or any(
+        # Some Git versions retain REBASE_HEAD after the last --continue.
+        # Only the rebase directory (or an unmerged index) denotes a pause.
+        if self._state.markers - {b"REBASE_HEAD"} or any(
             item.status == FileStatus.CONFLICTED for item in self.get_status()
         ):
             return "Finish the operation in progress on the server and refresh first."

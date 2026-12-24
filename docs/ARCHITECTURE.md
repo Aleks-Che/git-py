@@ -25,6 +25,11 @@
   режимы и OID индекса, проверяет маркеры незавершённых операций.
   Запись обычного файла передаёт байты через stdin и проверяет исходную
   версию перед заменой. Путь SSH не передаётся локальной файловой системе.
+  В R5 `sequences.py` управляет merge, rebase, cherry-pick, revert и их
+  продолжением или отменой. `conflicts.py` проверяет состояние операции,
+  читает три стадии индекса и сохраняет решение. `rewrite.py` реализует
+  squash и drop. При конфликте слой Core возвращает типизированную ошибку
+  с путями и идентификаторами коммитов.
 - `core/repository.py` содержит класс `RepositoryManager` для открытия, создания, клонирования и получения состояния репозитория (HEAD, ветки, теги, stash, статус файлов).
 - `core/submodules.py` и `core/submodule_inventory*.py` сопоставляют объявления
   подмодулей, адреса, gitlink и состояние рабочих копий. `core/submodule_operations.py`
@@ -38,6 +43,12 @@
 ### 2. Application Logic (ViewModel-слой)
 Хранит состояние UI, обрабатывает команды пользователя, вызывает Core и управляет undo/redo.
 **Модули:**
+- `viewmodels/remote_history_commands.py` связывает общие команды истории
+  с SSH. `RemoteRepositoryViewModel` хранит исходную ветку, цель и черновики
+  текущего шага. При паузе в очередь записи допускается только
+  `RemoteConflictCommand`. Решение отдельных файлов, продолжение и отмена
+  проходят через очередь вкладки. Завершённая операция даёт одну запись
+  в истории команд, если состояние изменилось.
 - `viewmodels/main_viewmodel.py` – центральный диспетчер, владеет `RepositoryManager`, `CommandProcessor`, предоставляет свойства/сигналы для всех панелей. verb-методы: `commit_changes`, `checkout_branch`, `merge_branch(no_ff=False)`, `rebase_branch`, `cherry_pick`, `revert`, `reset_local_branch_to_remote(name)` (деструктивный hard-reset, **минует** `CommandProcessor` — диалог в UI компенсирует), `fetch_and_checkout_remote_branch`, `push_changes`, `pull_changes`, `fetch_changes`, `clone_repository`, `stash_push/pop/apply/drop`, `create_branch`/`delete_branch`/`rename_branch`, `add_remote`/`remove_remote`. Helpers: `repository_manager()`, `local_branch_exists(name)`.
 - `viewmodels/graph_viewmodel.py` – вычисление структуры графа коммитов (DAG), маппинг веток и тегов, обновление при fetch/изменениях.
 - `viewmodels/commit_panel_viewmodel.py` – состояние WIP (изменённые/индексированные файлы), управление staging/unstaging, сообщение коммита.

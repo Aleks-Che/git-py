@@ -22,6 +22,8 @@ from html import escape
 from pathlib import PurePosixPath
 
 from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
     QEvent,
     QPoint,
     QPointF,
@@ -31,6 +33,7 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    QVariantAnimation,
     Signal,
 )
 from PySide6.QtGui import (
@@ -60,7 +63,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.ui.icons import spinner_icon
-from src.utils.theme import current_theme, watch_theme
+from src.utils.theme import Theme, current_theme, watch_theme
 from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.repo_tabs_viewmodel import RepoTab, RepoTabViewModel
 
@@ -103,8 +106,8 @@ def _chevron_icon() -> QIcon:
     return QIcon(pixmap)
 
 
-def _draw_folder(painter: QPainter, color: str) -> None:
-    pen = QPen(QColor(color), 1.3)
+def _draw_folder(painter: QPainter, color: QColor) -> None:
+    pen = QPen(color, 1.3)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
     path = QPainterPath(QPointF(1.5, 3))
@@ -127,13 +130,52 @@ def _draw_branch(painter: QPainter) -> None:
         painter.drawEllipse(QPointF(x, y), 1.55, 1.55)
 
 
-class _TabLabelWidget(QWidget):
-    """Reserve the same space for active, inactive and busy states."""
+def _mix(start: QColor, end: QColor, progress: float) -> QColor:
+    if progress <= 0:
+        return start
+    if progress >= 1:
+        return end
+    return QColor.fromRgbF(*(
+        a + (b - a) * progress for a, b in zip(start.getRgbF(), end.getRgbF(), strict=True)
+    ))
 
-    def __init__(self, tab: RepoTab, branch: str, parent: QWidget) -> None:
+
+class _TabMotion:
+    """Keep the two fades with the stable tab button, even when its label changes."""
+
+    def __init__(self, owner: QWidget, tabs: QTabBar) -> None:
+        self.hover = QVariantAnimation(owner)
+        self.selection = QVariantAnimation(owner)
+        for animation, duration in ((self.hover, 150), (self.selection, 200)):
+            animation.setDuration(duration)
+            animation.setStartValue(0.0)
+            animation.setEndValue(1.0)
+            animation.setEasingCurve(QEasingCurve.Type.InOutQuad)
+            animation.valueChanged.connect(tabs.update)
+
+    def set_state(self, selected: bool, hovered: bool, *, animate: bool) -> None:
+        for fade, on in ((self.selection, selected), (self.hover, hovered)):
+            target = fade.duration() if on else 0
+            if not animate:
+                fade.stop()
+                fade.setCurrentTime(target)
+                continue
+            direction = QAbstractAnimation.Direction
+            fade.setDirection(direction.Forward if on else direction.Backward)
+            if fade.currentTime() != target and fade.state() == QAbstractAnimation.State.Stopped:
+                fade.start()
+
+
+class RepoTabLabelWidget(QWidget):
+    """Draw the same repository label in the tab strip and the settings preview."""
+
+    def __init__(
+        self, tab: RepoTab, branch: str, parent: QWidget, *, stacked: bool = False,
+        motion: _TabMotion | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self._selected = self._hovered = False
+        self.motion = motion
         self.icon = QIcon()
         self.branch = branch
         self._name = (PurePosixPath(tab.path).name or tab.path) if tab.target else tab.label
@@ -143,70 +185,98 @@ class _TabLabelWidget(QWidget):
         self._name_font.setWeight(QFont.Weight.DemiBold)
         self._detail_font = self.font()
         self._detail_font.setPixelSize(12)
-        detail = QFontMetrics(self._detail_font)
-        # 16px icon, 7px gap, then the name, optional SSH host and branch.
-        self._host_width = min(78, detail.horizontalAdvance(self._host))
-        self._badge_width = min(124, detail.horizontalAdvance(branch) + 28) if branch else 0
-        extra = self._host_width + (8 + self._badge_width if branch else 0)
-        self._name_width = min(
-            140, 250 - extra, QFontMetrics(self._name_font).horizontalAdvance(self._name) + 2,
-        )
-        self.setFixedSize(11 + 23 + self._name_width + extra, 24)
+        self.configure(stacked)
 
-    def set_state(self, selected: bool, hovered: bool) -> None:
-        if (self._selected, self._hovered) != (selected, hovered):
-            self._selected, self._hovered = selected, hovered
-            self.update()
+    def configure(self, stacked: bool, *, preview_theme: Theme | None = None) -> None:
+        """Use the full text column for the branch when it has its own row."""
+        self.stacked = stacked
+        self._preview_theme = preview_theme
+        detail = QFontMetrics(self._detail_font)
+        host_width = min(78, detail.horizontalAdvance(self._host))
+        name_width = QFontMetrics(self._name_font).horizontalAdvance(self._name) + 2
+        branch_width = detail.horizontalAdvance(self.branch)
+        if stacked:
+            # Keep short tabs equally wide. Leave space for the icon tile and ×.
+            name_width = min(name_width, 235 - host_width)
+            column = min(235, max(110, name_width + host_width, branch_width + 19))
+            self._name_rect = QRect(44, 1 if self.branch else 10, name_width, 18)
+            self._branch_rect = QRect(44, 19, column, 18)
+            self.setFixedSize(44 + column, 38)
+        else:
+            badge = min(124, branch_width + 28) if self.branch else 0
+            extra = host_width + (8 + badge if badge else 0)
+            name_width = min(140, 250 - extra, name_width)
+            self._name_rect = QRect(34, 0, name_width, 24)
+            self._branch_rect = QRect(42 + name_width + host_width, 2, badge, 20)
+            self.setFixedSize(34 + name_width + extra, 24)
+        self._host_rect = self._name_rect.translated(name_width, 0)
+        self._host_rect.setWidth(host_width)
+        self.update()
+
+    def _draw_icon(self, painter: QPainter, theme: Theme, highlight: float) -> None:
+        painter.save()
+        if self.stacked:
+            painter.setBrush(QColor(theme.stash_hover if self._host else theme.bg_info))
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.drawRoundedRect(QRectF(8, 5, 28, 28), 6, 6)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.translate(14, 11)
+        else:
+            painter.translate(11, 4)
+        if self.icon.isNull():
+            color = _mix(QColor(theme.text_dim), QColor(theme.link), highlight)
+            _draw_folder(painter, QColor(theme.link) if self.stacked else color)
+        else:
+            self.icon.paint(painter, QRect(0, 0, 16, 16))
+        painter.restore()
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
-        theme = current_theme()
-        selected = self._selected
-        muted = theme.text_dim if theme.name == "light" else theme.text
+        theme = self._preview_theme or current_theme()
+        # The static settings preview always depicts the selected tab.
+        selected = self.motion.selection.currentValue() if self.motion else 1.0
+        hover = self.motion.hover.currentValue() if self.motion else 0.0
+        highlight = max(selected, hover)
+        muted = QColor(theme.text_dim if theme.name == "light" else theme.text)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.translate(11, 0)
-        if self.icon.isNull():
-            painter.save()
-            painter.translate(0, 4)
-            _draw_folder(painter, theme.link if selected else theme.text_dim)
-            painter.restore()
-        else:
-            self.icon.paint(painter, QRect(0, 4, 16, 16))
-
+        self._draw_icon(painter, theme, highlight)
         font = QFont(self._name_font)
-        if not selected:
+        if selected < 0.5:
             font.setWeight(QFont.Weight.Medium)
         painter.setFont(font)
-        painter.setPen(QColor(theme.text if selected or self._hovered else muted))
-        x = 23
+        painter.setPen(_mix(muted, QColor(theme.text), highlight))
         align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         elide = Qt.TextElideMode.ElideMiddle
-        name = painter.fontMetrics().elidedText(self._name, elide, self._name_width)
-        painter.drawText(QRect(x, 0, self._name_width, 24), align, name)
-        x += self._name_width
+        name = painter.fontMetrics().elidedText(self._name, elide, self._name_rect.width())
+        painter.drawText(self._name_rect, align, name)
         painter.setFont(self._detail_font)
         if self._host:
             painter.setPen(QColor(theme.stash_text))
-            host = painter.fontMetrics().elidedText(self._host, elide, self._host_width)
-            painter.drawText(QRect(x, 0, self._host_width, 24), align, host)
-            x += self._host_width
+            host = painter.fontMetrics().elidedText(self._host, elide, self._host_rect.width())
+            painter.drawText(self._host_rect, align, host)
         if self.branch:
-            x += 8
-            fill = QColor(theme.bg_info if selected else theme.text)
-            if not selected:
-                fill.setAlpha(18)
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(fill)
-            painter.drawRoundedRect(QRectF(x, 2, self._badge_width, 20), 5, 5)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(theme.link if selected else muted), 1.2))
+            row = self._branch_rect
+            if not self.stacked:
+                # Composite the two fills separately so the translucent idle
+                # badge cannot turn into a dark opaque patch halfway through.
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setOpacity(18 / 255)
+                painter.setBrush(QColor(theme.text))
+                painter.drawRoundedRect(row, 5, 5)
+                painter.setOpacity(selected)
+                painter.setBrush(QColor(theme.bg_info))
+                painter.drawRoundedRect(row, 5, 5)
+                painter.setOpacity(1)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                row = row.adjusted(6, 0, -6, 0)
+            painter.setPen(QPen(_mix(muted, QColor(theme.link), selected), 1.2))
             painter.save()
-            painter.translate(x + 6, 5.5)
+            painter.translate(row.x(), row.y() + (row.height() - 13) / 2)
             _draw_branch(painter)
             painter.restore()
-            width = self._badge_width - 28
-            text = painter.fontMetrics().elidedText(self.branch, elide, width)
-            painter.drawText(QRect(x + 22, 0, width, 24), align, text)
+            text_rect = row.adjusted(16, 0, 0, 0)
+            text = painter.fontMetrics().elidedText(self.branch, elide, text_rect.width())
+            painter.drawText(text_rect, align, text)
         painter.end()
 
 
@@ -216,6 +286,11 @@ class _RepoTabsWidget(QTabBar):
     # A nonempty QTabBar forces a current tab. Restored SSH tabs can be
     # dormant until an explicit selection, even if Qt internally picked #0.
     _dormant = False
+    _drawing_bar = False
+
+    @property
+    def stacked(self) -> bool:
+        return bool(self.property("stacked"))
 
     def set_dormant(self, dormant: bool) -> None:
         if self._dormant != dormant:
@@ -239,7 +314,9 @@ class _RepoTabsWidget(QTabBar):
         # the two tab buttons together when dragging or scrolling a tab.
         option.text = ""
         option.icon = QIcon()
-        if self._dormant:
+        # Qt also requests this option outside paintEvent to build the opaque
+        # floating tab during a drag. Preserve its native selected appearance.
+        if self._dormant or self._drawing_bar:
             option.state &= ~QStyle.StateFlag.State_Selected
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
@@ -262,20 +339,72 @@ class _RepoTabsWidget(QTabBar):
         super().keyPressEvent(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
-        super().paintEvent(event)
+        self._drawing_bar = True
+        try:
+            super().paintEvent(event)
+        finally:
+            self._drawing_bar = False
+        theme = current_theme()
         painter = QPainter(self)
-        painter.setPen(QColor(current_theme().border))
-        for index in range(1, self.count()):
-            if self.currentIndex() in (index - 1, index) or not self.isTabVisible(index):
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        previous = 0.0
+        for index in range(self.count()):
+            if not self.isTabVisible(index):
                 continue
+            button = self.tabButton(index, QTabBar.ButtonPosition.RightSide)
+            if button is None:
+                continue
+            hover = button.motion.hover.currentValue()
+            selected = button.motion.selection.currentValue()
             rect = self.tabRect(index)
-            if rect.left() > 0:
+            if not self.stacked and rect.left() > 0:
+                painter.setOpacity(1 - max(previous, selected, hover))
+                painter.setPen(QColor(theme.border))
                 painter.drawLine(rect.left(), 10, rect.left(), 26)
+            previous = max(hover, selected)
+            if hover or selected:
+                # tabRect is the destination. The buttons track the actual
+                # location while Qt slides the tabs into their new positions.
+                label = self.tabButton(index, QTabBar.ButtonPosition.LeftSide)
+                if label is not None:
+                    rect.moveLeft(label.x())
+                self._paint_feedback(painter, theme, rect, hover, selected)
         painter.end()
+
+    def _paint_feedback(
+        self, painter: QPainter, theme: Theme, rect: QRect, hover: float, selected: float,
+    ) -> None:
+        # Inline tabs join the toolbar below. The lower corners are clipped
+        # by the tab bar. Stacked tabs have all four corners visible.
+        box = QRectF(rect).adjusted(
+            0.5, 0.5, -5.5 if self.stacked else -2.5, -0.5 if self.stacked else 8,
+        )
+        accent = QColor(theme.link)
+        if selected:
+            painter.setOpacity(selected)
+            painter.setBrush(QColor(theme.bg if self.stacked else theme.bg_panel))
+            painter.setPen(QPen(accent if self.stacked else QColor(theme.border), 1))
+            painter.drawRoundedRect(box, 8, 8)
+        if hover:
+            fill = QColor(accent)
+            fill.setAlphaF(0.14)
+            edge = QColor(accent)
+            edge.setAlphaF(0.4)
+            painter.setOpacity(hover * (1 - 0.72 * selected))
+            painter.setBrush(fill)
+            painter.setPen(QPen(edge, 1))
+            painter.drawRoundedRect(box, 8, 8)
+        if selected and not self.stacked:
+            # Reveal the accent from the centre without changing any hit area.
+            inset = 7 + (1 - selected) * (box.width() - 14) * 0.4
+            painter.setOpacity(selected)
+            painter.setPen(QPen(accent, 2))
+            painter.drawLine(QPointF(box.left() + inset, 1), QPointF(box.right() - inset, 1))
 
     def tabSizeHint(self, index: int) -> QSize:  # noqa: N802
         label = self.tabButton(index, QTabBar.ButtonPosition.LeftSide)
-        return QSize((label.width() if label else 60) + 31, 37)
+        width = label.width() if label else 60
+        return QSize(width + 36, 48) if self.stacked else QSize(width + 31, 37)
 
     def minimumTabSizeHint(self, index: int) -> QSize:  # noqa: N802
         return self.tabSizeHint(index)
@@ -295,20 +424,12 @@ class _CloseTabButton(QWidget):
 
     clicked_signal = Signal(QPoint)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QTabBar) -> None:
         super().__init__(parent)
-        self._show_glyph = False
+        self.motion = _TabMotion(self, parent)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setFixedSize(26, 20)
         self.setAccessibleName("Close repository tab")
-
-    # -- hover state ----------------------------------------------------
-
-    def set_glyph_visible(self, visible: bool) -> None:
-        """Show / hide the ``×`` glyph."""
-        if self._show_glyph != visible:
-            self._show_glyph = visible
-            self.update()
 
     # -- Qt overrides --------------------------------------------------
 
@@ -325,11 +446,13 @@ class _CloseTabButton(QWidget):
             self.clicked_signal.emit(self.mapToParent(event.position().toPoint()))
 
     def paintEvent(self, _event: object) -> None:  # noqa: N802
-        if not self._show_glyph and not self.underMouse():
+        opacity = max(self.motion.hover.currentValue(), self.motion.selection.currentValue())
+        if not opacity:
             return
         theme = current_theme()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setOpacity(opacity)
         if self.underMouse():
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QColor(theme.bg_selected_inactive))
@@ -385,19 +508,13 @@ class RepoBarWidget(QWidget):
         )
         self._tab_bar.setDrawBase(False)
         self._tab_bar.setMouseTracking(True)
+        self._tab_bar.setAttribute(Qt.WidgetAttribute.WA_Hover)
         self._tab_bar.installEventFilter(self)
         self._tab_bar.currentChanged.connect(self._on_tab_selected)
         self._tab_bar.tabMoved.connect(self._on_tab_moved)
         self._tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._tab_bar.customContextMenuRequested.connect(self._on_tab_context_menu)
         layout.addWidget(self._tab_bar, alignment=Qt.AlignmentFlag.AlignBottom)
-
-        # Delay hiding so the mouse can move from tab to × without
-        # the glyph disappearing.
-        self._hide_timer = QTimer(self)
-        self._hide_timer.setSingleShot(True)
-        self._hide_timer.setInterval(200)
-        self._hide_timer.timeout.connect(self._on_hide_timer)
 
         self._add_btn = QPushButton("+", self)
         self._add_btn.setObjectName("repo-add-btn")
@@ -430,6 +547,21 @@ class RepoBarWidget(QWidget):
 
         self._rebuild_tabs()
 
+    def set_tab_layout(self, layout: str) -> None:
+        """Change the label layout without reselecting or reopening any session."""
+        stacked = layout == "stacked"
+        tabs = self._tab_bar
+        if stacked == tabs.stacked:
+            return
+        tabs.setProperty("stacked", stacked)
+        tabs.style().unpolish(tabs)
+        tabs.style().polish(tabs)
+        self.setFixedHeight(60 if stacked else 42)
+        self.layout().setAlignment(
+            tabs, Qt.AlignmentFlag.AlignVCenter if stacked else Qt.AlignmentFlag.AlignBottom,
+        )
+        self._refresh_branches()
+
     def bind_branches(self, tab: RepoTab, branches: BranchPanelViewModel) -> None:
         """Only activated sessions supply a snapshot. Never open a repo for a label."""
         self._branches[tab.key] = branches
@@ -442,14 +574,17 @@ class RepoBarWidget(QWidget):
             branches = self._branches.get(tab.key)
             branch = (branches.current_branch_name() or "") if branches else ""
             label = self._tab_bar.tabButton(index, QTabBar.ButtonPosition.LeftSide)
-            if label is not None and label.branch == branch:
+            if (label is not None and label.branch == branch
+                    and label.stacked == self._tab_bar.stacked):
                 continue
             if label is not None:
                 label.deleteLater()
             changed = True
-            label = _TabLabelWidget(tab, branch, self._tab_bar)
+            button = self._tab_bar.tabButton(index, QTabBar.ButtonPosition.RightSide)
+            label = RepoTabLabelWidget(
+                tab, branch, self._tab_bar, stacked=self._tab_bar.stacked, motion=button.motion,
+            )
             label.icon = self._tab_bar.tabIcon(index)
-            label.set_state(index == self._tab_bar.currentIndex(), index == self._hovered_tab)
             self._tab_bar.setTabButton(index, QTabBar.ButtonPosition.LeftSide, label)
             label.setVisible(self._tab_bar.isTabVisible(index))
             name = f"{tab.label} · {branch}" if branch else tab.label
@@ -593,16 +728,18 @@ class RepoBarWidget(QWidget):
         event: QEvent,
     ) -> bool:
         if obj is self._tab_bar:
-            if event.type() in (QEvent.Type.HoverMove, QEvent.Type.HoverEnter):
-                self._hide_timer.stop()
-                tab_idx = self._tab_bar.tabAt(event.pos())
+            kind = event.type()
+            if kind in (QEvent.Type.HoverMove, QEvent.Type.HoverEnter) and obj.isEnabled():
+                tab_idx = self._tab_bar.tabAt(event.position().toPoint())
                 if tab_idx != self._hovered_tab:
                     self._set_hovered_tab(tab_idx)
-            elif event.type() == QEvent.Type.HoverLeave:
-                self._hide_timer.start()
+            elif kind == QEvent.Type.HoverLeave:
+                self._set_hovered_tab(-1)
+            elif kind == QEvent.Type.Hide or (kind == QEvent.Type.EnabledChange
+                                              and not obj.isEnabled()):
+                self._set_hovered_tab(-1, animate=False)
         elif isinstance(obj, _CloseTabButton):
             if event.type() == QEvent.Type.Enter:
-                self._hide_timer.stop()
                 obj.update()
                 # Resolve the hovered tab from the button's screen
                 # position in the tab bar (H16 — no cached index).
@@ -610,24 +747,22 @@ class RepoBarWidget(QWidget):
                 self._set_hovered_tab(self._tab_bar.tabAt(local_pos))
             elif event.type() == QEvent.Type.Leave:
                 obj.update()
-                self._hide_timer.start()
         return super().eventFilter(obj, event)
 
     # ----- hover management ---------------------------------------------
 
-    def _set_hovered_tab(self, index: int) -> None:
+    def _set_hovered_tab(self, index: int, *, animate: bool = True) -> None:
         self._hovered_tab = index
-        current = self._tab_bar.currentIndex()
-        for idx in range(self._tab_bar.count()):
-            btn = self._tab_bar.tabButton(idx, QTabBar.ButtonPosition.RightSide)
-            label = self._tab_bar.tabButton(idx, QTabBar.ButtonPosition.LeftSide)
+        tabs = self._tab_bar
+        current = tabs.currentIndex()
+        hint = QStyle.StyleHint.SH_Widget_Animation_Duration
+        animate = animate and tabs.isVisible() and bool(tabs.style().styleHint(hint, None, tabs))
+        for idx in range(tabs.count()):
+            btn = tabs.tabButton(idx, QTabBar.ButtonPosition.RightSide)
             if btn is not None:
-                btn.set_glyph_visible(idx in (index, current))
-            if label is not None:
-                label.set_state(idx == current, idx == index)
-
-    def _on_hide_timer(self) -> None:
-        self._set_hovered_tab(-1)
+                btn.motion.set_state(
+                    idx == current, idx == index, animate=animate and tabs.isTabVisible(idx),
+                )
 
     # ----- internals ----------------------------------------------------
 
@@ -652,7 +787,7 @@ class RepoBarWidget(QWidget):
         self._tab_bar.blockSignals(False)
         self._updating_tab_bar = False
         self._fit_tabs()
-        self._sync_tab_bar_index(self._vm.active_index)
+        self._sync_tab_bar_index(self._vm.active_index, animate=False)
 
     def _install_close_button(self, index: int) -> None:
         btn = _CloseTabButton(self._tab_bar)
@@ -664,7 +799,7 @@ class RepoBarWidget(QWidget):
             index, QTabBar.ButtonPosition.RightSide, btn,
         )
 
-    def _sync_tab_bar_index(self, index: int) -> None:
+    def _sync_tab_bar_index(self, index: int, *, animate: bool = True) -> None:
         # A click on a visible tab can start a drag. Keep the same tabs
         # under the pointer until the user actually selects a hidden entry.
         if index >= 0 and not self._tab_bar.isTabVisible(index) and not self._updating_tab_bar:
@@ -672,7 +807,7 @@ class RepoBarWidget(QWidget):
         self._tab_bar.set_dormant(index < 0 and self._tab_bar.count() > 0)
         if 0 <= index < self._tab_bar.count() and self._tab_bar.currentIndex() != index:
             self._tab_bar.setCurrentIndex(index)
-        self._set_hovered_tab(self._hovered_tab)
+        self._set_hovered_tab(self._hovered_tab, animate=animate)
 
     def _on_tab_selected(self, index: int) -> None:
         if self._updating_tab_bar or self._tab_bar.currentIndex() < 0:
@@ -843,4 +978,4 @@ class RepoBarWidget(QWidget):
         return sep
 
 
-__all__ = ["RepoBarWidget", "globe_icon"]
+__all__ = ["RepoBarWidget", "RepoTabLabelWidget", "globe_icon"]

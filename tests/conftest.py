@@ -96,6 +96,31 @@ def committed_repo(tmp_git_repo: Path) -> RepositoryManager:
 
 
 @pytest.fixture
+def ssh_diverged(tmp_git_repo):
+    """Three local branches whose shared file conflicts in every direction."""
+    root = tmp_git_repo
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-C", str(root), *args], check=True, capture_output=True,
+        ).stdout.decode("utf-8").strip()
+
+    git("config", "user.name", "SSH tester")
+    git("config", "user.email", "test@example.org")
+    git("config", "commit.gpgSign", "false")
+    file = root / "story.txt"
+    file.write_bytes(b"common\n")
+    git("add", "story.txt")
+    git("commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    for branch in ("feature", "dev", "main"):
+        git("checkout", "-qB", branch, base)
+        file.write_bytes(f"{branch} side\n".encode())
+        git("commit", "-qam", branch)
+    return file, git
+
+
+@pytest.fixture
 def interactive_history(tmp_path, request):
     """Dropping the common prerequisite makes the two remaining picks conflict."""
     root = tmp_path / "linear history"

@@ -22,9 +22,11 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.graph_v2 import BRANCH_PALETTE
+from src.ui.widgets.repo_bar_widget import RepoTabLabelWidget
 from src.utils.config import HOTKEY_LABELS, normalize_config
 from src.utils.settings_transfer import HOTKEY_ACTIONS, validate_hotkeys
 from src.utils.theme import contrast_text, theme_from_config
+from src.viewmodels.repo_tabs_viewmodel import RepoTab
 
 _FONT_SIZES = [("Default", 0), *((f"{i} pt", i) for i in range(8, 25))]
 _FIELDS = {
@@ -38,6 +40,7 @@ _FIELDS = {
     "image_diff_mode": ("Image comparison", [
         ("Two up", "two_up"), ("Swipe", "swipe"), ("Onion skin", "onion_skin"),
     ]),
+    "repo_tab_layout": ("Repository tabs", [("One line", "inline"), ("Two lines", "stacked")]),
 }
 
 
@@ -157,6 +160,15 @@ class AppearancePanel(QWidget):
             grid.addWidget(label, 2 * row, col)
             grid.addWidget(field, 2 * row + 1, col)
             grid.setColumnStretch(col, 1)
+        self._tab_frame = QFrame()
+        self._tab_frame.setObjectName("repositoryTabPreview")
+        preview_layout = QHBoxLayout(self._tab_frame)
+        preview_layout.setContentsMargins(0, 4, 10, 4)
+        self._tab_label = RepoTabLabelWidget(
+            RepoTab("orchard"), "feature/checkout", self._tab_frame,
+        )
+        preview_layout.addWidget(self._tab_label)
+        grid.addWidget(self._tab_frame, 4, 1, 2, 2, Qt.AlignmentFlag.AlignLeft)
         layout.addLayout(grid)
         self._sample = _PreviewWidget()
         layout.addWidget(self._sample)
@@ -220,7 +232,14 @@ class AppearancePanel(QWidget):
         self._preview()
 
     def _preview(self) -> None:
-        theme = theme_from_config(self.values())
+        values = self.values()
+        theme = theme_from_config(values)
+        stacked = values["repo_tab_layout"] == "stacked"
+        self._tab_label.configure(stacked, preview_theme=theme)
+        self._tab_frame.setStyleSheet(
+            f"QFrame#repositoryTabPreview {{background: {theme.bg if stacked else theme.bg_panel};"
+            f"border: 1px solid {theme.link if stacked else theme.border}; border-radius: 8px;}}",
+        )
         self._sample.render_sample(theme, self._slot)
         self._reset.setEnabled(bool(self._colors))
         self._palette_label.setText("Custom" if self._colors else "Theme default")

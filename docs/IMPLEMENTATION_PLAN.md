@@ -874,7 +874,7 @@ LeftPanel получил ту же drag-and-drop + context-menu функцион
   сессиям, per-session busy-гард и пулы — независимость local/remote.
 - [x] R4 — Базовые мутации remote (commit/checkout/ветки/discard/ignore/
   сохранение файлов), диспетчер local/remote в `GitCommand`.
-- [ ] R5 — Merge/Rebase/Cherry-pick/Revert/Squash/Drop и полный workflow
+- [x] R5 — Merge/Rebase/Cherry-pick/Revert/Squash/Drop и полный workflow
   конфликтов на remote.
 - [ ] R6 — Stash-операции и undo/redo сложных remote-команд.
 - [ ] R7 — Push/Pull/Fetch выполняются на сервере; Manage Remots для
@@ -921,6 +921,15 @@ LeftPanel получил ту же drag-and-drop + context-menu функцион
 в оболочке Git for Windows.
 [Галерея R4](../../!researches/gitkraken/analysis/after/ssh-actions/index.html)
 и [результаты проверки](REMOTE_REPOSITORIES_PLAN.md#12-проверка-r4-на-windows).
+
+**R5 завершён 24 декабря 2026 года.** Через SSH доступны операции
+с историей, редактор конфликтов, продолжение после внешнего `git add`
+и отмена. Проверены повторные остановки Rebase, несколько файлов,
+двоичные версии, удаление и возврат на исходную ветку. По итогам
+прогонов по слоям и повторных проверок прошли 4006 тестов из 4008.
+Два теста требуют POSIX. Серверные команды проверены локально.
+[Галерея R5](../../!researches/gitkraken/analysis/after/ssh-history/index.html)
+и [результаты проверки](REMOTE_REPOSITORIES_PLAN.md#13-проверка-r5-на-windows).
 
 ## План F: возможности по итогам сравнения Git-клиентов (2026-11-22)
 

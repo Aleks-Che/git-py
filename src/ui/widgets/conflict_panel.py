@@ -176,10 +176,17 @@ class ConflictPanel(QFrame):
             # Retain selection without reopening or replacing the current draft.
             row = paths.index(selected_path) if selected_path in paths else 0
             self._files.setCurrentRow(row)
-        can_finish = self._operation in ("merge", "rebase", "am") or (
-            self._operation == "revert" and bool(state.get("auto_commit"))
+        can_finish = (
+            state.get("can_continue", False) or self._operation in ("merge", "rebase", "am")
+            or (self._operation == "revert" and bool(state.get("auto_commit")))
         )
         self._continue_btn.setEnabled(can_finish and not invalid)
+        if self._operation in ("cherry-pick", "revert") and state.get("can_continue"):
+            self._continue_btn.setText(
+                "Continue and commit" if state.get("auto_commit") else "Continue and stage",
+            )
+        else:
+            self._continue_btn.setText("Continue")
         self._abort_btn.setEnabled(can_finish and not invalid)
         self.show()
 

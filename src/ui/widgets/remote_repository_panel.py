@@ -26,6 +26,8 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.models import FileStatus
+from src.ui.widgets.conflict_editor_widget import ConflictEditorWidget
+from src.ui.widgets.conflict_panel import ConflictPanel
 from src.ui.widgets.diff_view_widget import DiffLineActionMode, DiffViewWidget
 from src.ui.widgets.graph_panel import GraphTableWidget
 from src.viewmodels.remote_repository_viewmodel import FileReview, RemoteRepositoryViewModel
@@ -103,6 +105,7 @@ class RemoteRepositoryPanel(QWidget):
     def __init__(self, vm: RemoteRepositoryViewModel, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._vm = vm
+        self._conflict_editor: ConflictEditorWidget | None = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
         top = QHBoxLayout()
@@ -151,6 +154,7 @@ class RemoteRepositoryPanel(QWidget):
         vm.busy_changed.connect(self._loading)
         vm.error_occurred.connect(self._error)
         vm.review_ready.connect(self._review_ready)
+        vm.conflict_editor_changed.connect(self._show_conflict_editor)
         vm.commit_created.connect(self._summary.clear)
         vm.commit_created.connect(self._description.clear)
         self._controls()
@@ -203,6 +207,19 @@ class RemoteRepositoryPanel(QWidget):
         layout.setContentsMargins(5, 0, 5, 0)
         self._head = _label(bold=True)
         layout.addWidget(self._head)
+        self._conflict_panel = ConflictPanel(self)
+        self._conflict_panel.resolve_requested.connect(self._vm.open_conflict)
+        self._conflict_panel.continue_requested.connect(self._vm.continue_operation)
+        self._conflict_panel.abort_requested.connect(self._abort)
+        layout.addWidget(self._conflict_panel, 1)
+        self._reload_file = QPushButton("Reload file from server…")
+        self._reload_file.clicked.connect(self._reload_conflict)
+        self._reload_file.hide()
+        layout.addWidget(self._reload_file)
+        self._delete_conflict = QPushButton("Resolve by deleting…")
+        self._delete_conflict.clicked.connect(self._resolve_deletion)
+        self._delete_conflict.hide()
+        layout.addWidget(self._delete_conflict)
         self._changes = QPushButton()
         self._changes.clicked.connect(self._vm.show_workdir)
         layout.addWidget(self._changes)
@@ -277,7 +294,10 @@ class RemoteRepositoryPanel(QWidget):
         self._controls()
         self._refs.clear()
         snap = self._vm.snapshot
-        self._changes.setVisible(bool(snap and not snap.manager.is_bare))
+        conflict = self._vm.conflict_state() if self._vm.can_resolve else None
+        self._conflict_panel.set_state(conflict)
+        self._changes.setVisible(bool(snap and not snap.manager.is_bare and not conflict))
+        self._files.setVisible(not conflict)
         if not snap:
             self._head.clear()
             return
@@ -292,7 +312,7 @@ class RemoteRepositoryPanel(QWidget):
             if current.ahead is not None and current.behind is not None:
                 tracking += f"  ↑{current.ahead}  ↓{current.behind}"
             lines.append(tracking)
-        if snap.operation:
+        if snap.operation and not conflict:
             lines.append(snap.operation)
         self._head.setText("\n".join(lines))
         count = len({c.path for group in snap.groups.values() for c in group})
@@ -310,8 +330,9 @@ class RemoteRepositoryPanel(QWidget):
                     head = title == "Local" and entry.is_head
                     item = QTreeWidgetItem(group, [entry.name + ("  (HEAD)" if head else "")])
                     item.setData(0, _DATA, entry.target_sha)
-                    if title == "Local":
+                    if title in ("Local", "Remote"):
                         item.setData(0, _DATA + 1, entry.name)
+                        item.setData(0, _DATA + 2, title == "Remote")
         if refs.stash_list():
             group = _group(self._refs, "Stash")
             for stash in refs.stash_list():
@@ -371,7 +392,8 @@ class RemoteRepositoryPanel(QWidget):
         self._controls()
         preview = self._vm.preview
         if preview is None:
-            self._center.setCurrentIndex(0)
+            if not self._vm.active_editor:
+                self._center.setCurrentIndex(0)
             self._file.clear()
             self._file_path.clear()
             self._diff.clear()
@@ -418,6 +440,11 @@ class RemoteRepositoryPanel(QWidget):
         worktree = bool(snap and not snap.manager.is_bare and not snap.operation)
         wip = worktree and not vm.commit and not vm.pending_sha
         ready = vm.can_write
+        self._conflict_panel.setEnabled(vm.can_resume)
+        self._reload_file.setEnabled(vm.can_resume)
+        self._delete_conflict.setEnabled(vm.can_resume)
+        if self._conflict_editor:
+            self._conflict_editor.setEnabled(not vm.busy)
         self._create.setEnabled(bool(ready and snap.head[0]))
         self._revision_actions.setVisible(bool(vm.commit and worktree))
         self._revision_actions.setEnabled(ready)
@@ -457,7 +484,7 @@ class RemoteRepositoryPanel(QWidget):
     def _discard_tracked(self) -> None:
         self._vm.review_files("discard", self._vm.tracked_paths)
 
-    def _confirm(self, title: str, message: str) -> bool:
+    def _confirm(self, title: str, message: str, *, resolving: bool = False) -> bool:
         snapshot = self._vm.snapshot
         dialog = QMessageBox(self)
         dialog.setWindowTitle(title)
@@ -468,7 +495,61 @@ class RemoteRepositoryPanel(QWidget):
         dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         dialog.setDefaultButton(QMessageBox.StandardButton.No)
         return (dialog.exec() == QMessageBox.StandardButton.Yes
-                and self._vm.snapshot is snapshot and self._vm.can_write)
+                and self._vm.snapshot is snapshot
+                and (self._vm.can_resume if resolving else self._vm.can_write))
+
+    def _show_conflict_editor(self, editor) -> None:
+        self._reload_file.setVisible(editor is not None)
+        self._delete_conflict.hide()
+        if not editor:
+            if self._conflict_editor:
+                self._conflict_editor.set_viewmodel(None)
+            self._center.setCurrentWidget(self._graph)
+            return
+        if not self._conflict_editor:
+            self._conflict_editor = ConflictEditorWidget(
+                parent=self._center, config_path=editor.config_path,
+            )
+            self._conflict_editor.close_requested.connect(self._vm.close_conflict_editor)
+            self._conflict_editor.save_result = self._save_resolution
+            self._center.addWidget(self._conflict_editor)
+        self._conflict_editor.set_viewmodel(editor)
+        self._center.setCurrentWidget(self._conflict_editor)
+        file = editor.snapshot
+        self._delete_conflict.setVisible(file.ours_missing or file.theirs_missing)
+
+    def _save_resolution(self, data: bytes) -> bool:
+        editor = self._vm.active_editor
+        if not editor or not editor.snapshot:
+            return False
+        file = editor.snapshot
+        if side := editor.binary_side:
+            if getattr(file, f"{side}_missing"):
+                return self._resolve_deletion()
+            return self._vm.resolve_conflict_bytes(file.path, None, snapshot=file, side=side)
+        return self._vm.resolve_conflict_bytes(file.path, data, snapshot=file)
+
+    def _reload_conflict(self) -> None:
+        editor = self._vm.active_editor
+        if editor and editor.snapshot:
+            path = editor.snapshot.path
+            message = f"Discard this draft and reload {path} from the server?"
+            if self._confirm("Reload file", message, resolving=True):
+                self._vm.open_conflict(path, reload=True)
+
+    def _resolve_deletion(self) -> bool:
+        editor = self._vm.active_editor
+        if not editor or not editor.snapshot:
+            return False
+        file = editor.snapshot
+        if self._confirm("Resolve by deleting", f"Delete {file.path}?", resolving=True):
+            return self._vm.resolve_conflict_bytes(file.path, None, snapshot=file)
+        return False
+
+    def _abort(self, operation: str) -> None:
+        message = f"Abort {operation} and discard the resolutions made so far?"
+        if self._confirm("Abort operation", message, resolving=True):
+            self._vm.abort_operation(operation)
 
     def _new_branch(self, sha: str | None = None) -> None:
         snapshot = self._vm.snapshot
@@ -489,8 +570,17 @@ class RemoteRepositoryPanel(QWidget):
         create = menu.addAction("Create branch here…")
         rename = menu.addAction("Rename branch…")
         delete = menu.addAction("Delete branch…")
+        remote = item.data(0, _DATA + 2)
+        for control in (checkout, rename, delete):
+            control.setVisible(not remote)
         checkout.setEnabled(name != snap.head[1])
         delete.setEnabled(name != snap.head[1])
+        menu.addSeparator()
+        current = snap.head[1]
+        merge = menu.addAction(f"Merge into {current}…")
+        rebase = menu.addAction(f"Rebase {current} onto this branch…")
+        for control in (merge, rebase):
+            control.setEnabled(bool(current and current not in (name, "HEAD")))
         action = menu.exec(self._refs.viewport().mapToGlobal(pos))
         menu.deleteLater()
         if self._vm.snapshot is not snap or not self._vm.can_write:
@@ -505,6 +595,14 @@ class RemoteRepositoryPanel(QWidget):
                 self._vm.rename_branch(name, new)
         elif action is delete and self._confirm("Delete branch", f"Delete {name} at {sha[:8]}?"):
             self._vm.delete_branch(name)
+        elif action is merge and self._confirm(
+            "Merge", f"Merge {name} at {sha[:8]} into {current} with a merge commit?",
+        ):
+            self._vm.merge_branch(sha if remote else name, no_ff=True)
+        elif action is rebase and self._confirm(
+            "Rebase", f"Replay {current} onto {name} at {sha[:8]}? This rewrites history.",
+        ):
+            self._vm.rebase_branch(sha if remote else name)
 
     def _populate_revision_menu(self) -> None:
         menu = self._revision_menu
@@ -524,6 +622,47 @@ class RemoteRepositoryPanel(QWidget):
             action.triggered.connect(
                 lambda checked=False, m=mode, d=description: self._reset(sha, m, d),
             )
+        menu.addSeparator()
+        commit = self._vm.commit
+        pick = menu.addAction("Cherry-pick…", lambda: self._pick(sha))
+        pick.setEnabled(len(commit.parents) <= 1)
+        if len(commit.parents) > 1:
+            revert = menu.addMenu("Revert relative to parent")
+            for index, parent in enumerate(commit.parents, 1):
+                revert.addAction(
+                    f"{index} · {parent[:12]}…",
+                    lambda checked=False, i=index: self._revert(sha, i),
+                )
+        else:
+            menu.addAction("Revert…", lambda: self._revert(sha))
+        shas = self._graph.selected_shas()
+        squash = menu.addAction("Squash selected commits…", lambda: self._squash(shas))
+        squash.setEnabled(len(shas) > 1 and "WIP" not in shas)
+        squash.setToolTip("Shift-click a range in the graph to select commits.")
+        menu.addAction("Drop commit…", lambda: self._drop(sha))
+
+    def _pick(self, sha: str) -> None:
+        if self._confirm("Cherry-pick", f"Apply {sha[:12]} and commit on this checkout?"):
+            self._vm.cherry_pick(sha, auto_commit=True)
+
+    def _revert(self, sha: str, mainline: int = 0) -> None:
+        relative = f" relative to parent {mainline}" if mainline else ""
+        if self._confirm("Revert", f"Create a commit reversing {sha[:12]}{relative}?"):
+            self._vm.revert_commit(sha, mainline)
+
+    def _drop(self, sha: str) -> None:
+        if self._confirm("Drop commit", f"Remove {sha[:12]} and rewrite the current branch?"):
+            self._vm.drop_commit(sha)
+
+    def _squash(self, shas: list[str]) -> None:
+        snap = self._vm.snapshot
+        text, ok = QInputDialog.getMultiLineText(
+            self, "Squash commits", f"Message for {len(shas)} commits on {snap.head[1]}",
+        )
+        if ok and text.strip() and snap is self._vm.snapshot and self._confirm(
+            "Squash commits", f"Replace {shas[-1][:8]} through {shas[0][:8]} with one commit?",
+        ):
+            self._vm.squash_commits(shas, text.strip())
 
     def _detach(self, sha: str) -> None:
         if self._confirm("Detached HEAD", f"Check out {sha[:8]} without a branch?"):

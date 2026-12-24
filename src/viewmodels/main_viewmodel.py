@@ -282,6 +282,7 @@ class MainViewModel(QObject):
             config, self, config_path=self._config_path or default_config_path(),
         )
         self.remote.error_occurred.connect(self.error_occurred)
+        self.remote.conflict_state_changed.connect(self.conflict_state_changed)
         self.remote.command_requested.connect(self._run_ssh_command)
         if merge_async_threshold is None:
             merge_async_threshold = config["merge_async_threshold"]
@@ -2691,6 +2692,9 @@ class MainViewModel(QObject):
         between HEAD and ``source``) are routed through
         :class:`AsyncWorker` so the UI stays responsive.
         """
+        if self.remote.tab:
+            self.remote.merge_branch(source, target, no_ff=no_ff)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("merge", f"Merge {source!r} failed: no repository", level="error")
@@ -2879,6 +2883,9 @@ class MainViewModel(QObject):
         ``async_enabled`` is true — it shells out to the ``git`` CLI
         and can be slow on a long history.
         """
+        if self.remote.tab:
+            self.remote.rebase_branch(upstream)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("rebase", f"Rebase onto {upstream!r} failed: no repository", level="error")
@@ -3067,6 +3074,9 @@ class MainViewModel(QObject):
         On a conflict the staging is left as-is and the VM transitions
         into the conflict state.
         """
+        if self.remote.tab:
+            self.remote.cherry_pick(sha)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("cherry-pick", f"Cherry-pick {sha[:7]!r} failed: no repo", level="error")
@@ -3101,6 +3111,9 @@ class MainViewModel(QObject):
         On conflict the staging is left as-is and the VM transitions
         into the conflict state.
         """
+        if self.remote.tab:
+            self.remote.cherry_pick(sha, auto_commit=True)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("cherry-pick", f"Cherry-pick {sha[:7]!r} failed: no repo", level="error")
@@ -3134,6 +3147,9 @@ class MainViewModel(QObject):
         pre-drop HEAD). A conflicting replay surfaces the rebase
         conflict state.
         """
+        if self.remote.tab:
+            self.remote.drop_commit(sha)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("drop", f"Drop {sha[:7]!r} failed: no repo", level="error")
@@ -3572,6 +3588,9 @@ class MainViewModel(QObject):
         ``shas`` are ordered newest → oldest (graph selection order).
         A conflicting replay surfaces the rebase conflict state.
         """
+        if self.remote.tab:
+            self.remote.squash_commits(shas, message)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("squash", "Squash failed: no repo", level="error")
@@ -3610,6 +3629,9 @@ class MainViewModel(QObject):
         Mirrors :meth:`cherry_pick` — stages the inverse change but
         does not commit.
         """
+        if self.remote.tab:
+            self.remote.revert(sha)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("revert", f"Revert {sha[:7]!r} failed: no repo", level="error")
@@ -3638,6 +3660,9 @@ class MainViewModel(QObject):
     @_guard_mutation
     def revert_commit(self, sha: str, mainline: int = 0) -> None:
         """Create an inverse commit on the current branch from the graph menu."""
+        if self.remote.tab:
+            self.remote.revert_commit(sha, mainline)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -3674,6 +3699,9 @@ class MainViewModel(QObject):
     @_guard_mutation
     def abort_revert(self) -> None:
         """Cancel the pending revert through the mutation command processor."""
+        if self.remote.tab:
+            self.remote.abort_operation("revert")
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -3688,6 +3716,9 @@ class MainViewModel(QObject):
         a step in the undo history. Clears the conflict state on
         success.
         """
+        if self.remote.tab:
+            self.remote.abort_operation("merge")
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -3706,6 +3737,9 @@ class MainViewModel(QObject):
 
     def abort_rebase(self) -> None:
         """Abort the in-progress rebase (``git rebase --abort``)."""
+        if self.remote.tab:
+            self.remote.abort_operation("rebase")
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -4503,6 +4537,8 @@ class MainViewModel(QObject):
         The editor passes its original snapshot to reject external changes made
         while the draft was open. A failed save leaves that draft in the dialog.
         """
+        if self.remote.tab:
+            return self.remote.resolve_conflict_bytes(path, resolution, snapshot=snapshot)
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return False
@@ -4699,6 +4735,9 @@ class MainViewModel(QObject):
         needs attention; with a clean index the operation is completed
         (merge → merge commit, rebase → ``git rebase --continue``).
         """
+        if self.remote.tab:
+            self.remote.continue_operation()
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -4749,6 +4788,9 @@ class MainViewModel(QObject):
         value keeps the undo path anchored to the SHA the merge
         actually replaced.
         """
+        if self.remote.tab:
+            self.remote.complete_merge_after_conflict(source, parent_oid, target)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("merge", "Complete merge failed: no repository open", level="error")
@@ -4776,10 +4818,14 @@ class MainViewModel(QObject):
 
     def conflict_state(self) -> dict | None:
         """Return a copy of the current conflict state, or ``None``."""
+        if self.remote.tab:
+            return self.remote.conflict_state()
         return None if self._conflict_state is None else dict(self._conflict_state)
 
     def conflict_editor(self, path: str) -> ConflictEditorViewModel | None:
         """Keep each file's draft while navigating within the current operation."""
+        if self.remote.tab:
+            return self.remote.open_conflict(path)
         if (
             self._repo_manager is None or self._conflict_state is None
             or path not in self._conflict_state["conflicting_paths"]
@@ -4802,6 +4848,8 @@ class MainViewModel(QObject):
                     editor.deleteLater()
 
     def has_conflict_editor(self, editor: ConflictEditorViewModel) -> bool:
+        if self.remote.tab:
+            return self.remote.has_conflict_editor(editor)
         return editor in self._conflict_editors.values()
 
     def _apply_conflict_state(self, state: dict | None) -> None:
@@ -4876,7 +4924,7 @@ class MainViewModel(QObject):
         """Use the session's mutation queue without ever opening the SSH path locally."""
         if self._session_disposed:
             return
-        if self._is_busy or not self.remote.can_write:
+        if self._is_busy or not self.remote.allows(command, action):
             self.remote.error_occurred.emit("Wait for the current operation or refresh first.")
             return
         processor = self._command_processor
@@ -4900,7 +4948,8 @@ class MainViewModel(QObject):
                     return
                 # The command succeeded even if reloading the graph then failed.
                 vars(command).update(result.state)
-                processor.record_success(command, action)
+                if result.record:
+                    processor.record_success(command, action)
                 self._log("ssh", f"{action}: {command.name}")
                 self.remote.write_succeeded(command, action, result)
             finally:

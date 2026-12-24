@@ -57,7 +57,7 @@ class ConflictEditorViewModel(QObject):
         self._result: list[ResultLine] = []
         self._decided: set[int] = set()
         self._empty_choices: set[tuple[int, str]] = set()
-        self._binary_result: bytes | None = None
+        self.binary_side: str | None = None
         self._revision = 0
         self.is_busy = False
         self.focus_result_row: int | None = None
@@ -87,7 +87,7 @@ class ConflictEditorViewModel(QObject):
         self._result = []
         self._decided = set()
         self._empty_choices = set()
-        self._binary_result = None
+        self.binary_side = None
         self.focus_result_row = None
         self.regions = []
         if not snapshot.binary:
@@ -113,7 +113,7 @@ class ConflictEditorViewModel(QObject):
         if self.snapshot is None or self.is_busy:
             return False
         if self.snapshot.binary:
-            return self._binary_result is not None
+            return self.binary_side is not None
         return all(i in self._decided for i, region in enumerate(self.regions)
                    if region.automatic is None)
 
@@ -200,7 +200,8 @@ class ConflictEditorViewModel(QObject):
         if self.is_busy or not self.snapshot:
             return
         if self.snapshot.binary:
-            self._binary_result = getattr(self.snapshot, side) if selected else None
+            # A missing side and a present empty blob both have zero bytes.
+            self.binary_side = side if selected and side in ("ours", "theirs") else None
             self._notify_edit()
             return
         if selected:
@@ -263,7 +264,7 @@ class ConflictEditorViewModel(QObject):
         if self.snapshot is None:
             raise GitError("No conflict loaded.")
         if self.snapshot.binary:
-            return self._binary_result or b""
+            return getattr(self.snapshot, self.binary_side) if self.binary_side else b""
         return self.snapshot.encode(self.result_text())
 
     def _notify_edit(self) -> None:

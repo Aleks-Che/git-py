@@ -34,12 +34,24 @@ from src.core.remote.target import (
 
 _POSIX = os.name == "posix"
 MARKERS = ("@worktree-markers",)
+OPERATION_INFO = ("@operation-info",)
 FILE_LIMIT = 16 * 1024 * 1024
 _FILE_MARKERS = ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START")
 _DIR_MARKERS = ("rebase-merge", "rebase-apply", "sequencer")
+# The resolver can inspect only these control files. Never accept a path
+# from a caller, e.g. to read arbitrary admin data, config or credentials.
+_CONTROL_FILES = (
+    "MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "MERGE_AUTOSTASH",
+    "rebase-merge/head-name", "rebase-merge/orig-head", "rebase-merge/onto",
+    "rebase-merge/stopped-sha", "rebase-merge/msgnum", "rebase-merge/git-rebase-todo",
+    "rebase-merge/autostash", "rebase-merge/update-refs", "rebase-merge/gpg_sign_opt",
+    "rebase-merge/strategy", "rebase-merge/strategy_opts", "rebase-merge/refs-to-delete",
+)
+_CONTROL_LIMIT = 1024 * 1024
 _READ_ENV = {
     "GIT_OPTIONAL_LOCKS": "0", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1",
     "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_EDITOR": "true", "GIT_SEQUENCE_EDITOR": "true", "GIT_MERGE_AUTOEDIT": "no",
 }
 _READ_OPTIONS = (
     "-c", "core.fsmonitor=false", "-c", "log.showSignature=false", "-c", "color.ui=false",
@@ -373,10 +385,13 @@ class LocalTransport(CommandTransport):
         results = []
         for args in commands:
             git_argv(args)
-            if tuple(args) == MARKERS:
+            if tuple(args) in (MARKERS, OPERATION_INFO):
                 result = query(["rev-parse", "--git-dir"])
                 if not result.returncode:
                     root = Path(self.path or ".") / os.fsdecode(result.stdout.removesuffix(b"\n"))
+                    if tuple(args) == OPERATION_INFO:
+                        results.append(_control_files(root))
+                        continue
                     marks = [name for name in _FILE_MARKERS if (root / name).is_file()]
                     marks.extend(name for name in _DIR_MARKERS if (root / name).is_dir())
                     names = "".join(name + "\n" for name in marks)
@@ -385,6 +400,38 @@ class LocalTransport(CommandTransport):
                 result = query(args, data)
             results.append(result)
         return results
+
+
+def _control_files(root: Path) -> CompletedRemoteCommand:
+    """Mirror the fixed server-side operation metadata query for local tests."""
+    data = bytearray()
+    unsafe = CompletedRemoteCommand(b"", b"", 65)
+    try:
+        for name in ("rebase-merge", *_CONTROL_FILES):
+            path = root / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return unsafe
+            if name == "rebase-merge":
+                if not stat.S_ISDIR(info.st_mode):
+                    return unsafe
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _CONTROL_LIMIT:
+                return unsafe
+            with path.open("rb") as stream:
+                if not os.path.samestat(info, os.fstat(stream.fileno())):
+                    return unsafe
+                value = stream.read(_CONTROL_LIMIT + 1)
+            if len(value) != info.st_size or b"\0" in value:
+                return unsafe
+            data.extend(f"{name}\0{len(value)}\0".encode() + value)
+    except (OSError, ValueError):
+        return unsafe
+    return CompletedRemoteCommand(bytes(data), b"", 0)
 
 
 _ENTER_REPO = """
@@ -489,6 +536,23 @@ fi
 """
 
 
+_READ_CONTROLS = r"""
+(
+    admin=$(git "$@" rev-parse --git-dir) || exit 65
+    [ ! -L "$admin/rebase-merge" ] || exit 65
+    for name in %s; do
+        path="$admin/$name"
+        [ ! -L "$path" ] || exit 65
+        [ -e "$path" ] || continue
+        [ -f "$path" ] || exit 65
+        size=$(wc -c < "$path") && [ "$size" -le %d ] || exit 65
+        printf '%%s\000%%d\000' "$name" "$size"
+        head -c "$size" "$path" || exit 65
+    done
+)
+""" % (shlex.join(_CONTROL_FILES), _CONTROL_LIMIT)
+
+
 def _batch_script(commands: Sequence[Sequence[str]], token: str) -> str:
     """Build a fixed POSIX program with only quoted Git argv and a private delimiter."""
     options = shlex.join((*_READ_OPTIONS, "-c", "core.hooksPath=/dev/null"))
@@ -501,6 +565,8 @@ def _batch_script(commands: Sequence[Sequence[str]], token: str) -> str:
                 for name in names:
                     pieces.append(f'if [ -{kind} "$admin/{name}" ]; then echo {name}; fi')
             pieces.append("}")
+        elif tuple(args) == OPERATION_INFO:
+            pieces.append(_READ_CONTROLS)
         else:
             pieces.append('git "$@" ' + shlex.join(args))
         pieces.append(f"""rc=$?

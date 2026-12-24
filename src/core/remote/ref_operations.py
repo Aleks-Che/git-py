@@ -325,15 +325,20 @@ def ensure_safe_tree_update(
     ))
     others.raise_for_status()
     tree.raise_for_status()
-    if not others.stdout:
+    ensure_no_collisions(others.stdout, tree.stdout)
+
+
+def ensure_no_collisions(others: bytes, paths: bytes) -> None:
+    """Check NUL-delimited paths, including both file/directory conflicts."""
+    if not others or not paths:
         return
-    destinations = set(tree.stdout.rstrip(b"\0").split(b"\0"))
+    destinations = set(paths.rstrip(b"\0").split(b"\0"))
     directories = set()
     for dest in destinations:
         while b"/" in dest:
             dest = dest.rpartition(b"/")[0]
             directories.add(dest)
-    for source in others.stdout.rstrip(b"\0").split(b"\0"):
+    for source in others.rstrip(b"\0").split(b"\0"):
         source = source.rstrip(b"/")
         if source in directories:
             raise DirtyWorkTreeError("An untracked or ignored file blocks the target directory.")

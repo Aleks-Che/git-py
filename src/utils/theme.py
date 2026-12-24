@@ -294,14 +294,23 @@ QWidget#repo-bar > QTabBar::tab {{
     border-top-right-radius: 8px;
 }}
 
-QWidget#repo-bar > QTabBar::tab:hover {{
-    background-color: {bg_hover};
-}}
-
+/* Keep the Qt drag preview opaque. The bar paints its own hover and selection. */
 QWidget#repo-bar > QTabBar::tab:selected {{
     background-color: {bg_panel};
     border-color: {border};
     border-top-color: {link};
+}}
+
+QWidget#repo-bar > QTabBar[stacked="true"]::tab {{
+    background-color: {bg_panel};
+    border: 1px solid {border};
+    border-radius: 8px;
+    margin: 0 5px 0 0;
+}}
+
+QWidget#repo-bar > QTabBar[stacked="true"]::tab:selected {{
+    background-color: {bg};
+    border: 1px solid {link};
 }}
 
 QPushButton#repo-add-btn, QPushButton#repo-more-btn {{

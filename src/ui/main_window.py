@@ -187,6 +187,7 @@ class MainWindow(QMainWindow):
         """Build the repository tab bar between menu and remote toolbar."""
         self._repo_tabs_vm = RepoTabViewModel(self)
         self._repo_bar = RepoBarWidget(self._repo_tabs_vm, self)
+        self._repo_bar.set_tab_layout(self._config["repo_tab_layout"])
         toolbar = QToolBar("Repositories", self)
         toolbar.setObjectName("repo-tab-toolbar")
         toolbar.setMovable(False)
@@ -332,6 +333,8 @@ class MainWindow(QMainWindow):
         self._sessions.close(session.key)
 
     def _apply_interface_settings(self, interface: dict) -> None:
+        if "repo_tab_layout" in interface:
+            self._repo_bar.set_tab_layout(interface["repo_tab_layout"])
         # A settings change made while viewing SSH supersedes the last local
         # diff preferences, but keeps the local splitters and dialog sizes.
         for key in self._saved_layouts.keys() & interface.keys():

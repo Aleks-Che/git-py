@@ -110,6 +110,7 @@ from src.viewmodels.patch_commands import (
     PatchSeriesCommand as PatchSeriesCommand,
 )
 from src.viewmodels.remote_clone_command import RemoteCloneCommand
+from src.viewmodels.remote_history_commands import HistoryCommand
 from src.viewmodels.selection_commands import (
     DiscardSelectionCommand as DiscardSelectionCommand,
 )
@@ -967,7 +968,7 @@ class RenameBranchCommand(GitCommand):
 # ----- merge / rebase / cherry-pick / revert --------------------------------
 
 
-class MergeCommand(GitCommand):
+class MergeCommand(HistoryCommand):
     """Merge ``source`` into the current HEAD; undo by resetting back.
 
     Captures the pre-merge HEAD SHA on :meth:`execute` so undo can
@@ -996,7 +997,7 @@ class MergeCommand(GitCommand):
 
     def __init__(
         self,
-        repo: RepositoryManager,
+        repo: _RefRepository,
         source: str,
         target: str | None = None,
         message: str | None = None,
@@ -1024,8 +1025,15 @@ class MergeCommand(GitCommand):
         self._expected_head_ref_after: str | None = None
         self._head_moved = False
         self._had_conflict_in_execute = False
+        self.reviewed_refs = (source, target) if target else (source,)
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote(
+                "merge_branch", self._source, target=self._target, message=self._message,
+                no_ff=self._no_ff,
+            )
+            return
         repo = self._repo.repo
         target_name = self._target or (None if repo.head_is_detached else repo.head.shorthand)
         if target_name is None:
@@ -1084,6 +1092,9 @@ class MergeCommand(GitCommand):
         self.is_noop = self._merge_oid is None and not self._head_moved
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote()
+            return
         # A failed merge leaves MERGE_HEAD and conflict entries behind.
         # Abort that operation instead of treating it like a clean merge.
         if self._had_conflict_in_execute:
@@ -1164,7 +1175,7 @@ class MergeCommand(GitCommand):
         return f"merge {self._source}{suffix}"
 
 
-class RebaseCommand(GitCommand):
+class RebaseCommand(HistoryCommand):
     """Rebase the current branch onto ``upstream``; undo by resetting.
 
     Pre-rebase HEAD SHA is captured so undo can move the ref back.
@@ -1186,9 +1197,10 @@ class RebaseCommand(GitCommand):
     the command ran.
     """
 
-    def __init__(self, repo: RepositoryManager, upstream: str) -> None:
+    def __init__(self, repo: _RefRepository, upstream: str) -> None:
         self._repo = repo
         self._upstream = upstream
+        self.reviewed_refs = (upstream,)
         self._previous_head: str | None = None
         # ``reset(OID)`` preserves the symbolic/detached state of HEAD,
         # but tracking it explicitly makes the intent obvious and gives
@@ -1199,6 +1211,9 @@ class RebaseCommand(GitCommand):
         self._new_head_ref: str | None = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote("rebase_branch", self._upstream)
+            return
         pygit2_repo = self._repo.repo
         if not pygit2_repo.head_is_unborn:
             self._previous_head = str(pygit2_repo.head.target)
@@ -1208,6 +1223,9 @@ class RebaseCommand(GitCommand):
         self._new_head_ref = self._repo.repo.head.name
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote()
+            return
         if is_rebase_in_progress(self._repo):
             # Conflict mid-rebase: abort to roll back to the pre-rebase
             # state. ``previous_head`` is irrelevant here — the abort
@@ -1228,7 +1246,7 @@ class RebaseCommand(GitCommand):
         return f"rebase onto {self._upstream}"
 
 
-class CherryPickCommand(GitCommand):
+class CherryPickCommand(HistoryCommand):
     """Cherry-pick ``sha`` onto the current HEAD; undo the touched index paths.
 
     With ``auto_commit`` the staged result is committed immediately
@@ -1236,7 +1254,7 @@ class CherryPickCommand(GitCommand):
     captured HEAD.
     """
 
-    def __init__(self, repo: RepositoryManager, sha: str, *, auto_commit: bool = False) -> None:
+    def __init__(self, repo: _RefRepository, sha: str, *, auto_commit: bool = False) -> None:
         self._repo = repo
         self._sha = sha
         self._auto_commit = auto_commit
@@ -1262,6 +1280,9 @@ class CherryPickCommand(GitCommand):
             restore_index_entry(self._repo, path, entry)
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote("cherry_pick", self._sha, create_commit=self._auto_commit)
+            return
         self._capture_index()
         pygit2_repo = self._repo.repo
         if not pygit2_repo.head_is_unborn:
@@ -1270,6 +1291,9 @@ class CherryPickCommand(GitCommand):
         cherry_pick(self._repo, self._sha, create_commit=self._auto_commit)
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote()
+            return
         if self._previous_head is None:
             return
         reset(self._repo, self._previous_head, mode="mixed")
@@ -1281,7 +1305,7 @@ class CherryPickCommand(GitCommand):
         return f"cherry-pick {short}"
 
 
-class DropCommitCommand(GitCommand):
+class DropCommitCommand(HistoryCommand):
     """Drop ``sha`` from the current branch; undo by resetting.
 
     Mirrors :class:`RebaseCommand`: pre-drop HEAD is captured, undo
@@ -1290,7 +1314,7 @@ class DropCommitCommand(GitCommand):
     uncommitted changes would be destroyed.
     """
 
-    def __init__(self, repo: RepositoryManager, sha: str) -> None:
+    def __init__(self, repo: _RefRepository, sha: str) -> None:
         self._repo = repo
         self._sha = sha
         self._previous_head: str | None = None
@@ -1298,6 +1322,9 @@ class DropCommitCommand(GitCommand):
         self._new_head_ref: str | None = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote("drop_commit", self._sha)
+            return
         pygit2_repo = self._repo.repo
         if not pygit2_repo.head_is_unborn:
             self._previous_head = str(pygit2_repo.head.target)
@@ -1306,6 +1333,9 @@ class DropCommitCommand(GitCommand):
         self._new_head_ref = self._repo.repo.head.name
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote()
+            return
         if is_rebase_in_progress(self._repo):
             abort_rebase(self._repo)
             return
@@ -1349,7 +1379,7 @@ class EditCommitMessageCommand(GitCommand):
         return f"edit message {self._sha[:7]}"
 
 
-class SquashCommitsCommand(GitCommand):
+class SquashCommitsCommand(HistoryCommand):
     """Squash a contiguous chain of commits; undo by resetting.
 
     Pre-squash HEAD is captured; undo aborts an in-flight rebase
@@ -1359,7 +1389,7 @@ class SquashCommitsCommand(GitCommand):
     history-rewriting commands.
     """
 
-    def __init__(self, repo: RepositoryManager, shas: list[str], message: str) -> None:
+    def __init__(self, repo: _RefRepository, shas: list[str], message: str) -> None:
         self._repo = repo
         self._shas = list(shas)
         self._message = message
@@ -1369,6 +1399,9 @@ class SquashCommitsCommand(GitCommand):
         self._was_tip = False
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote("squash_commits", self._shas, self._message)
+            return
         pygit2_repo = self._repo.repo
         self._was_tip = False
         if not pygit2_repo.head_is_unborn:
@@ -1383,6 +1416,9 @@ class SquashCommitsCommand(GitCommand):
         self._new_head_ref = self._repo.repo.head.name
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote()
+            return
         if is_rebase_in_progress(self._repo):
             abort_rebase(self._repo)
             return
@@ -1406,11 +1442,11 @@ class SquashCommitsCommand(GitCommand):
         return f"squash {len(self._shas)} commits"
 
 
-class RevertCommitCommand(GitCommand):
+class RevertCommitCommand(HistoryCommand):
     """Create/complete a revert; retain its resolved commit for safe Undo/Redo."""
 
     def __init__(
-        self, repo: RepositoryManager, sha: str, *, author: pygit2.Signature | None = None,
+        self, repo: _RefRepository, sha: str, *, author: pygit2.Signature | None = None,
         mainline: int = 0, continue_revert: bool = False,
     ) -> None:
         self._repo = repo
@@ -1423,6 +1459,14 @@ class RevertCommitCommand(GitCommand):
         self._head_ref: str | None = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            if self._continue_revert:
+                self._execute_remote("complete_revert", self._sha, author=self._author)
+                return
+            self._execute_remote(
+                "revert_commit", self._sha, author=self._author, mainline=self._mainline,
+            )
+            return
         if self._new_head is not None:
             _ensure_head_at(self._repo, self._previous_head, "redo the revert", self._head_ref)
             _ensure_no_uncommitted_changes(self._repo, "redo the revert", self._new_head)
@@ -1440,6 +1484,9 @@ class RevertCommitCommand(GitCommand):
         self._new_head = result.sha
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote()
+            return
         if self._previous_head is None or self._new_head is None:
             return
         _ensure_head_at(self._repo, self._new_head, "undo the revert", self._head_ref)
@@ -1470,7 +1517,7 @@ class AbortRevertCommand(GitCommand):
         return "abort revert"
 
 
-class RevertCommand(GitCommand):
+class RevertCommand(HistoryCommand):
     """Revert ``sha``; undo by resetting --mixed (mirror of cherry-pick).
 
     Detached-HEAD handling (R1.3): revert is also allowed on a
@@ -1479,7 +1526,7 @@ class RevertCommand(GitCommand):
     remaining detached when it started detached.
     """
 
-    def __init__(self, repo: RepositoryManager, sha: str) -> None:
+    def __init__(self, repo: _RefRepository, sha: str) -> None:
         self._repo = repo
         self._sha = sha
         self._previous_head: str | None = None
@@ -1504,6 +1551,9 @@ class RevertCommand(GitCommand):
             restore_index_entry(self._repo, path, entry)
 
     def execute(self) -> None:
+        if self.is_remote:
+            self._execute_remote("revert", self._sha)
+            return
         self._capture_index()
         pygit2_repo = self._repo.repo
         if not pygit2_repo.head_is_unborn:
@@ -1512,6 +1562,9 @@ class RevertCommand(GitCommand):
         revert(self._repo, self._sha)
 
     def undo(self) -> None:
+        if self.is_remote:
+            self._undo_remote()
+            return
         if self._previous_head is None:
             return
         reset(self._repo, self._previous_head, mode="mixed")

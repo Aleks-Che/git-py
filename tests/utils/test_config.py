@@ -193,6 +193,8 @@ def test_load_config_with_invalid_json_returns_defaults(tmp_path: Path) -> None:
     ("diff_view_mode", {}),
     ("theme", "unknown"),
     ("theme", []),
+    ("repo_tab_layout", "unknown"),
+    ("repo_tab_layout", 2),
     ("branch_colors", None),
     ("branch_colors", "#001122"),
     ("branch_colors", list(BRANCH_PALETTE[:-1])),

@@ -88,6 +88,17 @@ class MergeConflictError(GitError):
 class RebaseConflictError(GitError):
     """A rebase stopped mid-flight due to conflicts (cherry-pick step failed)."""
 
+    def __init__(
+        self, message: str, conflicting_paths: list[str] | None = None, *,
+        source_oid: str | None = None, target_branch: str | None = None,
+        target_oid: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.conflicting_paths = conflicting_paths or []
+        self.source_oid = source_oid
+        self.target_branch = target_branch
+        self.target_oid = target_oid
+
 
 class RemoteTransportError(GitError):
     """A remote command could not be started or completed safely."""

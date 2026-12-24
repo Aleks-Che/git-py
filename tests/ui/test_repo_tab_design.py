@@ -1,4 +1,4 @@
-"""Inline branch labels and navigation when the repository bar is full."""
+"""One- and two-line repository labels and navigation in a full tab bar."""
 from __future__ import annotations
 
 import pytest
@@ -19,15 +19,19 @@ def _label(tabs, index):
     return tabs.tabButton(index, QTabBar.ButtonPosition.LeftSide)
 
 
+@pytest.mark.parametrize("layout", ["inline", "stacked"])
 def test_branch_follows_local_checkout_and_independent_ssh_snapshot(
-    qtbot, tmp_path, committed_repo, monkeypatch,
+    qtbot, tmp_path, committed_repo, monkeypatch, layout,
 ):
     monkeypatch.setattr(
         "src.viewmodels.remote_repository_viewmodel.SshTransport",
         lambda *args, **kwargs: LocalTransport(committed_repo.path),
     )
     config = tmp_path / "settings.json"
-    save_config(config, {"auto_fetch_enabled": False, "worktree_refresh_interval_ms": 60000})
+    save_config(config, {
+        "auto_fetch_enabled": False, "worktree_refresh_interval_ms": 60000,
+        "repo_tab_layout": layout,
+    })
     window = MainWindow(config)
     qtbot.addWidget(window)
     window.show()
@@ -46,6 +50,7 @@ def test_branch_follows_local_checkout_and_independent_ssh_snapshot(
     vm.set_active_tab(0)
     qtbot.waitUntil(lambda: not remote.busy, timeout=15000)
     assert _label(tabs, 1).branch == "feature/tabs"
+    assert _label(tabs, 1).stacked == (layout == "stacked")
     assert "qa-01:/srv/billing · feature/tabs" in tabs.tabToolTip(1)
     assert local.checkout_branch("main")
     qtbot.waitUntil(lambda: _label(tabs, 0).branch == "main")
@@ -83,6 +88,8 @@ def test_active_badge_follows_selection_without_moving_tab_edges(
         badge.setX(label.width() - 3)
         assert label.grab().toImage().pixelColor(badge) != QColor(theme.bg_info)
         qtbot.mouseClick(tabs, Qt.MouseButton.LeftButton, pos=before.center())
+        assert vm.active_index == 0
+        qtbot.waitUntil(lambda: label.motion.selection.currentValue() == 1)
         assert label.grab().toImage().pixelColor(badge) == QColor(theme.bg_info)
         assert tabs.tabRect(0) == before
         bar.set_session_busy(vm.active_tab.key, True)
@@ -96,12 +103,14 @@ def test_active_badge_follows_selection_without_moving_tab_edges(
         qapp.setStyleSheet(sheet)
 
 
-def test_picker_reveals_whole_tabs_and_keyboard_reaches_hidden_neighbours(qtbot, tmp_path):
+@pytest.mark.parametrize("layout", ["inline", "stacked"])
+def test_picker_reveals_whole_tabs_and_keyboard_reaches_hidden_neighbours(qtbot, tmp_path, layout):
     vm = RepoTabViewModel()
     for i in range(6):
         vm.add_tab(str(tmp_path / f"repository-{i}"))
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
+    bar.set_tab_layout(layout)
     bar.resize(510, 42)
     bar.show()
     qtbot.waitExposed(bar)
@@ -134,6 +143,43 @@ def test_picker_reveals_whole_tabs_and_keyboard_reaches_hidden_neighbours(qtbot,
     assert all(tabs.isTabVisible(i) for i in range(6))
 
 
+def test_relayout_fits_long_branch_and_preserves_selection_progress_and_close(qtbot, tmp_path):
+    vm = RepoTabViewModel()
+    vm.add_tab(str(tmp_path / "orchard"))
+    vm.add_tab(str(tmp_path / "git-py"))
+    bar = RepoBarWidget(vm)
+    qtbot.addWidget(bar)
+    branches = BranchPanelViewModel(bar)
+    branches._current_branch_name = "feature/repository-tab-layout"
+    bar.bind_branches(vm.active_tab, branches)
+    bar.set_session_busy(vm.active_tab.key, True)
+    bar.resize(940, 42)
+    bar.show()
+    qtbot.waitExposed(bar)
+    tabs = bar._tab_bar
+    before = _label(tabs, 1)
+    assert before._branch_rect.left() > before._name_rect.right()
+    initial_height = bar.height()
+    selected = []
+    vm.active_tab_changed.connect(selected.append)
+    close = tabs.tabButton(1, QTabBar.ButtonPosition.RightSide)
+    bar.set_tab_layout("stacked")
+    qtbot.waitUntil(lambda: tabs.height() > initial_height)
+    label = _label(tabs, 1)
+    assert label._branch_rect.top() > label._name_rect.bottom()
+    assert label._branch_rect.left() == label._name_rect.left()
+    assert label._branch_rect.width() > before._branch_rect.width()
+    assert label.branch in tabs.tabToolTip(1) and not label.icon.isNull()
+    assert tabs.tabRect(1).contains(close.geometry())
+    assert not selected and tabs.currentIndex() == vm.active_index == 1
+    bar.set_tab_layout("inline")
+    qtbot.waitUntil(lambda: bar.height() == initial_height)
+    assert not _label(tabs, 1).stacked and not selected
+    assert tabs.tabButton(1, QTabBar.ButtonPosition.RightSide) is close
+    qtbot.mouseClick(close, Qt.MouseButton.LeftButton)
+    assert vm.count == 1 and vm.active_index == 0
+
+
 def test_overflow_preserves_dormant_ssh_selection_and_escapes_branch(qtbot, committed_repo):
     vm = RepoTabViewModel()
     for i in range(5):
@@ -147,6 +193,7 @@ def test_overflow_preserves_dormant_ssh_selection_and_escapes_branch(qtbot, comm
     bar.show()
     qtbot.waitExposed(bar)
     tabs = bar._tab_bar
+    bar.set_tab_layout("stacked")
     assert not selected and tabs.currentIndex() == -1
     assert not _label(tabs, 0).branch
     qtbot.keyClick(tabs, Qt.Key.Key_Left)
