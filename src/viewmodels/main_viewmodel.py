@@ -61,6 +61,7 @@ from src.core.partial_patch import SelectionSnapshot
 from src.core.patch_apply import PatchCheck
 from src.core.patch_series import SeriesPlan
 from src.core.rebase_plan import RebasePlan
+from src.core.remote.target import SshTarget
 from src.core.remote_targets import RemoteTargets, remote_targets
 from src.core.repository import RepositoryManager
 from src.core.reviewed_stash import StashReview, review_stash
@@ -113,6 +114,7 @@ from src.viewmodels.interactive_rebase_viewmodel import InteractiveRebaseViewMod
 from src.viewmodels.patch_viewmodel import PatchViewModel
 from src.viewmodels.reflog_commands import RecoverBranchCommand
 from src.viewmodels.reflog_viewmodel import ReflogViewModel
+from src.viewmodels.remote_clone_command import RemoteCloneCommand
 from src.viewmodels.submodule_commands import SubmoduleCommand
 from src.viewmodels.submodule_viewmodel import SubmoduleViewModel
 from src.viewmodels.worktree_commands import WorktreeCommand
@@ -225,6 +227,7 @@ class MainViewModel(QObject):
     """Top-level ViewModel: owns the repository, processor, and child VMs."""
 
     repository_changed = Signal(object)  # str | None
+    remote_cloned = Signal(object, str)  # SshTarget, directory on that server
     error_occurred = Signal(str)
     conflict_state_changed = Signal(object)  # dict
     busy_changed = Signal(bool)
@@ -596,8 +599,8 @@ class MainViewModel(QObject):
         if (
             not force
             and self._is_busy
-            and current_path is not None
-            and (new_path != current_path or self._mutation_worker is not None)
+            and (self._mutation_worker is not None
+                 or (current_path is not None and new_path != current_path))
         ):
             msg = "Another operation is in progress — wait until it completes."
             self.error_occurred.emit(msg)
@@ -4192,6 +4195,18 @@ class MainViewModel(QObject):
             self.error_occurred.emit(str(exc))
             return []
 
+    @_guard_mutation
+    def clone_remote(self, target: SshTarget, remote_path: str, url: str) -> None:
+        """Create a checkout on the chosen host. Only the UI opens the resulting tab."""
+        config = load_config(self._config_path or default_config_path())
+        command = RemoteCloneCommand(
+            target, remote_path, url, config["remote_call_timeout_s"],
+            config["remote_op_timeout_s"], config["remote_control_master"],
+        )
+        self._run_async(
+            command, lambda: self.remote_cloned.emit(target, remote_path), log_tag="remote clone",
+        )
+
     def clone_repository(self, url: str, path: str) -> None:
         """Clone ``url`` to ``path`` via :class:`RepositoryManager.clone`.
 
@@ -4850,9 +4865,12 @@ class MainViewModel(QObject):
             self.active_remote_operation = {
                 FetchCommand: "fetch", PullCommand: "pull", PreparePullCommand: "pull",
                 PushCommand: "push", PublishBranchCommand: "push",
+                RemoteCloneCommand: "clone",
             }.get(type(command))
         self._is_busy = True
-        if isinstance(command, PreparePullCommand):
+        if isinstance(command, RemoteCloneCommand):
+            self.checkout_activity = f"Cloning on {command.target.destination}…"
+        elif isinstance(command, PreparePullCommand):
             self.checkout_activity = "Fetching upstream to compare branches…"
         elif isinstance(command, PullCommand):
             self.checkout_activity = f"Pull ({command.strategy})…"
@@ -4955,6 +4973,11 @@ class MainViewModel(QObject):
         (R2.2) is both faster and race-free.
         """
         message = str(exc)
+        if isinstance(command, RemoteCloneCommand):
+            # Never infer a local merge/rebase conflict from a remote error.
+            self.error_occurred.emit(message)
+            self._log(log_tag, f"Remote clone failed: {message}", level="error")
+            return
         if isinstance(command, StashAllCommand) and isinstance(exc, GitError):
             # A failed restore can also leave partial changes. Show the real state.
             self._report_stash_save_error(exc, "Stash All", refresh=True)

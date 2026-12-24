@@ -1,0 +1,162 @@
+"""Exercise both SSH clone entry points through the actual main window."""
+from __future__ import annotations
+
+import shlex
+import subprocess
+from threading import Event
+
+import pytest
+from PySide6.QtWidgets import QDialogButtonBox
+from src.core.remote.target import SshTarget
+from src.ui.dialogs.clone_dialog import CloneDialog
+from src.ui.dialogs.open_or_clone_dialog import OpenOrCloneDialog
+from src.ui.main_window import MainWindow
+from src.utils.config import load_config, save_config
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_clone_dialog_to_server_tab_and_back(
+    qtbot, tmp_path, monkeypatch, committed_repo, configured,
+):
+    config = tmp_path / "settings.json"
+    save_config(config, {
+        "remote_control_master": False, "theme": "light" if configured else "dark",
+    })
+    ssh_config = tmp_path / "ssh-test"
+    ssh_config.write_text("Host forge\n  HostName git.example.org\n  User alex\n  Port 2222\n")
+    window = MainWindow(config)
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+    vm = window.main_view_model()
+    tabs = window.repo_tabs_view_model()
+    bar = window._repo_bar
+    if configured:
+        window.set_repository(committed_repo)
+        vm.stop_worktree_refresh()
+    initial_head = committed_repo.repo.head.target
+    source = "https://forge.invalid/team/repo.git"
+    path = "/srv/git/Разработка 'A' & B"
+    calls, errors = [], []
+    vm.error_occurred.connect(errors.append)
+    release = Event()
+    run = subprocess.run
+
+    def ssh(args, **kw):
+        if args[0] != "ssh":
+            return run(args, **kw)
+        assert not kw["shell"]
+        command = shlex.split(args[-1])
+        git_args = command[command.index("git") + 1:]
+        calls.append((args[-2], git_args))
+        if git_args == ["--version"]:
+            return subprocess.CompletedProcess(args, 0, b"git version 2.45.0\n", b"")
+        assert release.wait(5)
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    def clone(dialog):
+        dialog._ssh_config_path = ssh_config
+        dialog._tabs.setCurrentIndex(1)
+        if not configured:
+            dialog._use_config.setChecked(False)
+            dialog._host_edit.setText("git.example.org")
+            dialog._user_edit.setText("alex")
+            dialog._port_edit.setText("2222")
+        dialog._remote_url_edit.setText(source)
+        dialog._remote_path_edit.setText(path)
+        dialog._button_box.button(QDialogButtonBox.StandardButton.Ok).click()
+        return dialog.result()
+
+    monkeypatch.setattr(subprocess, "run", ssh)
+    monkeypatch.setattr(CloneDialog, "exec", clone)
+    monkeypatch.setattr(OpenOrCloneDialog, "choice", lambda self: "clone")
+    try:
+        if configured:
+            window._action_clone.trigger()
+        else:
+            bar._add_btn.click()
+        qtbot.waitUntil(lambda: len(calls) == 2 or bool(errors))
+        assert not errors and vm.is_busy() and window._busy_spinner.isVisible()
+        assert bar._spin_timer.isActive()
+        assert not window._action_clone.isEnabled() and not window.close()
+        assert tabs.count == int(configured) and tabs.locked
+        tabs.clear()
+        assert tabs.count == int(configured)
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not vm.is_busy())
+    host = "forge" if configured else "git.example.org"
+    assert calls == [(host, ["--version"]), (host, ["clone", "--", source, path])]
+    assert not errors and not bar._spin_timer.isActive() and window._action_clone.isEnabled()
+    assert tabs.count == 1 + configured and tabs.active_path is None and not tabs.locked
+    assert tabs.active_tab.target.host == host and tabs.active_tab.path == path
+    assert not bar._tab_bar.tabIcon(tabs.active_index).isNull()
+    assert window._action_close.isEnabled() and window._remote_panel.isVisible()
+    assert window._remote_panel._directory.text() == path
+    assert window._remote_panel._server.text() == f"alex@{host}:2222"
+    assert not window._terminal.isVisible() and not window._graph_table.isVisible()
+    assert not any(action.isEnabled() for action in [
+        window._action_fetch, window._action_pull, window._action_push, window._action_undo,
+        window._action_worktrees, window._action_manage_remotes, *window._history_actions(),
+    ])
+    assert vm.repository_manager() is None
+    if configured:
+        bar._tab_bar.setCurrentIndex(0)
+        qtbot.waitUntil(lambda: not vm.is_busy())
+        assert not window._remote_panel.isVisible()
+        assert vm.repository_manager().repo.head.target == initial_head
+        assert window._action_fetch.isEnabled() and window._git_bar.isVisible()
+        bar._tab_bar.setCurrentIndex(1)
+        assert window._remote_panel.isVisible() and vm.repository_manager() is None
+    else:
+        window._action_close.trigger()
+        assert tabs.count == 0 and not window._remote_panel.isVisible()
+        assert not window._action_close.isEnabled()
+    assert window.close()
+    assert len(calls) == 2
+    assert len(load_config(config)["recent_repos"]) == int(configured)
+    text = config.read_text(encoding="utf-8")
+    assert host not in text and path not in text and source not in text
+
+
+@pytest.mark.parametrize("from_remote", [False, True])
+def test_ssh_failure_does_not_open_a_tab_or_rebind_the_source(
+    qtbot, tmp_path, monkeypatch, committed_repo, from_remote,
+):
+    config = tmp_path / "settings.json"
+    save_config(config, {"remote_control_master": False})
+    window = MainWindow(config)
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitExposed(window)
+    window.set_repository(committed_repo)
+    vm = window.main_view_model()
+    tabs = window.repo_tabs_view_model()
+    if from_remote:
+        tabs.add_remote_tab(SshTarget("first"), "~/previous")
+    previous = tabs.active_tab
+    errors = []
+    vm.error_occurred.connect(errors.append)
+    run = subprocess.run
+
+    def denied(args, **kwargs):
+        if args[0] == "ssh":
+            return subprocess.CompletedProcess(args, 255, b"", b"Permission denied (publickey)")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", denied)
+    vm.clone_remote(SshTarget("target"), "/srv/team", "git@forge.invalid:team/project")
+    assert tabs.locked
+    tabs.remove_tab(tabs.active_index)
+    window._repo_bar._tab_bar.setCurrentIndex(0)
+    qtbot.waitUntil(lambda: not vm.is_busy())
+    assert len(errors) == 1 and "authentication" in errors[0].lower()
+    assert vm.repository_manager() is (None if from_remote else committed_repo)
+    assert tabs.count == 1 + from_remote and not tabs.locked
+    assert tabs.active_tab == previous
+    assert window._repo_bar._tab_bar.currentIndex() == int(from_remote)
+    assert window._git_bar.isVisible() != from_remote
+    assert window._action_clone.isEnabled() and window._action_close.isEnabled()
+    assert window._remote_panel.isVisible() == from_remote
+    assert not window._busy_spinner.isVisible()
+    window.close()

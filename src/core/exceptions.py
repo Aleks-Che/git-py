@@ -89,11 +89,15 @@ class RebaseConflictError(GitError):
     """A rebase stopped mid-flight due to conflicts (cherry-pick step failed)."""
 
 
-class AuthError(GitError):
+class RemoteTransportError(GitError):
+    """A remote command could not be started or completed safely."""
+
+
+class AuthError(RemoteTransportError):
     """Authentication failed for a remote operation (push/pull/fetch/clone)."""
 
 
-class NetworkError(GitError):
+class NetworkError(RemoteTransportError):
     """Network-level failure during push/pull/fetch/clone (DNS, TLS, timeout, ...)."""
 
 
@@ -110,6 +114,7 @@ __all__ = [
     "MergeConflictError",
     "NetworkError",
     "RebaseConflictError",
+    "RemoteTransportError",
     "RepositoryNotFoundError",
     "StashSaveError",
 ]

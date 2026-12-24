@@ -334,6 +334,8 @@ class CommitPanel(QWidget):
         self._description = QPlainTextEdit(self)
         self._description.setPlaceholderText("Description")
         self._description.setTabChangesFocus(True)
+        # A compact window still needs room for both lists when the toolbar wraps.
+        self._description.setMinimumHeight(2 * self._description.fontMetrics().lineSpacing() + 12)
         self._description.setMaximumHeight(120)
 
         self._amend = QCheckBox("Amend last commit", self)
@@ -856,8 +858,8 @@ class FileListView(QListView):
         self.setMouseTracking(True)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.setUniformItemSizes(True)
-        # Leave space for the amend toggle on short windows. Keep both lists scrollable.
-        self.setMinimumHeight(52)
+        # Show at least one full row. Extra files remain reachable by scrolling.
+        self.setMinimumHeight(FileListDelegate.ROW_HEIGHT)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFrameShape(QListView.Shape.NoFrame)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)

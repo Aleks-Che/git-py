@@ -547,7 +547,13 @@ def test_compact_layout_preserves_preferred_widths(qtbot, dirty_window):
         stats.show()
     for width, height in ((960, 650), (1440, 840)):
         window.resize(width, height)
+        # Let both toolbars and the stacked workspace recompute their size hints.
+        QApplication.processEvents()
         qtbot.waitUntil(lambda h=height: window.height() == h)
+        assert window.minimumSizeHint().height() <= height
+        assert panel._description.height() >= panel._description.fontMetrics().lineSpacing()
+        for view in (panel._staged_list, panel._unstaged_list):
+            assert view.viewport().height() >= view.sizeHintForRow(0)
         assert graph.width() - graph._dividers[1] >= 150
         assert graph.divider_positions() == [185, 516]
         for stats in (panel._unstaged_line_stats, panel._staged_line_stats):

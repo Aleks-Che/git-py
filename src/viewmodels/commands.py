@@ -112,6 +112,7 @@ from src.viewmodels.patch_commands import (
 from src.viewmodels.patch_commands import (
     PatchSeriesCommand as PatchSeriesCommand,
 )
+from src.viewmodels.remote_clone_command import RemoteCloneCommand
 from src.viewmodels.selection_commands import (
     DiscardSelectionCommand as DiscardSelectionCommand,
 )
@@ -275,6 +276,9 @@ class CommandProcessor(QObject):
 
     def record_success(self, command: GitCommand, action: str = "execute") -> None:
         """Apply history bookkeeping after a worker finishes, on the GUI thread."""
+        if isinstance(command, RemoteCloneCommand):
+            # The destination is independent of this checkout. Preserve both stacks.
+            return
         if isinstance(command, BisectCommand):
             self._bisect_active = command.result is not None
         if isinstance(command, InteractiveRebaseCommand | PatchSeriesCommand):

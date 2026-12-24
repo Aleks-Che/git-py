@@ -27,6 +27,7 @@ dev = [
 packages = [
     "src",
     "src.core",
+    "src.core.remote",
     "src.viewmodels",
     "src.ui",
     "src.ui.widgets",

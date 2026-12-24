@@ -99,6 +99,7 @@ from src.ui.widgets.graph_panel import GraphTableWidget
 from src.ui.widgets.image_diff_widget import ImageDiffWidget
 from src.ui.widgets.left_panel import LeftPanel
 from src.ui.widgets.log_widget import LogWidget
+from src.ui.widgets.remote_clone_panel import RemoteClonePanel
 from src.ui.widgets.repo_bar_widget import RepoBarWidget
 from src.ui.widgets.right_panel import RightPanel
 from src.ui.widgets.search_bar import SearchBar
@@ -271,7 +272,7 @@ class MainWindow(QMainWindow):
         if self._main_vm.repository_manager() is not manager or self._main_vm.is_busy():
             return
         self._repo_manager = manager
-        self._action_close.setEnabled(manager is not None)
+        self._action_close.setEnabled(manager is not None or self._remote_tab_active())
 
     def _open_repository_async(self, manager: RepositoryManager) -> None:
         """Bind *manager* and start background data loading.
@@ -334,6 +335,11 @@ class MainWindow(QMainWindow):
         self._repo_tabs_vm.tabs_changed.connect(self._main_vm.submodules.set_open_paths)
         self._repo_tabs_vm.tabs_changed.connect(self._main_vm.commit_panel_view_model().set_open_tabs)
         self._main_vm.open_worktree_requested.connect(self._repo_tabs_vm.add_tab)
+        self._main_vm.remote_cloned.connect(self._repo_tabs_vm.add_remote_tab)
+
+    def _remote_tab_active(self) -> bool:
+        tab = self._repo_tabs_vm.active_tab
+        return tab is not None and tab.kind == "remote"
 
     def _on_add_repository(self) -> None:
         """Show ``OpenOrCloneDialog`` when the ``+`` tab is clicked."""
@@ -376,6 +382,7 @@ class MainWindow(QMainWindow):
                     self._on_tab_changed,
                 )
             return
+        # A server path must never be resolved or opened on the local machine.
         path = self._repo_tabs_vm.active_path
         if path is None:
             self.set_repository(None)
@@ -388,6 +395,8 @@ class MainWindow(QMainWindow):
         try:
             manager.open(path)
         except (RepositoryNotFoundError, GitError) as exc:
+            if self._workspace.currentWidget() is self._remote_panel:
+                self.set_repository(None)
             self._on_error(str(exc))
             return
         self._open_repository_async(manager)
@@ -633,6 +642,7 @@ class MainWindow(QMainWindow):
     def _build_toolbar(self) -> None:
         """One dock row keeps the commands centred independently of search."""
         bar = QToolBar("Git", self)
+        self._git_bar = bar
         bar.setObjectName("git-toolbar")
         bar.setMovable(False)
         self._git_toolbar = GitToolbarPanel({
@@ -997,7 +1007,12 @@ class MainWindow(QMainWindow):
         main_splitter.setStretchFactor(0, 5)
         main_splitter.setStretchFactor(1, 1)
 
-        self.setCentralWidget(main_splitter)
+        self._workspace = QStackedWidget(self)
+        self._workspace.addWidget(main_splitter)
+        self._remote_panel = RemoteClonePanel(self._workspace)
+        self._remote_panel.copy_requested.connect(self._on_copy_repo_path)
+        self._workspace.addWidget(self._remote_panel)
+        self.setCentralWidget(self._workspace)
 
     def _build_status_bar(self) -> None:
         self._status = QStatusBar(self)
@@ -2314,9 +2329,19 @@ class MainWindow(QMainWindow):
         """
         self._update_activity_indicators(busy)
         self._git_toolbar.set_progress(self._main_vm.active_remote_operation if busy else None)
-        protect = busy and self._protect_checkout()
+        cloning = busy and self._main_vm.active_remote_operation == "clone"
+        source = self._repo_tabs_vm.active_tab
+        if cloning or not busy:
+            self._repo_bar.set_clone_busy(cloning, source.key if cloning and source else None)
+        # A server tab has no local manager to restore a refused switch from.
+        # Release before remote_cloned opens the new tab.
+        lock_tabs = cloning or (busy and self._remote_tab_active())
+        self._repo_tabs_vm.set_locked(lock_tabs)
+        protect = lock_tabs or (busy and self._protect_checkout())
         self._terminal.setDisabled(protect)
         self._repo_bar.setDisabled(protect)
+        for action in (self._action_open, self._action_init, self._action_clone):
+            action.setEnabled(not lock_tabs)
         if self._main_vm.interactive_rebase_mutating or self._main_vm.patch_mutating:
             self._conflict_panel.setDisabled(busy)
         if busy:
@@ -2328,7 +2353,9 @@ class MainWindow(QMainWindow):
             # command-processor state; close action is enabled only if
             # a repo is open.
             self._update_undo_redo_actions()
-            self._action_close.setEnabled(self._main_vm.repository_manager() is not None)
+            self._action_close.setEnabled(
+                self._main_vm.repository_manager() is not None or self._remote_tab_active(),
+            )
             self._status.clearMessage()
         # Disable the toolbar buttons that could race with the worker.
         remote_actions = (
@@ -2536,7 +2563,15 @@ class MainWindow(QMainWindow):
         if self._file_history_dialog is not None:
             self._file_history_dialog.close()
         self._restore_graph_layout(path)
-        if path is None:
+        self._repo_manager = self._main_vm.repository_manager()
+        remote = path is None and self._remote_tab_active()
+        if remote:
+            tab = self._repo_tabs_vm.active_tab
+            self._remote_panel.set_tab(tab)
+            self._workspace.setCurrentWidget(self._remote_panel)
+            self._status.showMessage(f"SSH · {tab.label}")
+            self._action_close.setEnabled(True)
+        elif path is None:
             self._status.showMessage("No repository")
             self._action_close.setEnabled(False)
         else:
@@ -2546,6 +2581,13 @@ class MainWindow(QMainWindow):
             self._action_close.setEnabled(True)
             # Ensure there is a tab for this repository (no-op if already present).
             self._repo_tabs_vm.add_tab(path)
+        if not remote:
+            self._workspace.setCurrentIndex(0)
+        self._git_bar.setVisible(not remote)
+        for action in (
+            self._action_view_left_panel, self._action_view_history, self._action_view_terminal,
+        ):
+            action.setEnabled(not remote)
         self._update_repo_actions()
 
     def _update_repo_actions(self) -> None:
@@ -2677,7 +2719,9 @@ class MainWindow(QMainWindow):
         dialog.accepted.connect(
             lambda url, path: self._main_vm.clone_repository(url, path),
         )
+        dialog.remote_clone_requested.connect(self._main_vm.clone_remote)
         dialog.exec()
+        dialog.deleteLater()
 
     def _open_init_dialog(self) -> None:
         """Pick a directory and initialise a fresh repository there."""

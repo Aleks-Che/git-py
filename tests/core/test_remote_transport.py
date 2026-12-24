@@ -1,0 +1,194 @@
+"""Use real Git only for local fixtures. SSH is always intercepted before launch."""
+from __future__ import annotations
+
+import os
+import shlex
+import socket
+import stat
+import subprocess
+from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+from src.core.exceptions import (
+    AuthError,
+    GitError,
+    GitNotInstalledError,
+    MergeConflictError,
+    NetworkError,
+    RebaseConflictError,
+    RemoteTransportError,
+    RepositoryNotFoundError,
+)
+from src.core.remote.target import SshTarget
+from src.core.remote.transport import (
+    CompletedRemoteCommand,
+    LocalTransport,
+    SshTransport,
+    raise_for_status,
+)
+
+
+@pytest.fixture
+def ssh_run(monkeypatch):
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, b"\0\xffoutput", b"warn\xff"))
+    monkeypatch.setattr("src.core.remote.transport.subprocess.run", run)
+    return run
+
+
+def test_local_binary_round_trip_and_repository_isolation(tmp_git_repo, monkeypatch):
+    monkeypatch.setenv("GIT_DIR", str(tmp_git_repo / "wrong"))
+    monkeypatch.setenv("GIT_SSH_COMMAND", "should not run")
+    assert LocalTransport().run(["--version"]).stdout.startswith(b"git version ")
+    with LocalTransport(tmp_git_repo) as session:
+        for data in (b"", b"line1\r\nline2\0\xff\xfe\n" * 10000):
+            written = session.run(["hash-object", "-w", "--stdin"], stdin_bytes=data)
+            sha = written.stdout.strip().decode("ascii")
+            read = session.run(["cat-file", "blob", sha])
+            assert read == CompletedRemoteCommand(data, b"", 0)
+        failed = session.run(["rev-parse", "--verify", "missing"], check=False)
+        assert failed.returncode and failed.stderr
+        with pytest.raises(GitError):
+            session.run(["rev-parse", "--verify", "missing"])
+    with pytest.raises(RemoteTransportError, match="closed"):
+        session.run(["status"])
+
+
+def test_local_and_remote_git_argv_match_for_explicit_path(ssh_run, monkeypatch):
+    monkeypatch.setenv("SSH_AUTH_SOCK", "local-agent")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "9")
+    monkeypatch.setenv("SENSITIVE_SECRET", "not-for-server")
+    args = ["apply", "--cached", "--"]
+    path = "/srv/o'connor/repo 1"
+    data = b"\0\xffpatch\r\n"
+    local = LocalTransport(path).run(args, stdin_bytes=data)
+    local_argv = ssh_run.call_args.args[0]
+    with SshTransport(SshTarget("host"), path, control_master=False) as remote:
+        assert local == remote.run(args, timeout=1.5, stdin_bytes=data)
+        argv, options = ssh_run.call_args.args[0], ssh_run.call_args.kwargs
+        command = shlex.split(argv[-1])
+        assert command[command.index("git"):] == local_argv == ["git", "-C", path, *args]
+        assert "ConnectTimeout=2" in argv and options["timeout"] == 1.5
+        assert "ControlMaster=auto" not in argv
+        assert options["shell"] is False and options["capture_output"] and not options["check"]
+        assert options["input"] == data and options["stdin"] is None
+        assert options["env"]["SSH_AUTH_SOCK"] == "local-agent"
+        assert options["env"]["GIT_TERMINAL_PROMPT"] == "0" and options["env"]["LC_ALL"] == "C"
+        assert not {"GIT_CONFIG_COUNT", "SENSITIVE_SECRET"} & options["env"].keys()
+        assert "local-agent" not in repr(argv) and "not-for-server" not in repr(argv)
+        if os.name == "nt":
+            assert options["creationflags"] == subprocess.CREATE_NO_WINDOW
+        assert remote.run(["--version"]) == CompletedRemoteCommand(b"\0\xffoutput", b"warn\xff", 0)
+        default = ssh_run.call_args
+        assert "ConnectTimeout=10" in default.args[0] and default.kwargs["timeout"] == 30
+        assert default.kwargs["stdin"] == subprocess.DEVNULL and default.kwargs["input"] is None
+    assert ssh_run.call_count == 3
+
+
+def test_missing_identity_cannot_silently_select_another_key(tmp_path, ssh_run):
+    key = tmp_path / "secret-key"
+    target = SshTarget("test", identity_file=str(key))
+    with SshTransport(target) as session:
+        with pytest.raises(AuthError, match="private key") as failure:
+            session.run(["--version"], check=False)
+        assert key.name not in str(failure.value)
+        ssh_run.assert_not_called()
+        key.write_bytes(b"synthetic fake-key-data")
+        session.run(["--version"])
+        argv = ssh_run.call_args.args[0]
+        assert str(key) in argv and key.name not in argv[-1]
+        assert "fake-key-data" not in repr(ssh_run.call_args)
+
+
+@pytest.mark.parametrize(("exit_code", "stderr", "expected"), [
+    (255, b"git@server: Permission denied (publickey).", AuthError),
+    (255, b"Host key verification failed.", AuthError),
+    (255, b"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", AuthError),
+    (255, b"Bad configuration option: Example", RemoteTransportError),
+    (128, b"fatal: could not read Username for URL: terminal prompts disabled", AuthError),
+    (128, b"The requested URL returned error: 403", AuthError),
+    (255, b"ssh: Could not resolve hostname", NetworkError),
+    (255, b"Connection timed out", NetworkError),
+    (255, b"Connection refused", NetworkError),
+    (128, b"Failed to connect", NetworkError),
+    (127, b"env: 'git': No such file or directory", GitNotInstalledError),
+    (128, b"git: command not found", GitNotInstalledError),
+    (128, b"fatal: destination path 'secret' already exists", RemoteTransportError),
+    (128, b"fatal: could not create work tree dir 'x': Permission denied", RemoteTransportError),
+    (128, b"fatal: not a git repository", RepositoryNotFoundError),
+    (128, b"fatal: cannot change to '/tmp/conflict'", RepositoryNotFoundError),
+    (128, b"CONFLICT: merge conflict in file", MergeConflictError),
+    (1, b"failure", RemoteTransportError),
+])
+def test_exceptions_are_identical_for_injected_and_real_transport_results(
+    ssh_run, exit_code, stderr, expected,
+):
+    stderr += b"\nhttps://secret@host\xff"
+    ssh_run.return_value = subprocess.CompletedProcess([], exit_code, b"secret", stderr)
+    with SshTransport(SshTarget("host")) as session:
+        failed = session.run(["status"], check=False)
+        assert failed == CompletedRemoteCommand(b"secret", stderr, exit_code)
+        assert "secret" not in repr(failed)
+        for invoke in (lambda: raise_for_status(failed), lambda: session.run(["status"])):
+            with pytest.raises(expected) as info:
+                invoke()
+            assert type(info.value) is expected
+            assert "secret" not in str(info.value)
+
+
+def test_rebase_conflict_can_be_reported_on_stdout():
+    failed = CompletedRemoteCommand(b"CONFLICT (content): file", b"could not apply", 1)
+    with pytest.raises(RebaseConflictError):
+        failed.raise_for_status(["rebase", "--continue"])
+    CompletedRemoteCommand(b"", b"CONFLICT", 0).raise_for_status()
+
+
+@pytest.mark.parametrize(("error", "ssh_error", "local_error"), [
+    (FileNotFoundError("secret"), RemoteTransportError, GitNotInstalledError),
+    (subprocess.TimeoutExpired("secret", 1), NetworkError, RemoteTransportError),
+    (PermissionError("secret"), RemoteTransportError, RemoteTransportError),
+])
+def test_start_and_timeout_errors_are_domain_exceptions_even_without_check(
+    ssh_run, error, ssh_error, local_error,
+):
+    ssh_run.side_effect = error
+    with SshTransport(SshTarget("host")) as remote, LocalTransport() as local:
+        for session, expected in ((remote, ssh_error), (local, local_error)):
+            with pytest.raises(expected) as failure:
+                session.run(["--version"], timeout=1, check=False)
+            assert "secret" not in str(failure.value)
+            assert failure.value.__suppress_context__
+
+
+@pytest.mark.parametrize("timeout", [True, -1, 0, float("inf"), float("nan"), "1"])
+def test_invalid_timeout_is_rejected_without_launch(ssh_run, timeout):
+    with SshTransport(SshTarget("host")) as remote, pytest.raises(RemoteTransportError):
+        remote.run(["--version"], timeout=timeout)
+    ssh_run.assert_not_called()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX OpenSSH control sockets only")
+def test_control_master_is_private_reused_and_closed(ssh_run):
+    with socket.socket(socket.AF_UNIX) as listener, SshTransport(SshTarget("host")) as session:
+        session.run(["--version"])
+        argv = ssh_run.call_args.args[0]
+        assert "ControlMaster=auto" in argv and "ControlPersist=60" in argv
+        path = Path(argv[argv.index("-S") + 1])
+        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        listener.bind(str(path))
+        session.run(["status"])
+        assert str(path) in ssh_run.call_args.args[0]
+        ssh_run.side_effect = subprocess.TimeoutExpired("close", 3)
+    assert not path.parent.exists()
+    session.close()
+    assert ssh_run.call_count == 3
+    assert ssh_run.call_args.args[0][-6:] == ["-S", str(path), "-O", "exit", "--", "host"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows OpenSSH lacks ControlMaster")
+def test_windows_never_uses_control_master(ssh_run):
+    with SshTransport(SshTarget("host"), control_master=True) as session:
+        session.run(["--version"])
+    argv = ssh_run.call_args.args[0]
+    assert "-S" not in argv and "ControlMaster" not in repr(argv)
+    assert ssh_run.call_count == 1

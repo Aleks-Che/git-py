@@ -99,6 +99,10 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "worktree_refresh_interval_ms": 1000,
     # Total duration of a push through the SSH CLI transport, in seconds.
     "push_timeout_seconds": DEFAULT_PUSH_TIMEOUT_SECONDS,
+    # Git on an SSH server. Short probes and long operations have separate budgets.
+    "remote_call_timeout_s": 30,
+    "remote_op_timeout_s": 300,
+    "remote_control_master": os.name == "posix",
     # Local, explicit grants for individual working copies. Never portable.
     "commit_hooks_trusted_paths": [],
     "commit_hook_timeout_seconds": DEFAULT_COMMIT_HOOK_TIMEOUT_SECONDS,
@@ -176,6 +180,8 @@ _INT_RANGES = {
     "blame_max_lines": (1, _MAX_QT_INT),
     "graph_history_limit": (1, _MAX_QT_INT),
     "push_timeout_seconds": (1, MAX_PUSH_TIMEOUT_SECONDS),
+    "remote_call_timeout_s": (1, 86_400),
+    "remote_op_timeout_s": (1, 86_400),
     "commit_hook_timeout_seconds": (1, MAX_COMMIT_HOOK_TIMEOUT_SECONDS),
 }
 

@@ -436,21 +436,11 @@ QToolBar[gitGroup="true"] QToolButton {{
     font-weight: bold;
     border-radius: 6px;
 }}
-QToolBar[gitGroup="true"] QToolButton:enabled:hover {{
-    background-color: {bg_hover};
-    border-color: {border};
-}}
 QToolButton[gitAction="fetch"]:enabled,
 QToolButton[gitAction="pull"]:enabled {{ color: {link}; }}
 QToolButton[gitAction="push"]:enabled {{ color: {success}; }}
 QToolBar#stash-toolbar QToolButton:enabled {{ color: {stash_text}; }}
-QToolBar#remote-toolbar QToolButton:enabled:hover {{ background-color: {bg_info}; }}
-QToolBar#remote-toolbar QToolButton[gitAction="push"]:enabled:hover {{
-    background-color: {bg_added};
-}}
-QToolBar#stash-toolbar QToolButton:enabled:hover {{ background-color: {stash_hover}; }}
 QToolBar[gitGroup="true"] QToolButton:enabled:focus {{ border-color: {border_focus}; }}
-QToolBar[gitGroup="true"] QToolButton:enabled:pressed {{ color: {text}; }}
 QFrame#git-group-divider {{ background: {border}; border: none; }}
 QLabel[gitCount] {{
     font-size: 10px;

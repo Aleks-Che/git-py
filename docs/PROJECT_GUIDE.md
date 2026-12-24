@@ -113,6 +113,7 @@ git-py/
 │   │   ├── discard.py              # резервная копия группы и восстановление индекса
 │   │   ├── branch_deletion.py      # проверка ссылок, занятости и удалённой вершины
 │   │   ├── remote_targets.py       # назначение Fetch, Pull и Push
+│   │   ├── remote/                 # Git на сервере, SSH-адреса, транспорт и клон
 │   │   ├── blame.py                # структурированный blame зафиксированной версии
 │   │   ├── tracking.py             # снятие отслеживания ignored-файлов, снимок индекса
 │   │   ├── index_repair.py         # исправление ложного статуса без изменения staging
@@ -120,6 +121,7 @@ git-py/
 │   ├── viewmodels/
 │   │   ├── main_viewmodel.py       # Git, панели, конфликты и фоновые задачи
 │   │   ├── git_command.py          # базовый GitCommand
+│   │   ├── remote_clone_command.py # проверка Git и клонирование на SSH-сервере
 │   │   ├── commands.py             # CommandProcessor и экспорты команд
 │   │   ├── selection_commands.py   # Stage, Unstage и Discard части патча
 │   │   ├── amend_command.py        # Amend, Undo и Redo по сохранённым SHA
@@ -144,7 +146,7 @@ git-py/
 │   │   ├── ai_settings_viewmodel.py # фоновое получение моделей и тест LLM
 │   │   ├── conflict_editor_viewmodel.py # порядок строк, результат, фоновый AI
 │   │   ├── branch_panel_viewmodel.py # локальные/удалённые ветки, теги, stash
-│   │   └── repo_tabs_viewmodel.py  # RepoTabViewModel: пути вкладок и активная вкладка
+│   │   └── repo_tabs_viewmodel.py  # RepoTab и RepoTabViewModel, local и remote
 │   ├── ui/
 │   │   ├── main_window.py          # панели, соединение сигналов, меню, toolbar
 │   │   ├── icons.py                # иконки интерфейса
@@ -157,6 +159,7 @@ git-py/
 │   │   │   ├── right_panel.py      # WIP, детали, соседняя папка, конфликт, bisect
 │   │   │   ├── bisect_panel.py     # шаг, журнал и подтверждения запуска и возврата
 │   │   │   ├── submodule_panel.py  # диспетчер подмодулей и подтверждения
+│   │   │   ├── remote_clone_panel.py # результат клонирования на сервере
 │   │   │   ├── commit_panel.py     # интерфейс подготовки коммита
 │   │   │   ├── commit_hooks_panel.py # вывод Git, время выполнения и отмена
 │   │   │   ├── commit_hooks_settings_panel.py # доверие к пути и общий таймаут
@@ -181,7 +184,7 @@ git-py/
 │   │   └── dialogs/
 │   │       ├── open_or_clone_dialog.py
 │   │       ├── amend_dialog.py     # целевой SHA, сообщение, публикация и состав индекса
-│   │       ├── clone_dialog.py     # клонирование и SshKeyDialog
+│   │       ├── clone_dialog.py     # Local, Remote и SshKeyDialog
 │   │       ├── file_history_dialog.py # история, diff/версия/blame и переход в граф
 │   │       ├── reflog_dialog.py    # журнал Before/After и подтверждение новой ветки
 │   │       ├── interactive_rebase_dialog.py  # план и подтверждение переписывания
@@ -602,6 +605,37 @@ Merge работает через существующий `merge_branch`. Дл�
 в очереди мутаций. Отмена не создаёт запись Undo. Undo и Redo завершённого
 Pull используют `restore_pull` с защитой текущей ветки и локальных файлов.
 Новый запрос на сервер для воспроизведения выполненного Pull не нужен.
+
+### Клон на SSH-сервере (R0, R1)
+
+- `core/remote/ssh_config.py` читает основной файл при первом переходе
+  на Remote в каждом диалоге. Показывает явные Host, учитывает глобальные
+  настройки и шаблоны, предупреждает об Include. Список не выполняет Match.
+  В режиме псевдонима подключение использует настройки системного OpenSSH.
+  В ручном режиме используется `-F none` с полями из формы.
+- `SshTarget` отвечает за адрес, `SshTransport.run` выполняет Git через
+  системный SSH. Команда для POSIX-оболочки формируется через `shlex.join`.
+  Удалённый Git получает локаль C и отключённые запросы пароля.
+  `LocalTransport` принимает те же аргументы Git. Оба транспорта возвращают
+  байты и код завершения. По умолчанию ошибки превращаются в доменные
+  исключения. Для ожидаемого ненулевого кода есть `check=False`.
+- `CloneDialog.remote_clone_requested(target, remote_path, url)` вызывает
+  `MainViewModel.clone_remote`. Даже при `async_enabled=False` проверка
+  версии и клонирование идут внутри `RemoteCloneCommand` через `_run_async`.
+  Обе команды используют один транспорт. Передаётся конечный каталог,
+  относительный путь считается от каталога входа. На POSIX приватный сокет
+  ControlMaster живёт в пределах транспорта. На Windows мультиплексирование
+  отключено. SSH-агент с компьютера на сервер не пересылается.
+- Успех вызывает `remote_cloned(target, remote_path)` после снятия блокировки.
+  Ошибка оставляет активную вкладку и локальную историю команд на месте.
+  Команда сама не меняет Undo/Redo. В R1 при фактической смене репозитория
+  действует обычная очистка истории через `set_repository`.
+- Для индексов всех вкладок используйте `entries` и `active_tab`.
+  `tabs`, `tabs_changed`, `active_path` и `save_to_state()` проецируют только
+  локальные пути. Серверный путь не попадает в `RepositoryManager`,
+  проводник, монитор рабочей папки или список recent_repos.
+  Вкладка хранит адрес без пути к ключу и без URL источника.
+  [План R2–R9](REMOTE_REPOSITORIES_PLAN.md) описывает последующие стадии.
 
 ### SSH-ключи и настройки подключения
 
@@ -1306,6 +1340,9 @@ Discard закрывает без сохранения. Auto-fetch остана�
 | `auto_fetch_enabled`, `auto_fetch_interval_ms` | `false`, `60000` |
 | `worktree_refresh_interval_ms` | `1000`; интервал локального мониторинга, 100–60000 мс; применяется при запуске |
 | `push_timeout_seconds` | `1800`; общий таймаут SSH push, 1–86400 секунд; Settings → General / SSH, применяется к следующему push |
+| `remote_call_timeout_s` | Проверка версии Git на сервере, по умолчанию 30 с, диапазон 1–86400 с |
+| `remote_op_timeout_s` | Клонирование на сервере, по умолчанию 300 с, диапазон 1–86400 с |
+| `remote_control_master` | Повторное использование SSH-соединения, по умолчанию включено на POSIX. На Windows не используется |
 | `merge_async_threshold` | `50`; порог по числу файлов для фонового merge |
 | `command_processor_history_size` | `100`; предел истории команд |
 | `discard_file_max_backup_bytes` | `1048576`, суммарный предел рабочих байтов группы Discard |
