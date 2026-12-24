@@ -192,6 +192,30 @@ def test_failed_save_keeps_editor_and_cancel_does_not_overwrite_external_file(
     assert not view.is_editing()
 
 
+def test_background_editor_preserves_draft_and_rejects_conflicting_close(
+    qtbot, editing_window, linked_worktree,
+):
+    window = editing_window
+    tabs = window.repo_tabs_view_model()
+    view, panel = _open_editor(qtbot, window)
+    original = window.active_page
+    file = Path(tabs.active_path) / "hello.txt"
+    _replace_text(view._file_editor, "draft for the main checkout\n")
+    window.set_repository(linked_worktree)
+    assert tabs.active_index == 1 and window.active_page is not original
+    assert not window._diff_view.is_editing()
+    assert file.read_bytes() == b"working version\r\n" and panel.file_editor.dirty
+    file.write_bytes(b"written externally\n")
+    errors = []
+    original.session.vm.error_occurred.connect(errors.append)
+    tabs.remove_tab(0)
+    assert tabs.count == 2 and window.active_page is original
+    assert errors and panel.file_editor.dirty and view.is_editing()
+    assert view._file_editor.toPlainText() == "draft for the main checkout\n"
+    assert file.read_bytes() == b"written externally\n"
+    view._cancel_button.click()
+
+
 def test_close_autosaves(qtbot, editing_window):
     window = editing_window
     view, panel = _open_editor(qtbot, window)

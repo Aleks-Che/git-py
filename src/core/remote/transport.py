@@ -35,8 +35,8 @@ from src.core.remote.target import (
 _POSIX = os.name == "posix"
 MARKERS = ("@worktree-markers",)
 FILE_LIMIT = 16 * 1024 * 1024
-_FILE_MARKERS = ("MERGE_HEAD", "REBASE_HEAD")
-_DIR_MARKERS = ("rebase-merge", "rebase-apply")
+_FILE_MARKERS = ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START")
+_DIR_MARKERS = ("rebase-merge", "rebase-apply", "sequencer")
 _READ_ENV = {
     "GIT_OPTIONAL_LOCKS": "0", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1",
     "GIT_NO_REPLACE_OBJECTS": "1",
@@ -71,6 +71,20 @@ def _checked_file(data: bytes) -> bytes:
     if len(data) > FILE_LIMIT:
         raise RemoteTransportError("This file exceeds the 16 MiB preview limit.")
     return data
+
+
+@dataclass(frozen=True)
+class WorktreeFile:
+    """Exact bytes and permission bits. None represents a missing file."""
+
+    data: bytes = field(repr=False)
+    mode: int
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.data, bytes) or type(self.mode) is not int
+                or not 0 <= self.mode <= 0o777):
+            raise RemoteTransportError("Only ordinary files can be changed.")
+        _checked_file(self.data)
 
 
 def _environment() -> dict[str, str]:
@@ -214,6 +228,13 @@ class CommandTransport(ABC):
         stdin_bytes: bytes | None = None, check: bool = True,
     ) -> CompletedRemoteCommand:
         """Run an application read query without lazy fetches or external filters."""
+        return self.run_guarded(git_args, timeout=timeout, stdin_bytes=stdin_bytes, check=check)
+
+    def run_guarded(
+        self, git_args: Sequence[str], *, timeout: float | None = None,
+        stdin_bytes: bytes | None = None, check: bool = True,
+    ) -> CompletedRemoteCommand:
+        """Keep filters, hooks and network access disabled for repository writes too."""
         completed, = self._read_many([git_args], self._timeout(timeout), stdin_bytes)
         if check:
             completed.raise_for_status(git_args, ssh=self._ssh)
@@ -233,14 +254,29 @@ class CommandTransport(ABC):
 
     def read_worktree_file(self, path: str, *, timeout: float | None = None) -> bytes | None:
         """Return None only for a missing file, allowing a deleted-file fallback."""
+        file = self.read_worktree_snapshot(path, timeout=timeout)
+        return file.data if file is not None else None
+
+    def read_worktree_snapshot(
+        self, path: str, *, timeout: float | None = None,
+    ) -> WorktreeFile | None:
         raise RemoteTransportError("This transport does not support working tree reads.")
+
+    def replace_worktree_file(
+        self, path: str, expected: WorktreeFile | None, desired: WorktreeFile | None, *,
+        timeout: float | None = None,
+    ) -> None:
+        """Publish a checked replacement, an exclusive creation or a checked deletion."""
+        raise RemoteTransportError("This transport does not support working tree writes.")
 
 
 class LocalTransport(CommandTransport):
     def _argv(self, git_args: Sequence[str], timeout: float) -> list[str]:
         return git_argv(git_args, self.path)
 
-    def read_worktree_file(self, path: str, *, timeout: float | None = None) -> bytes | None:
+    def read_worktree_snapshot(
+        self, path: str, *, timeout: float | None = None,
+    ) -> WorktreeFile | None:
         self._timeout(timeout)
         check_file_path(path)
         if not self.path or (os.name == "nt" and ":" in path):
@@ -255,16 +291,64 @@ class LocalTransport(CommandTransport):
                     getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
                 ):
                     raise RemoteTransportError("Cannot read through a symbolic link.")
+                if stat.S_ISDIR(metadata.st_mode) and (
+                    (file / ".git").exists() or (file / ".git").is_symlink()
+                ):
+                    raise RemoteTransportError("Cannot read through a nested Git repository.")
             if not stat.S_ISREG(metadata.st_mode) or not file.resolve().is_relative_to(root):
                 raise RemoteTransportError("Preview requires a regular working tree file.")
             with file.open("rb") as stream:
                 if not os.path.samestat(metadata, os.fstat(stream.fileno())):
                     raise RemoteTransportError("The file changed while opening. Refresh to retry.")
-                return _checked_file(stream.read(FILE_LIMIT + 1))
+                return WorktreeFile(stream.read(FILE_LIMIT + 1), stat.S_IMODE(metadata.st_mode))
         except FileNotFoundError:
             return None
         except (ValueError, OSError):
             raise RemoteTransportError("Cannot read the working tree file.") from None
+
+    def replace_worktree_file(
+        self, path: str, expected: WorktreeFile | None, desired: WorktreeFile | None, *,
+        timeout: float | None = None,
+    ) -> None:
+        def verify() -> None:
+            if self.read_worktree_snapshot(path, timeout=timeout) != expected:
+                raise RemoteTransportError("The file changed on disk. Refresh and retry.")
+
+        verify()
+        try:
+            parent = Path(self.path).resolve(strict=True)
+            *folders, name = path.split("/")
+            for folder in folders:
+                parent /= folder
+                if expected is None and desired is not None:
+                    parent.mkdir(exist_ok=True)
+                metadata = parent.lstat()
+                attrs = getattr(metadata, "st_file_attributes", 0)
+                if (not stat.S_ISDIR(metadata.st_mode) or attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                        or (parent / ".git").exists() or (parent / ".git").is_symlink()):
+                    raise RemoteTransportError("Unsafe path or nested Git repository.")
+            target = parent / name
+            if desired is None:
+                if expected is not None:
+                    verify()
+                    target.unlink()
+                return
+            with tempfile.TemporaryDirectory(dir=parent, prefix=".git-py-") as directory:
+                candidate = Path(directory) / "next"
+                with candidate.open("xb") as stream:
+                    stream.write(desired.data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                candidate.chmod(desired.mode)
+                verify()
+                if expected is not None:
+                    os.replace(candidate, target)
+                elif os.name == "nt":
+                    candidate.rename(target)
+                else:
+                    os.link(candidate, target)
+        except (ValueError, OSError):
+            raise RemoteTransportError("Cannot replace the working tree file.") from None
 
     def _read_many(
         self, commands: Sequence[Sequence[str]], seconds: float, data: bytes | None,
@@ -335,17 +419,73 @@ done
 unset IFS
 """
 
-_READ_FILE = """
+_FILE_MODE = """
+file_mode() {
+    stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"
+}
+"""
+
+_READ_FILE = _FILE_MODE + """
 while [ "$#" -gt 1 ]; do
     [ ! -L "./$1" ] || exit 65
     [ -e "./$1" ] || exit 64
-    cd -P "./$1" || exit 65
+    expected="${PWD%/}/$1"
+    cd -P "./$1" && [ "$PWD" = "$expected" ] || exit 65
+    [ ! -e .git ] && [ ! -L .git ] || exit 65
     shift
 done
 [ ! -L "./$1" ] || exit 65
 [ -e "./$1" ] || exit 64
 [ -f "./$1" ] || exit 65
+file_mode "./$1" || exit 65
 dd if="./$1" bs=65536 count=257
+"""
+
+# stdin contains two byte strings with explicit lengths. A truncated channel
+# must never publish a partial file. No contents are passed in command arguments.
+_WRITE_FILE = _FILE_MODE + """
+old_mode=$1 new_mode=$2 old_len=$3 new_len=$4
+shift 4
+while [ "$#" -gt 1 ]; do
+    [ ! -L "./$1" ] || exit 65
+    if [ ! -e "./$1" ]; then
+        [ "$old_mode" = missing ] && [ "$new_mode" != missing ] || exit 66
+        mkdir "./$1" || exit 65
+    fi
+    expected="${PWD%/}/$1"
+    cd -P "./$1" && [ "$PWD" = "$expected" ] || exit 65
+    [ ! -e .git ] && [ ! -L .git ] || exit 65
+    shift
+done
+target="./$1"
+[ ! -L "$target" ] || exit 65
+prior_mask=$(umask)
+umask 077
+tmp=$(mktemp -d ./.git-py-XXXXXXXX) || exit 67
+trap 'rm -f "$tmp/request" "$tmp/next"; rmdir "$tmp"' EXIT
+trap 'exit 67' HUP INT TERM
+cat > "$tmp/request" || exit 67
+[ "$(wc -c < "$tmp/request")" -eq "$((old_len + new_len))" ] || exit 67
+if [ "$new_mode" != missing ]; then
+    tail -c "$new_len" "$tmp/request" > "$tmp/next" || exit 67
+    [ "$(wc -c < "$tmp/next")" -eq "$new_len" ] || exit 67
+    chmod "$new_mode" "$tmp/next" || exit 67
+fi
+umask "$prior_mask"
+[ ! -L "$target" ] || exit 65
+if [ "$old_mode" = missing ]; then
+    [ ! -e "$target" ] || exit 66
+    if [ "$new_mode" != missing ]; then ln "$tmp/next" "$target" || exit 67; fi
+else
+    [ -f "$target" ] && [ "$(file_mode "$target")" = "$old_mode" ] || exit 66
+    [ "$(wc -c < "$target")" -eq "$old_len" ] || exit 66
+    head -c "$old_len" "$tmp/request" | cmp -s - "$target" || exit 66
+    if [ "$new_mode" = missing ]; then
+        rm "$target" || exit 67
+    else
+        mv -f "$tmp/next" "$target" || exit 67
+    fi
+fi
 """
 
 
@@ -426,7 +566,7 @@ class SshTransport(CommandTransport):
             control_path=self._socket_path(),
         )
 
-    def _read_script(
+    def _script(
         self, script: str, seconds: float, *, parts: Sequence[str] = (),
         data: bytes | None = None,
     ) -> CompletedRemoteCommand:
@@ -449,23 +589,51 @@ class SshTransport(CommandTransport):
         self, commands: Sequence[Sequence[str]], seconds: float, data: bytes | None,
     ) -> list[CompletedRemoteCommand]:
         token = "gp" + secrets.token_hex(16)
-        result = self._read_script(_batch_script(commands, token), seconds, data=data)
+        result = self._script(_batch_script(commands, token), seconds, data=data)
         if result.returncode == 124:
             raise RemoteTransportError("Cannot safely disable external Git filters.")
         result.raise_for_status()
         return _unpack_reads(result, token.encode(), len(commands))
 
-    def read_worktree_file(self, path: str, *, timeout: float | None = None) -> bytes | None:
+    def read_worktree_snapshot(
+        self, path: str, *, timeout: float | None = None,
+    ) -> WorktreeFile | None:
         check_file_path(path)
         if not self.path:
             raise RemoteTransportError("No working tree is open.")
-        result = self._read_script(_READ_FILE, self._timeout(timeout), parts=path.split("/"))
+        result = self._script(_READ_FILE, self._timeout(timeout), parts=path.split("/"))
         if result.returncode == 64:
             return None
         if result.returncode == 65:
-            raise RemoteTransportError("Preview requires a regular file without symbolic links.")
+            raise RemoteTransportError("Expected a regular file without symbolic links.")
         result.raise_for_status()
-        return _checked_file(result.stdout)
+        mode, sep, data = result.stdout.partition(b"\n")
+        if not sep or not re.fullmatch(rb"[0-7]{1,3}", mode):
+            raise RemoteTransportError("Cannot determine ordinary file permissions.")
+        return WorktreeFile(data, int(mode, 8))
+
+    def replace_worktree_file(
+        self, path: str, expected: WorktreeFile | None, desired: WorktreeFile | None, *,
+        timeout: float | None = None,
+    ) -> None:
+        check_file_path(path)
+        if not self.path:
+            raise RemoteTransportError("No working tree is open.")
+        before = expected.data if expected else b""
+        after = desired.data if desired else b""
+        parts = [
+            f"{expected.mode:o}" if expected else "missing",
+            f"{desired.mode:o}" if desired else "missing",
+            str(len(before)), str(len(after)), *path.split("/"),
+        ]
+        result = self._script(_WRITE_FILE, self._timeout(timeout), parts=parts, data=before + after)
+        if result.returncode == 65:
+            raise RemoteTransportError("Unsafe path or nested Git repository.")
+        if result.returncode == 66:
+            raise RemoteTransportError("The file changed on disk. Refresh and retry.")
+        if result.returncode == 67:
+            raise RemoteTransportError("Cannot publish the complete file. Check permissions.")
+        result.raise_for_status()
 
     def close(self) -> None:
         super().close()

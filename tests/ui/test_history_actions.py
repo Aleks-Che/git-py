@@ -147,9 +147,11 @@ def test_reference_menus_pin_two_shas_and_reject_a_stale_menu(
     assert (vm.left, vm.right) == (str(original.parent_ids[0]), str(original.id))
     assert "hello, world" in vm.patch
     assert repo.head.shorthand == "main" and repo.head.target == original.id
+    dialog = window._compare_dialog
     window.set_repository(None)
     local["Select for comparison"].trigger()
-    assert vm.first_sha is None and not window._compare_dialog.isVisible()
+    assert vm.first_sha is None and not dialog.isVisible()
+    assert window._comparison is not vm and window._comparison.first_sha is None
     assert all(not a.isEnabled() for a in window._history_actions())
 
 

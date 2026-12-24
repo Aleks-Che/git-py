@@ -47,7 +47,8 @@ def _confirm(window, button):
     QTimer.singleShot(0, accept)
     button.click()
     assert window.main_view_model().bisect_mutating
-    assert not window.close() and not window._repo_bar.isEnabled()
+    assert not window.close() and window._repo_bar.isEnabled()
+    assert not window.active_page.session.can_close
     assert not window._terminal.isEnabled() and window._busy_spinner.isVisible()
 
 
@@ -134,6 +135,10 @@ def test_palette_dirty_worktrees_and_stale_graph_action(qtbot, interactive_histo
     assert panel.isVisible() and main.bisect.good == good and main.bisect.bad == "HEAD"
     assert not errors and dirty.read_bytes() == b"keep this"
     window.set_repository(RepositoryManager(str(root)))
+    assert window.main_view_model() is main and main.bisect.good == good
+    # Reopening an existing tab now preserves the session. Exercise stale
+    # menu protection by explicitly changing the binding in this VM.
+    main.set_repository(RepositoryManager(str(root)))
     _idle(qtbot, main)
     old_action.trigger()
     assert not main.bisect.active and not main.bisect.good and not panel.isVisible()
@@ -150,6 +155,11 @@ def test_linked_session_keeps_main_wip_on_tab_switch(qtbot, interactive_history,
     window, main, panel, errors = _show(qtbot, root, tmp_path / "cfg.json")
     tabs = window.repo_tabs_view_model()
     tabs.add_tab(str(linked))
+    original_vm = main
+    main = window.main_view_model()
+    panel = window._bisect_panel
+    main.error_occurred.connect(errors.append)
+    assert main is not original_vm
     _idle(qtbot, main)
     window._action_bisect.trigger()
     main.bisect.set_bounds("HEAD~3", "HEAD")
@@ -162,9 +172,11 @@ def test_linked_session_keeps_main_wip_on_tab_switch(qtbot, interactive_history,
     saved = main.bisect.state
     assert saved.plan.branch == "testing" and saved.answers[0][1] == "skip"
     tabs.set_active_tab(0)
-    _idle(qtbot, main)
-    assert not panel.isVisible() and main.bisect.state is None
-    assert main.bisect.dirty and not main.command_processor().bisect_active
+    _idle(qtbot, original_vm)
+    assert window.main_view_model() is original_vm
+    assert not panel.isVisible() and original_vm.bisect.state is None
+    assert original_vm.bisect.dirty and not original_vm.command_processor().bisect_active
+    assert main.bisect.state == saved and main.command_processor().bisect_active
     tabs.set_active_tab(1)
     _idle(qtbot, main)
     assert panel.isVisible() and main.bisect.state == saved

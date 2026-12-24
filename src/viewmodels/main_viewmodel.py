@@ -134,6 +134,8 @@ def _require_exact_diff(method):
     """Block line, file and batch actions while whitespace edits are hidden."""
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
+        if self._session_disposed:
+            return None
         if self._is_busy:
             self.error_occurred.emit("Another operation is in progress.")
             return None
@@ -177,6 +179,8 @@ def _guard_mutation(method):
     """
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
+        if self._session_disposed:
+            return None
         if self._is_busy:
             self.error_occurred.emit(
                 "Another operation is in progress — wait until it completes.",
@@ -228,6 +232,7 @@ class MainViewModel(QObject):
     """Top-level ViewModel: owns the repository, processor, and child VMs."""
 
     repository_changed = Signal(object)  # str | None
+    local_cloned = Signal(str)  # open a separate session for this checkout
     remote_cloned = Signal(object, str)  # SshTarget, directory on that server
     error_occurred = Signal(str)
     conflict_state_changed = Signal(object)  # dict
@@ -269,10 +274,15 @@ class MainViewModel(QObject):
         config_path: Path | str | None = None,
     ) -> None:
         super().__init__(parent)
+        self._session_bound = False
+        self._session_disposed = False
         self._config_path = Path(config_path) if config_path is not None else None
         config = load_config(self._config_path or default_config_path())
-        self.remote = RemoteRepositoryViewModel(config, self)
+        self.remote = RemoteRepositoryViewModel(
+            config, self, config_path=self._config_path or default_config_path(),
+        )
         self.remote.error_occurred.connect(self.error_occurred)
+        self.remote.command_requested.connect(self._run_ssh_command)
         if merge_async_threshold is None:
             merge_async_threshold = config["merge_async_threshold"]
         if auto_fetch_enabled is None:
@@ -447,6 +457,62 @@ class MainViewModel(QObject):
         if dispatcher is not None:
             dispatcher.aboutToBlock.connect(self.release_repository_handles)
 
+    def bind_to_session(self) -> None:
+        """Route new checkouts to separate tabs without replacing this VM's history."""
+        if self._session_bound:
+            raise ValueError("This repository VM already belongs to a session.")
+        self._session_bound = True
+
+    @property
+    def can_dispose_session(self) -> bool:
+        """A reader may finish in the background. A write retains its owning tab."""
+        return not (
+            self._mutation_worker is not None or self.checkout_activity
+            or self.commit_hooks.active or self.patches.saving or self.patch_mutating
+            or self.interactive_rebase_mutating or self.bisect_mutating
+            or self.submodules.mutating or self.worktrees.mutating or self.reflog.mutating
+            or self._commit_panel_view_model.file_editor.dirty
+        )
+
+    def dispose_session(self) -> None:
+        """Invalidate this tab's asynchronous results without waiting on the shared pool."""
+        if self._session_disposed:
+            return
+        if not self.can_dispose_session:
+            raise RuntimeError("The repository session still has an active write or edit.")
+        self._session_disposed = True
+        # Unbinding must not close a second tab or publish obsolete state to an
+        # already-reused page. Worker completion signals originate on separate
+        # senders, so the existing per-worker cleanup slots still run.
+        self.blockSignals(True)
+        for child in self.findChildren(QObject):
+            if not isinstance(child, LatestWorker):
+                child.blockSignals(True)
+        self.set_auto_fetch_enabled(False)
+        self.stop_worktree_refresh()
+        self._commit_panel_view_model.invalidate_generation()
+        self.worktrees.close()
+        self.submodules.close()
+        self.reflog.close()
+        self.interactive_rebase.close()
+        self.patches.close()
+        # The regular unbind invalidates generations, stops remote reads,
+        # clears history and selections, and releases libgit2 pack mappings.
+        self.set_repository(None, force=True)
+        for worker in self.findChildren(LatestWorker):
+            worker.invalidate()
+        self._is_busy = False
+
+    def session_workers_running(self) -> bool:
+        """Include invalidated requests whose last queued signal is still pending."""
+        return bool(
+            self._active_workers or self._worktree_refresh_worker is not None
+            or self._mutation_pool.activeThreadCount()
+            or self._graph_view_model._load_more_worker is not None
+            or self._commit_panel_view_model.is_generating
+            or any(worker.has_workers for worker in self.findChildren(LatestWorker))
+        )
+
     @Slot()
     def release_repository_handles(self) -> None:
         """Let external Git tools replace pack files while the client is idle."""
@@ -531,6 +597,11 @@ class MainViewModel(QObject):
         :class:`GitError`) are forwarded to :attr:`error_occurred`; the
         state of the ViewModel is left unchanged on failure.
         """
+        if self._session_disposed:
+            return
+        if self._session_bound:
+            self.open_worktree_requested.emit(path)
+            return
         self._log("repo", f"Opening repository at {path}")
         manager = RepositoryManager()
         try:
@@ -593,6 +664,8 @@ class MainViewModel(QObject):
         Rebinding the same path also clears history, so it must wait
         for an active mutation to finish.
         """
+        if self._session_disposed and manager is not None:
+            return
         if not self._commit_panel_view_model.file_editor.finish_editing():
             return
         current_path = (
@@ -905,6 +978,8 @@ class MainViewModel(QObject):
         self._update_worker_busy()
 
     def _update_worker_busy(self) -> None:
+        if self._session_disposed:
+            return
         self._is_busy = self._history_busy or self.worktrees.opening or bool(self._active_workers)
         self.busy_changed.emit(self._is_busy)
 
@@ -925,6 +1000,9 @@ class MainViewModel(QObject):
         ``git config --global`` when ``use_default_git_credentials`` is
         ``True``).
         """
+        if self.remote.tab:
+            self.remote.commit_changes(message)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("commit", "Commit failed: no repository open", level="error")
@@ -1031,16 +1109,25 @@ class MainViewModel(QObject):
     @_require_exact_diff
     def stage_file(self, path: str) -> None:
         """Delegate to :meth:`CommitPanelViewModel.stage_file`."""
+        if self.remote.tab:
+            self.remote.stage_file(path)
+            return
         self._commit_panel_view_model.stage_file(path)
 
     @_require_exact_diff
     def unstage_file(self, path: str) -> None:
         """Delegate to :meth:`CommitPanelViewModel.unstage_file`."""
+        if self.remote.tab:
+            self.remote.unstage_file(path)
+            return
         self._commit_panel_view_model.unstage_file(path)
 
     @_require_exact_diff
     def stage_diff_line(self, path: str, line: ParsedDiffLine) -> None:
         """Stage one added or deleted row from the index-to-worktree diff."""
+        if self.remote.tab:
+            self.remote.apply_diff_line(line, path=path, staged=False)
+            return
         panel = self._commit_panel_view_model
         if panel.selected_file() == path:
             self.stage_selection(panel.selection_snapshot, (line,))
@@ -1065,6 +1152,9 @@ class MainViewModel(QObject):
     @_require_exact_diff
     def unstage_diff_line(self, path: str, line: ParsedDiffLine) -> None:
         """Unstage one added or deleted row from the HEAD-to-index diff."""
+        if self.remote.tab:
+            self.remote.apply_diff_line(line, path=path, staged=True)
+            return
         panel = self._commit_panel_view_model
         if panel.selected_file() == path:
             self.unstage_selection(panel.selection_snapshot, (line,))
@@ -1142,6 +1232,9 @@ class MainViewModel(QObject):
         file batch O(n) pygit2 ops instead of O(n²) (each per-file
         ``stage_file`` used to refresh the full status independently).
         """
+        if self.remote.tab:
+            self.remote.stage_all_unstaged()
+            return
         unstaged = self._commit_panel_view_model.unstaged_paths()
         try:
             self._commit_panel_view_model.set_batch_refresh(True)
@@ -1169,6 +1262,9 @@ class MainViewModel(QObject):
         R3.2 (P5): trailing refresh is hoisted out of the loop (see
         :meth:`stage_all_unstaged` for the same change).
         """
+        if self.remote.tab:
+            self.remote.unstage_all_staged()
+            return
         staged = self._commit_panel_view_model.staged_files()
         try:
             self._commit_panel_view_model.set_batch_refresh(True)
@@ -1479,6 +1575,9 @@ class MainViewModel(QObject):
         if not self._command_processor.can_undo:
             return
         command = self._command_processor.peek_undo_command()
+        if self.remote.tab:
+            self._run_ssh_command(command, "undo")
+            return
         if isinstance(command, WorktreeCommand) and not self.worktrees.allow_history(
             command, "undo",
         ):
@@ -1526,6 +1625,9 @@ class MainViewModel(QObject):
         if not self._command_processor.can_redo:
             return
         cmd = self._command_processor.peek_redo_command()
+        if self.remote.tab:
+            self._run_ssh_command(cmd, "redo")
+            return
         if isinstance(cmd, WorktreeCommand) and not self.worktrees.allow_history(cmd, "redo"):
             return
         # Conflict redo rejection (M6)
@@ -1570,6 +1672,9 @@ class MainViewModel(QObject):
 
         Returns ``True`` on success, ``False`` on failure.
         """
+        if self.remote.tab:
+            self.remote.checkout_commit(sha)
+            return self.remote.writing
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("checkout", f"Checkout commit {sha[:7]!r} failed: no repo", level="error")
@@ -1815,6 +1920,9 @@ class MainViewModel(QObject):
 
     def repair_file_status(self, paths: list[str]) -> None:
         """Clear false modifications without changing file contents or staging."""
+        if self.remote.tab:
+            self.remote.repair_file_status(paths)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -1913,6 +2021,9 @@ class MainViewModel(QObject):
     @_guard_mutation
     def stop_tracking_files(self, paths: list[str]) -> None:
         """Stage removal of ignored files from Git, preserving every working copy."""
+        if self.remote.tab:
+            self.remote.stop_tracking_files(paths)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -1944,6 +2055,9 @@ class MainViewModel(QObject):
     @_guard_mutation
     def ignore_pattern(self, pattern: str) -> None:
         """Add a pattern to ``.gitignore`` via :class:`IgnoreCommand`."""
+        if self.remote.tab:
+            self.remote.ignore_pattern(pattern)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -2137,6 +2251,9 @@ class MainViewModel(QObject):
 
         Returns ``True`` on success, ``False`` on failure.
         """
+        if self.remote.tab:
+            self.remote.checkout_branch(name)
+            return self.remote.writing
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("checkout", f"Checkout {name!r} failed: no repository open", level="error")
@@ -2332,6 +2449,9 @@ class MainViewModel(QObject):
     @_guard_mutation
     def create_branch(self, name: str, target_sha: str | None = None) -> None:
         """Create a local branch via :class:`CreateBranchCommand`."""
+        if self.remote.tab:
+            self.remote.create_branch(name, target_sha)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             self._log("branch", f"Create branch {name!r} failed: no repo", level="error")
@@ -2417,6 +2537,9 @@ class MainViewModel(QObject):
         self, name: str, force: bool = False, *, expected_sha: str | None = None,
     ) -> bool:
         """Delete a local branch via :class:`DeleteBranchCommand`."""
+        if self.remote.tab:
+            self.remote.delete_branch(name, force=force, expected_sha=expected_sha)
+            return self.remote.writing
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return False
@@ -2519,6 +2642,9 @@ class MainViewModel(QObject):
     @_guard_mutation
     def rename_branch(self, old_name: str, new_name: str, force: bool = False) -> None:
         """Rename a local branch via :class:`RenameBranchCommand`."""
+        if self.remote.tab:
+            self.remote.rename_branch(old_name, new_name, force=force)
+            return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
@@ -2896,7 +3022,11 @@ class MainViewModel(QObject):
             self.error_occurred.emit(str(exc))
             self._log("clone", f"Clone failed: {exc}", level="error")
             return
-        self.set_repository(manager)
+        if self._session_bound:
+            manager.close()
+            self.local_cloned.emit(path)
+        else:
+            self.set_repository(manager)
         self._log("clone", f"Clone finished: {url} → {path}")
 
     def configure_ssh_key(self, private_key: str, public_key: str) -> None:
@@ -4225,6 +4355,8 @@ class MainViewModel(QObject):
         result is dropped silently instead of overwriting the new
         VM state.
         """
+        if self._session_disposed:
+            return
         if self._is_busy:
             self.error_occurred.emit("Another operation is already in progress.")
             return
@@ -4236,8 +4368,6 @@ class MainViewModel(QObject):
         # not bleed into the VM after the user opened a different
         # repo (R2.2 C7).
         generation = self._async_generation
-        self._is_busy = True
-        self.busy_changed.emit(True)
 
         def _work() -> None:
             manager = RepositoryManager()
@@ -4248,11 +4378,14 @@ class MainViewModel(QObject):
                 manager.close()
 
         def _on_success(_: object) -> None:
-            if generation != self._async_generation:
+            self._on_async_finished(worker)
+            if not isValid(self) or generation != self._async_generation:
                 # Stale — drop silently.
                 return
-            self._is_busy = False
-            self.busy_changed.emit(False)
+            if self._session_bound:
+                self._log("clone", f"Clone finished: {url} → {path}")
+                self.local_cloned.emit(path)
+                return
             try:
                 manager = RepositoryManager(path)
             except (RepositoryNotFoundError, GitError) as exc:
@@ -4266,11 +4399,10 @@ class MainViewModel(QObject):
             self._log("clone", f"Clone finished: {url} → {path}")
 
         def _on_failure(exc: object) -> None:
-            if generation != self._async_generation:
+            self._on_async_finished(worker)
+            if not isValid(self) or generation != self._async_generation:
                 # Stale — drop silently.
                 return
-            self._is_busy = False
-            self.busy_changed.emit(False)
             self.error_occurred.emit(str(exc))
             self._log("clone", f"Clone failed: {exc}", level="error")
 
@@ -4281,6 +4413,10 @@ class MainViewModel(QObject):
         worker.signals.lifespan_finished.connect(
             lambda w=worker: self._on_async_finished(w),
         )
+        self._mutation_worker = worker
+        self.active_remote_operation = "clone"
+        self._is_busy = True
+        self.busy_changed.emit(True)
         self._mutation_pool.start(worker)
 
     # ----- auto-fetch timer --------------------------------------------
@@ -4662,7 +4798,8 @@ class MainViewModel(QObject):
             if path not in keep:
                 editor = self._conflict_editors.pop(path)
                 editor.cancel_ai()
-                editor.deleteLater()
+                if not self._session_disposed:
+                    editor.deleteLater()
 
     def has_conflict_editor(self, editor: ConflictEditorViewModel) -> bool:
         return editor in self._conflict_editors.values()
@@ -4735,6 +4872,53 @@ class MainViewModel(QObject):
         except GitError:
             return 0
 
+    def _run_ssh_command(self, command: GitCommand, action: str = "execute") -> None:
+        """Use the session's mutation queue without ever opening the SSH path locally."""
+        if self._session_disposed:
+            return
+        if self._is_busy or not self.remote.can_write:
+            self.remote.error_occurred.emit("Wait for the current operation or refresh first.")
+            return
+        processor = self._command_processor
+        try:
+            processor.check_allowed(command)
+            work = self.remote.write_task(command, action)
+        except GitError as exc:
+            self.remote.error_occurred.emit(str(exc))
+            return
+        generation = self._async_generation
+
+        def finish(result=None, error=None):
+            if not isValid(self):
+                return
+            try:
+                if generation != self._async_generation:
+                    return
+                if error is not None:
+                    self.remote.write_failed(error)
+                    self._log("ssh", f"{action} failed", level="error")
+                    return
+                # The command succeeded even if reloading the graph then failed.
+                vars(command).update(result.state)
+                processor.record_success(command, action)
+                self._log("ssh", f"{action}: {command.name}")
+                self.remote.write_succeeded(command, action, result)
+            finally:
+                self.remote.set_writing(False)
+                self._on_async_finished(worker)
+
+        worker = AsyncWorker(work)
+        worker.signals.finished.connect(finish)
+        worker.signals.failed.connect(lambda error: finish(error=error))
+        worker.signals.lifespan_finished.connect(lambda: self._on_async_finished(worker))
+        self._active_workers.add(worker)
+        self._mutation_worker = worker
+        self._is_busy = True
+        self.checkout_activity = f"SSH · {command.name}"
+        self.remote.set_writing(True)
+        self.busy_changed.emit(True)
+        self._mutation_pool.start(worker)
+
     def _run_async(
         self,
         command: object,
@@ -4751,7 +4935,7 @@ class MainViewModel(QObject):
         """
         import copy
 
-        if self._is_busy:
+        if self._is_busy or self._session_disposed:
             return
         try:
             self._command_processor.check_allowed(command)
@@ -4819,10 +5003,13 @@ class MainViewModel(QObject):
                 if history_action == "execute":
                     self._command_processor.record_failure(command, exc)
                 self._on_async_finished(worker)
-                self._on_async_failed(command, exc, silent_on_failure, log_tag=log_tag)
+                if generation == self._async_generation:
+                    self._on_async_failed(command, exc, silent_on_failure, log_tag=log_tag)
                 return
             self._command_processor.record_success(command, history_action)
             self._on_async_finished(worker)
+            if self._session_disposed:
+                return
             # Record a completed operation even if the subsequent view refresh fails.
             try:
                 if (manager is not None and not manager.cli

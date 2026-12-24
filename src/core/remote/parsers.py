@@ -175,6 +175,7 @@ class Status:
     upstream: str | None
     ahead: int | None
     behind: int | None
+    index_signature: tuple[bytes, ...] = ()
 
 
 def _change(record: bytes, entries: Iterator[bytes]) -> tuple[bytes, int]:
@@ -206,12 +207,18 @@ def parse_status(data: bytes) -> Status:
     entries = iter(data[:-1].split(b"\0"))
     headers: dict[bytes, str] = {}
     raw: dict[str, int] = {}
+    staged = []
     for record in entries:
         if record.startswith(b"# "):
             key, _, value = record[2:].partition(b" ")
             headers[key] = value.decode("utf-8", "replace")
             continue
         filename, flags = _change(record, entries)
+        if record[:1] in (b"1", b"2") and record[2:3] != b".":
+            # porcelain v2 supplies exact index mode and blob. Do not include
+            # working tree flags so editing an unstaged line is unrelated.
+            parts = record.split(b" ", 8)
+            staged.append(b" ".join((parts[4], parts[7], filename)))
         if not filename:
             raise GitError(_INVALID)
         path = filename.decode("utf-8", "surrogateescape")
@@ -228,5 +235,5 @@ def parse_status(data: bytes) -> Status:
     return Status(
         raw, None if head == "(initial)" else _oid(head),
         "HEAD" if branch == "(detached)" else branch,
-        headers.get(b"branch.upstream"), ahead, behind,
+        headers.get(b"branch.upstream"), ahead, behind, tuple(sorted(staged)),
     )

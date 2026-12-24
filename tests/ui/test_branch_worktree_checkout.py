@@ -32,10 +32,14 @@ def _checkout(qtbot, window, branch, gesture):
         panel = window._left_panel
         item = panel.findItems(branch, Qt.MatchFlag.MatchExactly | Qt.MatchFlag.MatchRecursive)[0]
         panel.scrollToItem(item)
-        qtbot.mouseClick(panel.viewport(), Qt.MouseButton.LeftButton,
-                         pos=panel.visualItemRect(item).center())
-        qtbot.mouseDClick(panel.viewport(), Qt.MouseButton.LeftButton,
-                         pos=panel.visualItemRect(item).center())
+        viewport = panel.viewport()
+        pos = panel.visualItemRect(item).intersected(viewport.rect()).center()
+        assert panel.itemAt(pos) == item
+        qtbot.mouseClick(viewport, Qt.MouseButton.LeftButton, pos=pos)
+        assert panel.itemAt(pos) == item
+        with qtbot.waitSignal(panel.itemDoubleClicked, timeout=1000):
+            qtbot.mouseDClick(viewport, Qt.MouseButton.LeftButton, pos=pos)
+            qtbot.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=pos)
 
 
 @pytest.mark.parametrize("gesture", ["graph_double_click", "graph_menu", "left_double_click",
@@ -60,8 +64,10 @@ def test_checkout_opens_or_reuses_worktree_tab(
     save_config(config, {"worktree_refresh_interval_ms": 60_000})
     window = MainWindow(config_path=config)
     qtbot.addWidget(window)
-    window.show()
-    qtbot.wait(10)
+    with qtbot.waitExposed(window):
+        window.show()
+    qtbot.wait(10)  # Let the deferred config restore finish before sizing the test window.
+    window.resize(1150, 750)  # Keep the branch row visible on the offscreen high-DPI screen.
     window.set_repository(committed_repo)
     vm = window.main_view_model()
     errors = []
@@ -71,16 +77,25 @@ def test_checkout_opens_or_reuses_worktree_tab(
         for _ in range(2):
             qtbot.wait(20)
             _checkout(qtbot, window, branch, gesture)
-            qtbot.waitUntil(lambda: not vm.is_busy())
+            qtbot.waitUntil(
+                lambda: window.main_view_model() is not vm and not vm.is_busy()
+                and not window.main_view_model().is_busy()
+            )
             assert errors == []
-            assert Path(vm.repository_manager().path) == Path(linked_worktree.path)
+            linked = window.main_view_model()
+            assert linked is not vm and Path(linked.repository_manager().path) == Path(
+                linked_worktree.path,
+            )
             assert tabs.count == 2
             assert Path(tabs.active_path) == Path(linked_worktree.path)
             assert (_disk_state(committed_repo), _disk_state(linked_worktree)) == before
             assert vm.command_processor().undo_stack_snapshot() == []
+            assert linked.command_processor().undo_stack_snapshot() == []
             # The main checkout is also a worktree and already has a tab.
             window._graph_table.checkout_branch_requested.emit("main")
-            qtbot.waitUntil(lambda: not vm.is_busy())
+            qtbot.waitUntil(
+                lambda linked=linked: not linked.is_busy() and window.main_view_model() is vm
+            )
             assert Path(vm.repository_manager().path) == Path(committed_repo.path)
             assert tabs.count == 2
         assert errors == []

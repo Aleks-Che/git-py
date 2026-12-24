@@ -49,7 +49,8 @@ def _confirm(qtbot, window):
     dialog._apply.click()
     qtbot.waitUntil(lambda: window.main_view_model().patch_mutating, timeout=10000)
     assert not window.close()
-    assert not window._repo_bar.isEnabled() and not window._action_apply_patch.isEnabled()
+    assert window._repo_bar.isEnabled() and not window._action_apply_patch.isEnabled()
+    assert not window.active_page.session.can_close
     _idle(qtbot, window)
     assert not dialog.isVisible()
 

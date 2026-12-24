@@ -80,7 +80,8 @@ def test_from_graph_through_editor_and_external_resolution_to_exact_history(
     assert dialog._review.isEnabled() and vm.steps[0].action == "drop"
     _start(dialog)
     assert main.interactive_rebase_mutating and not window.close()
-    assert not window._action_undo.isEnabled() and not window._repo_bar.isEnabled()
+    assert not window._action_undo.isEnabled() and window._repo_bar.isEnabled()
+    assert not window.active_page.session.can_close
     _idle(qtbot, window)
     panel = window._conflict_panel
     assert not errors and panel.isVisible() and panel._steps.count() == 3

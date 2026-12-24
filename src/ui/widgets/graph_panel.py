@@ -2162,9 +2162,9 @@ class GraphTableWidget(QWidget):
             # (``BRANCH_RIGHT``, ``BRANCH_LEFT``) do not draw a stub
             # dangling into the empty space below the root commit.
             bot_half_h = nr if row_idx == len(self._rows) - 1 else None
-            is_wip = row_data.get("is_uncommitted", False)
-            if is_wip:
-                # The odd-even clip keeps lines and bends out of the hollow WIP node.
+            hollow = _row_kind(row_data) in ("wip", "stash")
+            if hollow:
+                # Keep lines and bends out of the transparent WIP and stash circles.
                 painter.save()
                 clip = QPainterPath()
                 clip.addRect(
@@ -2186,7 +2186,7 @@ class GraphTableWidget(QWidget):
                 bottom_half_h=bot_half_h,
                 theme=self._theme,
             )
-            if is_wip:
+            if hollow:
                 painter.restore()
 
     def _draw_row_backgrounds(self, painter: QPainter, header_h: int) -> None:
@@ -2548,32 +2548,30 @@ class GraphTableWidget(QWidget):
         sha = _row_sha(row_data)
         kind = _row_kind(row_data)
         is_selected = sha == self._selected_sha or sha in self._selected_shas
-        is_stash = kind == "stash"
+        hollow = kind in ("wip", "stash")
 
         painter.save()
 
-        if is_uncommitted:
+        if hollow:
             radius = self._cfg.wip_node_radius
-            wip_c = QColor(self._cfg.selection_color) if is_selected else color
-            painter.setPen(QPen(wip_c, 1.5, Qt.PenStyle.DashLine))
+            # Only WIP changes its outline on selection. Stash keeps the lane colour.
+            rim = QColor(self._cfg.selection_color) if kind == "wip" and is_selected else color
+            painter.setPen(QPen(rim, 1.5, Qt.PenStyle.DashLine))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(
-                int(cx - radius),
-                int(y_center - radius),
-                int(radius * 2),
-                int(radius * 2),
+        else:
+            radius = self._cfg.node_radius
+            painter.setBrush(color)
+            painter.setPen(
+                QPen(QColor(self._cfg.selection_color), self._cfg.selection_ring_width)
+                if is_selected else QPen(color, 0)
             )
-        elif is_stash:
-            radius = self._cfg.wip_node_radius
-            # Selection highlights the row. The stash always matches its lane.
-            painter.setPen(QPen(color, 1.5, Qt.PenStyle.DashLine))
-            painter.setBrush(QColor(self._cfg.background_color))
-            painter.drawEllipse(
-                int(cx - radius),
-                int(y_center - radius),
-                int(radius * 2),
-                int(radius * 2),
-            )
+        painter.drawEllipse(
+            int(cx - radius),
+            int(y_center - radius),
+            int(radius * 2),
+            int(radius * 2),
+        )
+        if kind == "stash":
             bar_w = int(radius * 1.0)
             bar_h = max(2, int(radius * 0.22))
             gap = max(1, int(radius * 0.1))
@@ -2586,23 +2584,10 @@ class GraphTableWidget(QWidget):
                 bx = int(cx - w / 2)
                 by = start_y + i * (bar_h + gap)
                 painter.drawRoundedRect(bx, by, w, bar_h, 2, 2)
-        else:
-            radius = self._cfg.node_radius
-            painter.setBrush(color)
-            painter.setPen(
-                QPen(QColor(self._cfg.selection_color), self._cfg.selection_ring_width)
-                if is_selected else QPen(color, 0)
-            )
-            painter.drawEllipse(
-                int(cx - radius),
-                int(y_center - radius),
-                int(radius * 2),
-                int(radius * 2),
-            )
 
         painter.restore()
 
-        if not is_uncommitted and not is_stash:
+        if not hollow:
             av_size = max(6, radius * 2 - 3)
             av_pix = self._avatar_for(
                 _row_author(row_data),

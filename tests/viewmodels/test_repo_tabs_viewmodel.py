@@ -17,6 +17,7 @@ stay portable.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -305,3 +306,47 @@ def test_close_to_right_emits_tabs_changed(tmp_path: Path) -> None:
     vm.close_to_right(0)
     assert len(captured) == 1
     assert {Path(p).resolve() for p in captured[0]} == {(tmp_path / "a").resolve()}
+
+
+@pytest.mark.parametrize("active,expected", [(0, 0), (1, 0), (2, 1), (None, 1)])
+def test_legacy_config_migrates_local_paths_once_and_selects_canonical_identity(
+    tmp_path, active, expected,
+):
+    a = tmp_path / "one"
+    b = tmp_path / "two"
+    a.mkdir()
+    b.mkdir()
+    paths = [str(a), str(b / ".." / "one"), str(b)]
+    vm = RepoTabViewModel()
+    vm.load_from_config({
+        "recent_repos": [123, *paths, "", None],
+        "active_repo": paths[active] if active is not None else "missing",
+    })
+    normalized = [a.resolve().as_posix(), b.resolve().as_posix()]
+    assert vm.tabs == normalized and vm.active_index == expected
+    config = {}
+    vm.save_to_config(config)
+    assert config == {
+        "recent_repos": normalized,
+        "active_repo": normalized[expected],
+        "repo_tabs": [{"kind": "local", "path": p} for p in normalized],
+        "active_repo_tab": expected,
+    }
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path aliases")
+def test_windows_case_and_slash_variants_share_the_original_tab_and_session_key(tmp_path):
+    folder = tmp_path / "MixedCase"
+    folder.mkdir()
+    vm = RepoTabViewModel()
+    vm.add_tab(str(folder))
+    original = vm.active_tab
+    alias = folder.as_posix().swapcase()
+    assert vm.add_tab(alias) == 0
+    assert vm.count == 1 and vm.active_tab is original
+    vm.load_from_config({
+        "repo_tabs": [{"kind": "local", "path": p} for p in (str(folder), alias)],
+        "active_repo_tab": 1,
+    })
+    assert vm.count == 1
+    assert vm.active_tab.key == original.key

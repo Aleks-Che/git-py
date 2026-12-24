@@ -214,6 +214,13 @@ class TerminalWidget(QWidget):
 
     # ----- lifecycle ---------------------------------------------------
 
+    def draft(self) -> str:
+        return self._input.text()
+
+    def set_draft(self, text: str) -> None:
+        """Restore only the command prepared for this repository."""
+        self._input.setText(text)
+
     def set_repo_path(self, path: str | None) -> None:
         """Set the next shell's directory, stopping any previous session.
 

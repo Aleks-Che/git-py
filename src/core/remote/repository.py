@@ -1,4 +1,4 @@
-"""Worker-owned, read-only view of one repository on an SSH server."""
+"""Worker-owned Git repository with an immutable snapshot for display."""
 from __future__ import annotations
 
 import re
@@ -6,7 +6,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from src.core.exceptions import GitError, InvalidRefError, RepositoryNotFoundError
-from src.core.models import BranchInfo, CommitInfo, FileChange, RemoteInfo, StashInfo, TagInfo
+from src.core.models import (
+    BranchInfo,
+    CommitInfo,
+    FileChange,
+    FileStatus,
+    RemoteInfo,
+    StashInfo,
+    TagInfo,
+)
 from src.core.remote import parsers
 from src.core.remote.files import RemoteFilesMixin
 from src.core.remote.transport import (
@@ -46,6 +54,8 @@ class _Snapshot:
     remotes: list[RemoteInfo]
     status: dict[str, int]
     markers: frozenset[bytes]
+    head_branch: str | None
+    index_signature: tuple[bytes, ...]
 
     def tips(self) -> list[str]:
         # Pin the graph and its count to this snapshot, excluding stash parents,
@@ -90,6 +100,8 @@ class RemoteRepositoryManager(RemoteFilesMixin):
         self._snapshot: _Snapshot | None = None
         self._commits: dict[str, CommitInfo] = {}
         self._count: int | None = None
+        self.write_verified = False
+        self.defer_refresh = False
 
     def __enter__(self) -> RemoteRepositoryManager:
         return self
@@ -173,6 +185,8 @@ class RemoteRepositoryManager(RemoteFilesMixin):
             bare, head, name, branches, parsers.parse_tags(tags.stdout), stashes,
             parsers.parse_remotes(config.stdout), worktree.raw if worktree else {},
             frozenset(markers.stdout.splitlines()),
+            worktree.branch if worktree else name,
+            worktree.index_signature if worktree else (),
         )
         self._commits = {commit.sha: commit for commit in commits}
         self._count = None
@@ -180,8 +194,32 @@ class RemoteRepositoryManager(RemoteFilesMixin):
     def refresh(self) -> None:
         self.open()
 
+    def refresh_after_write(self) -> None:
+        """Direct callers see their changes. The UI worker refreshes after saving Undo state."""
+        if not self.defer_refresh:
+            self.refresh()
+
     def head_info(self) -> tuple[str | None, str | None]:
         return self._state.head, self._state.branch
+
+    @property
+    def head_branch(self) -> str | None:
+        """Include the symbolic branch even when HEAD is unborn."""
+        return self._state.head_branch
+
+    @property
+    def index_signature(self) -> tuple[bytes, ...]:
+        return self._state.index_signature
+
+    @property
+    def write_blocker(self) -> str:
+        if self.is_bare:
+            return "A working tree is required for this operation."
+        if self._state.markers or any(
+            item.status == FileStatus.CONFLICTED for item in self.get_status()
+        ):
+            return "Finish the operation in progress on the server and refresh first."
+        return ""
 
     @property
     def head_commit(self) -> CommitInfo:

@@ -117,9 +117,11 @@ def test_ctrl_click_then_switch_repository(qtbot, comparison, ref):
     assert not QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier
     assert window._comparison.right == right
     assert window._comparison.first_ref == ref
+    previous, dialog = window._comparison, window._compare_dialog
     window.set_repository(None)
     stale_action.trigger()
-    assert not window._compare_dialog.isVisible()
+    assert not dialog.isVisible() and previous.first_sha is None
+    assert window._compare_dialog is None
     assert window._comparison.first_sha is None
     assert not window._comparison.files
 

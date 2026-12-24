@@ -167,7 +167,8 @@ def test_badges_follow_actual_upstream_and_publish_does_not_move_buttons(
     assert "fork/main" in push.toolTip()
     assert panel._badges["push"].isHidden() and panel._badges["pull"].isVisible()
     win.set_repository(None)
-    assert all(b.isHidden() for b in panel._badges.values())
+    assert not panel.isVisible() and win._git_toolbar is not panel
+    assert all(b.isHidden() for b in win._git_toolbar._badges.values())
     win.close()
 
 

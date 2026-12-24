@@ -44,7 +44,9 @@ def test_stash_line_has_no_gaps_or_orphan_pipes(qtbot, has_wip):
     head_idx = next(i for i, n in enumerate(layout.nodes) if n.is_head)
     stash = layout.nodes[stash_idx]
     x = int(widget._lane_x(stash.lane, lane_width))
-    start = int(widget._row_y(stash_idx) + cfg.row_height / 2 + cfg.node_radius + 1)
+    center_y = int(widget._row_y(stash_idx) + cfg.row_height / 2)
+    assert image.pixelColor(x, center_y).alpha() == 0
+    start = center_y + cfg.wip_node_radius + 1
     end = int(widget._row_y(head_idx) + cfg.row_height / 2 - cfg.node_radius)
     for y in range(start, end):
         assert image.pixelColor(x, y).alpha() > 0, f"stash connection gap at ({x}, {y})"

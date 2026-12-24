@@ -118,7 +118,8 @@ def test_open_from_plus_graph_staged_unstaged_and_commit(
     assert file.read_bytes() == b"worktree\r\n"
     assert committed_repo.head_commit.sha == tip
     assert win.close()
-    assert "forge" not in (tmp_path / "settings.json").read_text(encoding="utf-8")
+    saved = (tmp_path / "settings.json").read_text(encoding="utf-8")
+    assert "forge" in saved and "secret" not in saved and "identity_file" not in saved
 
 
 def test_file_menu_offline_retry_refresh_then_close(qtbot, tmp_path, monkeypatch, tmp_git_repo):
@@ -187,8 +188,8 @@ def test_close_sibling_preserves_ssh_preview(qtbot, tmp_path, monkeypatch, commi
     win = _window(qtbot, tmp_path)
     win.set_repository(committed_repo)
     tabs = win.repo_tabs_view_model()
-    vm = win.main_view_model().remote
     tabs.add_remote_tab(SshTarget("first"), "~/project")
+    vm = win.main_view_model().remote
     _wait(qtbot, vm)
     vm.open_file("hello.txt", content=True)
     _wait(qtbot, vm)
@@ -218,16 +219,21 @@ def test_leave_slow_ssh_tab_without_delivering_error_to_local(
     vm.error_occurred.connect(errors.append)
     try:
         tabs.add_remote_tab(SshTarget("offline"), "~/repo")
+        remote_vm = win.main_view_model()
+        remote_errors = []
+        remote_vm.error_occurred.connect(remote_errors.append)
         qtbot.waitUntil(entered.is_set)
-        assert vm.remote.busy and win._repo_bar._spin_timer.isActive()
+        assert remote_vm.remote.busy and win._repo_bar._spin_timer.isActive()
         assert not tabs.locked and not win._action_fetch.isEnabled()
         win._repo_bar._tab_bar.setCurrentIndex(0)
         qtbot.waitUntil(lambda: not vm.is_busy())
         assert not vm.remote.tab and not vm.remote.busy
         assert win._graph_table.isVisible() and win._action_fetch.isEnabled()
-        assert not win._repo_bar._spin_timer.isActive()
+        assert win._repo_bar._spin_timer.isActive() and not win._busy_spinner.isVisible()
     finally:
         release.set()
-    qtbot.waitUntil(lambda: not vm.remote._history._workers)
+    qtbot.waitUntil(lambda: not remote_vm.remote.busy)
+    assert remote_errors == ["Old server unavailable"]
+    assert not win._repo_bar._spin_timer.isActive()
     assert not errors and vm.repository_manager().path == committed_repo.path
     assert not win._remote_panel.isVisible() and not win._busy_spinner.isVisible()

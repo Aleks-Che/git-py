@@ -103,7 +103,7 @@ def test_uncommitted_circle_shows_the_row_background_through_its_center(qtbot, q
 
 
 @pytest.mark.parametrize("index", [0, 2, 4])
-def test_stash_keeps_its_lane_color_when_selected(qtbot, qapp, index):
+def test_stash_shows_row_highlight_and_keeps_its_lane_color(qtbot, qapp, index):
     rows = _rows(4)
     rows[1]["commit"]["kind"] = "stash"
     rows[1].update(
@@ -126,15 +126,26 @@ def test_stash_keeps_its_lane_color_when_selected(qtbot, qapp, index):
         ring_x = x + cfg.wip_node_radius - 1
         assert _pixel(image, ring_x, y + 2) == lane
 
+        table._hovered_sha = "1"
+        image = table.grab().toImage()
+        assert _pixel(image, x, y - 7) == QColor(theme.graph_hover)
+        assert _pixel(image, x, y) == lane
+
         qtbot.mouseClick(table, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
         assert table.selected_sha() == "1"
         image = table.grab().toImage()
-        assert _pixel(image, 460, y) == QColor(theme.graph_selected)
+        background = _pixel(image, 460, y)
+        assert background == QColor(theme.graph_selected)
+        for dx, dy in ((0, -7), (0, 7), (-8, 0), (8, 0)):
+            assert _pixel(image, x + dx, y + dy) == background
         assert all(_pixel(image, x, y + dy) == lane for dy in (-3, 0, 3))
         assert _pixel(image, ring_x, y + 2) == lane
         assert _pixel(image, x, line_y) == lane
+        table._hovered_sha = None
         table.set_selected_sha("2")
-        assert _pixel(table.grab().toImage(), x, y) == lane
+        image = table.grab().toImage()
+        assert _pixel(image, x, y) == lane
+        assert _pixel(image, x, y - 7) == QColor(theme.bg)
 
 
 def test_light_branch_tag_and_popup_share_a_paler_fill_than_the_lane(qtbot, qapp):

@@ -491,7 +491,7 @@ def test_unstaging_a_new_file_during_prompt_blocks_entire_discard(
 
 
 @pytest.mark.parametrize("reopen", [False, True])
-def test_refused_switch_preserves_async_discard_undo(
+def test_close_or_reopen_during_async_discard_preserves_undo(
     qtbot, dirty_window, committed_repo, reopen,
 ):
     window, panel, root = dirty_window
@@ -505,8 +505,12 @@ def test_refused_switch_preserves_async_discard_undo(
     vm.graph_view_model().history_loading_changed.emit(True)
     vm.graph_view_model().history_loading_changed.emit(False)
     assert vm.is_busy()
+    session = window.active_page.session
     window.set_repository(committed_repo if reopen else None)
-    assert errors and "in progress" in errors[-1]
+    assert not errors and window.active_page.session is session
+    assert not session.can_close and window.repo_tabs_view_model().count == 1
+    if not reopen:
+        assert "Wait for the operation" in window.statusBar().currentMessage()
     assert vm.repository_manager() is committed_repo
     assert window._repo_manager is committed_repo
     qtbot.waitUntil(lambda: not vm.is_busy())

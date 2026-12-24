@@ -1,9 +1,8 @@
 """Repository tab bar widget — tabs for each open repository + a ``+`` button.
 
-Uses ``QTabBar.setTabButton`` with a lightweight ``QWidget`` that
-paints its own ``×`` glyph, completely bypassing ``QPushButton`` style
-padding.  The glyph is hidden by default and revealed when the
-mouse hovers over the parent tab.
+The native tab bar owns selection, scrolling and drag order. Its left
+button displays the repository and current branch, its right button
+closes the active or hovered tab.
 
 Right-click on a local tab opens a context menu with five actions:
 
@@ -20,13 +19,49 @@ only offer the three close actions.
 from __future__ import annotations
 
 from html import escape
+from pathlib import PurePosixPath
 
-from PySide6.QtCore import QEvent, QPoint, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QMouseEvent, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QHBoxLayout, QMenu, QPushButton, QTabBar, QWidget
+from PySide6.QtCore import (
+    QEvent,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QIcon,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+    QPen,
+    QPixmap,
+    QResizeEvent,
+)
+from PySide6.QtWidgets import (
+    QHBoxLayout,
+    QMenu,
+    QPushButton,
+    QSizePolicy,
+    QStyle,
+    QStyleOptionTab,
+    QTabBar,
+    QWidget,
+)
 
 from src.ui.icons import spinner_icon
 from src.utils.theme import current_theme, watch_theme
+from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.repo_tabs_viewmodel import RepoTab, RepoTabViewModel
 
 
@@ -44,7 +79,7 @@ def _globe_pixmap(size: int, angle: int | None = None) -> QPixmap:
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.scale(size / 16, size / 16)
-    painter.setPen(QPen(QColor(current_theme().link), 1.25))
+    painter.setPen(QPen(QColor(current_theme().stash_text), 1.25))
     if angle is not None:
         painter.drawArc(QRectF(1, 1, 14, 14), angle * 16, 250 * 16)
         painter.translate(2.4, 2.4)
@@ -56,22 +91,198 @@ def _globe_pixmap(size: int, angle: int | None = None) -> QPixmap:
     return pixmap
 
 
+def _chevron_icon() -> QIcon:
+    pixmap = QPixmap(28, 28)
+    pixmap.setDevicePixelRatio(2)
+    pixmap.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    painter.setPen(QPen(QColor(current_theme().text_dim), 1.5))
+    painter.drawPolyline([QPointF(3, 5), QPointF(7, 9), QPointF(11, 5)])
+    painter.end()
+    return QIcon(pixmap)
+
+
+def _draw_folder(painter: QPainter, color: str) -> None:
+    pen = QPen(QColor(color), 1.3)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    path = QPainterPath(QPointF(1.5, 3))
+    path.lineTo(6, 3)
+    path.lineTo(8, 5)
+    path.lineTo(14.5, 5)
+    path.lineTo(14.5, 13)
+    path.lineTo(1.5, 13)
+    path.closeSubpath()
+    painter.drawPath(path)
+    painter.drawLine(QPointF(1.5, 7), QPointF(14.5, 7))
+
+
+def _draw_branch(painter: QPainter) -> None:
+    painter.drawLine(3, 4, 3, 9)
+    path = QPainterPath(QPointF(3, 9))
+    path.cubicTo(3, 6, 10, 8, 10, 4)
+    painter.drawPath(path)
+    for x, y in ((3, 2.5), (10, 2.5), (3, 10.5)):
+        painter.drawEllipse(QPointF(x, y), 1.55, 1.55)
+
+
+class _TabLabelWidget(QWidget):
+    """Reserve the same space for active, inactive and busy states."""
+
+    def __init__(self, tab: RepoTab, branch: str, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._selected = self._hovered = False
+        self.icon = QIcon()
+        self.branch = branch
+        self._name = (PurePosixPath(tab.path).name or tab.path) if tab.target else tab.label
+        self._host = f" · {tab.target.host}" if tab.target else ""
+        self._name_font = self.font()
+        self._name_font.setPixelSize(13)
+        self._name_font.setWeight(QFont.Weight.DemiBold)
+        self._detail_font = self.font()
+        self._detail_font.setPixelSize(12)
+        detail = QFontMetrics(self._detail_font)
+        # 16px icon, 7px gap, then the name, optional SSH host and branch.
+        self._host_width = min(78, detail.horizontalAdvance(self._host))
+        self._badge_width = min(124, detail.horizontalAdvance(branch) + 28) if branch else 0
+        extra = self._host_width + (8 + self._badge_width if branch else 0)
+        self._name_width = min(
+            140, 250 - extra, QFontMetrics(self._name_font).horizontalAdvance(self._name) + 2,
+        )
+        self.setFixedSize(11 + 23 + self._name_width + extra, 24)
+
+    def set_state(self, selected: bool, hovered: bool) -> None:
+        if (self._selected, self._hovered) != (selected, hovered):
+            self._selected, self._hovered = selected, hovered
+            self.update()
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        theme = current_theme()
+        selected = self._selected
+        muted = theme.text_dim if theme.name == "light" else theme.text
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.translate(11, 0)
+        if self.icon.isNull():
+            painter.save()
+            painter.translate(0, 4)
+            _draw_folder(painter, theme.link if selected else theme.text_dim)
+            painter.restore()
+        else:
+            self.icon.paint(painter, QRect(0, 4, 16, 16))
+
+        font = QFont(self._name_font)
+        if not selected:
+            font.setWeight(QFont.Weight.Medium)
+        painter.setFont(font)
+        painter.setPen(QColor(theme.text if selected or self._hovered else muted))
+        x = 23
+        align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        elide = Qt.TextElideMode.ElideMiddle
+        name = painter.fontMetrics().elidedText(self._name, elide, self._name_width)
+        painter.drawText(QRect(x, 0, self._name_width, 24), align, name)
+        x += self._name_width
+        painter.setFont(self._detail_font)
+        if self._host:
+            painter.setPen(QColor(theme.stash_text))
+            host = painter.fontMetrics().elidedText(self._host, elide, self._host_width)
+            painter.drawText(QRect(x, 0, self._host_width, 24), align, host)
+            x += self._host_width
+        if self.branch:
+            x += 8
+            fill = QColor(theme.bg_info if selected else theme.text)
+            if not selected:
+                fill.setAlpha(18)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawRoundedRect(QRectF(x, 2, self._badge_width, 20), 5, 5)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(theme.link if selected else muted), 1.2))
+            painter.save()
+            painter.translate(x + 6, 5.5)
+            _draw_branch(painter)
+            painter.restore()
+            width = self._badge_width - 28
+            text = painter.fontMetrics().elidedText(self.branch, elide, width)
+            painter.drawText(QRect(x + 22, 0, width, 24), align, text)
+        painter.end()
+
+
 class _RepoTabsWidget(QTabBar):
     """Keep long SSH paths from squeezing neighbouring names down to '…'."""
 
+    # A nonempty QTabBar forces a current tab. Restored SSH tabs can be
+    # dormant until an explicit selection, even if Qt internally picked #0.
+    _dormant = False
+
+    def set_dormant(self, dormant: bool) -> None:
+        if self._dormant != dormant:
+            self._dormant = dormant
+            self.update()
+
+    def currentIndex(self) -> int:  # noqa: N802
+        return -1 if self._dormant else super().currentIndex()
+
+    def setCurrentIndex(self, index: int) -> None:  # noqa: N802
+        if self._dormant and 0 <= index < self.count():
+            self.set_dormant(False)
+            if super().currentIndex() == index:
+                self.currentChanged.emit(index)
+                return
+        super().setCurrentIndex(index)
+
+    def initStyleOption(self, option: QStyleOptionTab, index: int) -> None:  # noqa: N802
+        super().initStyleOption(option, index)
+        # Preserve the full native label and icon for accessibility. Qt moves
+        # the two tab buttons together when dragging or scrolling a tab.
+        option.text = ""
+        option.icon = QIcon()
+        if self._dormant:
+            option.state &= ~QStyle.StateFlag.State_Selected
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if self._dormant and event.button() == Qt.MouseButton.LeftButton:
+            self.setCurrentIndex(self.tabAt(event.position().toPoint()))
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if self._dormant and event.key() in (
+            Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Space, Qt.Key.Key_Return,
+        ):
+            self.setCurrentIndex(self.count() - 1 if event.key() == Qt.Key.Key_Left else 0)
+            return
+        if event.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+            step = 1 if event.key() == Qt.Key.Key_Right else -1
+            index = self.currentIndex() + step
+            if 0 <= index < self.count() and not self.isTabVisible(index):
+                self.setCurrentIndex(index)
+                return
+        super().keyPressEvent(event)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setPen(QColor(current_theme().border))
+        for index in range(1, self.count()):
+            if self.currentIndex() in (index - 1, index) or not self.isTabVisible(index):
+                continue
+            rect = self.tabRect(index)
+            if rect.left() > 0:
+                painter.drawLine(rect.left(), 10, rect.left(), 26)
+        painter.end()
+
     def tabSizeHint(self, index: int) -> QSize:  # noqa: N802
-        hint = super().tabSizeHint(index)
-        hint.setWidth(min(hint.width(), 320))
-        return hint
+        label = self.tabButton(index, QTabBar.ButtonPosition.LeftSide)
+        return QSize((label.width() if label else 60) + 31, 37)
 
     def minimumTabSizeHint(self, index: int) -> QSize:  # noqa: N802
-        hint = self.tabSizeHint(index)
-        hint.setWidth(min(hint.width(), 180))
-        return hint
+        return self.tabSizeHint(index)
 
 
 class _CloseTabButton(QWidget):
-    """A minimal widget that paints a ``×`` when *hovered*.
+    """A minimal widget that paints a ``×`` on the selected or hovered tab.
 
     Because it is a plain ``QWidget`` (not ``QPushButton``), no
     style‑sheet or platform‑style padding is added — the tab bar
@@ -86,25 +297,26 @@ class _CloseTabButton(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._hovered = False
+        self._show_glyph = False
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFixedSize(14, 14)
+        self.setFixedSize(26, 20)
+        self.setAccessibleName("Close repository tab")
 
     # -- hover state ----------------------------------------------------
 
-    def set_hovered(self, hovered: bool) -> None:
+    def set_glyph_visible(self, visible: bool) -> None:
         """Show / hide the ``×`` glyph."""
-        if self._hovered != hovered:
-            self._hovered = hovered
+        if self._show_glyph != visible:
+            self._show_glyph = visible
             self.update()
 
     # -- Qt overrides --------------------------------------------------
 
     def sizeHint(self) -> QSize:  # noqa: N802 — Qt override
-        return QSize(14, 14)
+        return self.size()
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802 — Qt override
-        return QSize(14, 14)
+        return self.size()
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -113,24 +325,29 @@ class _CloseTabButton(QWidget):
             self.clicked_signal.emit(self.mapToParent(event.position().toPoint()))
 
     def paintEvent(self, _event: object) -> None:  # noqa: N802
-        if not self._hovered:
+        if not self._show_glyph and not self.underMouse():
             return
+        theme = current_theme()
         painter = QPainter(self)
-        painter.setPen(QColor(current_theme().text_dim))
-        painter.setFont(QFont("Segoe UI", 11))
-        # Shift the glyph upward within the widget so it aligns
-        # visually with the tab text (the tab's bottom padding
-        # pushes the QTabBar-centering downward).
-        r = self.rect().adjusted(0, -2, 0, -2)
-        painter.drawText(r, Qt.AlignmentFlag.AlignCenter, "\u00d7")
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if self.underMouse():
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(theme.bg_selected_inactive))
+            painter.drawRoundedRect(QRect(0, 0, 20, 20), 5, 5)
+        color = theme.text if self.underMouse() else theme.text_dim
+        pen = QPen(QColor(color), 1.4)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        painter.drawLine(6, 6, 14, 14)
+        painter.drawLine(6, 14, 14, 6)
         painter.end()
 
 
 class RepoBarWidget(QWidget):
     """Horizontal bar: ``[Tab1] [Tab2] [+]``.
 
-    Local tabs show their folder name, SSH tabs show the target and path.
-    A close glyph appears on tab hover.
+    Local tabs show the folder and branch. SSH tabs also show the host.
+    Full paths are available in tooltips and in the tab picker.
     """
 
     add_requested = Signal()
@@ -142,19 +359,23 @@ class RepoBarWidget(QWidget):
         self._vm = view_model
         self._updating_tab_bar: bool = False
         self._hovered_tab: int = -1
-        self._close_buttons: dict[int, _CloseTabButton] = {}
+        self._branches: dict[str, BranchPanelViewModel] = {}
 
         self.setObjectName("repo-bar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(42)
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        layout.setContentsMargins(7, 0, 7, 0)
+        layout.setSpacing(4)
 
         self._tab_bar = _RepoTabsWidget(self)
         self._tab_bar.setDocumentMode(True)
         self._tab_bar.setTabsClosable(False)
         self._tab_bar.setMovable(True)
         self._tab_bar.setExpanding(False)
+        self._tab_bar.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self._tab_bar.setUsesScrollButtons(True)
         self._tab_bar.setElideMode(Qt.TextElideMode.ElideMiddle)
         self._tab_bar.setIconSize(QSize(16, 16))
@@ -169,7 +390,7 @@ class RepoBarWidget(QWidget):
         self._tab_bar.tabMoved.connect(self._on_tab_moved)
         self._tab_bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._tab_bar.customContextMenuRequested.connect(self._on_tab_context_menu)
-        layout.addWidget(self._tab_bar, stretch=1)
+        layout.addWidget(self._tab_bar, alignment=Qt.AlignmentFlag.AlignBottom)
 
         # Delay hiding so the mouse can move from tab to × without
         # the glyph disappearing.
@@ -181,13 +402,23 @@ class RepoBarWidget(QWidget):
         self._add_btn = QPushButton("+", self)
         self._add_btn.setObjectName("repo-add-btn")
         self._add_btn.setFixedSize(28, 28)
-        self._add_btn.setStyleSheet("QPushButton#repo-add-btn { min-width: 20px; }")
         self._add_btn.setFlat(True)
         self._add_btn.setAccessibleName("Add repository")
         self._add_btn.clicked.connect(self._on_add_clicked)
         layout.addWidget(self._add_btn)
+        layout.addStretch()
+        self._more_btn = QPushButton(self)
+        self._more_btn.setObjectName("repo-more-btn")
+        self._more_btn.setFixedHeight(28)
+        self._more_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        self._more_btn.setIconSize(QSize(14, 14))
+        self._more_btn.setAccessibleName("All repository tabs")
+        self._more_btn.setToolTip("All repository tabs")
+        self._more_btn.clicked.connect(self._show_tabs_menu)
+        layout.addWidget(self._more_btn)
 
-        self._busy_sources: set[str | None] = set()
+        self._busy_sessions: set[str] = set()
+        self._clone_sources: set[str | None] = set()
         self._angle = 0
         self._spin_timer = QTimer(self)
         self._spin_timer.setInterval(80)
@@ -199,22 +430,95 @@ class RepoBarWidget(QWidget):
 
         self._rebuild_tabs()
 
-    def set_clone_busy(self, busy: bool, source_key: str | None = None) -> None:
-        """Animate the source tab or +. Passing False alone stops all indicators."""
+    def bind_branches(self, tab: RepoTab, branches: BranchPanelViewModel) -> None:
+        """Only activated sessions supply a snapshot. Never open a repo for a label."""
+        self._branches[tab.key] = branches
+        branches.references_changed.connect(self._refresh_branches)
+        self._refresh_branches()
+
+    def _refresh_branches(self) -> None:
+        changed = False
+        for index, tab in enumerate(self._vm.entries):
+            branches = self._branches.get(tab.key)
+            branch = (branches.current_branch_name() or "") if branches else ""
+            label = self._tab_bar.tabButton(index, QTabBar.ButtonPosition.LeftSide)
+            if label is not None and label.branch == branch:
+                continue
+            if label is not None:
+                label.deleteLater()
+            changed = True
+            label = _TabLabelWidget(tab, branch, self._tab_bar)
+            label.icon = self._tab_bar.tabIcon(index)
+            label.set_state(index == self._tab_bar.currentIndex(), index == self._hovered_tab)
+            self._tab_bar.setTabButton(index, QTabBar.ButtonPosition.LeftSide, label)
+            label.setVisible(self._tab_bar.isTabVisible(index))
+            name = f"{tab.label} · {branch}" if branch else tab.label
+            self._tab_bar.setAccessibleTabName(index, name)
+            self._tab_bar.setTabToolTip(index, self._tooltip(tab, tab.key in self._clone_sources))
+        if changed and not self._updating_tab_bar:
+            self._fit_tabs()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit_tabs()
+
+    def _fit_tabs(self) -> None:
+        """Show whole tabs in their original order, always including the active one."""
+        tabs = self._tab_bar
+        widths = [tabs.tabSizeHint(i).width() for i in range(tabs.count())]
+        layout = self.layout()
+        available = self.contentsRect().marginsRemoved(layout.contentsMargins()).width()
+        available -= self._add_btn.width() + 28 + 3 * layout.spacing()
+        start, stop = 0, len(widths)
+        if sum(widths) > available and widths:
+            available -= 28  # Overflow count beside the chevron.
+            start = max(0, min(self._vm.active_index, len(widths) - 1))
+            stop = start + 1
+            available -= widths[start]
+            while start and widths[start - 1] <= available:
+                start -= 1
+                available -= widths[start]
+            while stop < len(widths) and widths[stop] <= available:
+                available -= widths[stop]
+                stop += 1
+        hidden = len(widths) - (stop - start)
+        self._more_btn.setText(f"+{hidden}" if hidden else "")
+        self._more_btn.setFixedWidth(56 if hidden else 28)
+        # Hiding the old current tab would otherwise activate an arbitrary
+        # neighbour, potentially opening a dormant SSH session.
+        with QSignalBlocker(tabs):
+            for index in range(len(widths)):
+                visible = start <= index < stop
+                if tabs.isTabVisible(index) != visible:
+                    tabs.setTabVisible(index, visible)
+            tabs.updateGeometry()
+
+    def set_session_busy(self, key: str, busy: bool) -> None:
+        """Animate one tab without changing selection or blocking its neighbours."""
+        if busy == self.session_busy(key):
+            return
         if busy:
-            if source_key in self._busy_sources:
-                return
-            self._busy_sources.add(source_key)
-            self._spin_timer.start()
+            self._busy_sessions.add(key)
         else:
-            if not self._busy_sources:
+            self._busy_sessions.discard(key)
+        self._refresh_icons()
+
+    def session_busy(self, key: str) -> bool:
+        return key in self._busy_sessions
+
+    def set_clone_busy(self, busy: bool, source_key: str | None = None) -> None:
+        """Animate a clone source or +. False alone clears only clone indicators."""
+        if busy:
+            if source_key in self._clone_sources:
+                return
+            self._clone_sources.add(source_key)
+        else:
+            if not self._clone_sources:
                 return
             if source_key is None:
-                self._busy_sources.clear()
+                self._clone_sources.clear()
             else:
-                self._busy_sources.discard(source_key)
-            if not self._busy_sources:
-                self._spin_timer.stop()
+                self._clone_sources.discard(source_key)
         self._refresh_icons()
 
     def _spin(self) -> None:
@@ -222,27 +526,64 @@ class RepoBarWidget(QWidget):
         self._refresh_icons(animate=True)
 
     def _refresh_icons(self, *, animate: bool = False) -> None:
-        pending = self._busy_sources.copy()
-        globe = None
-        for index, tab in enumerate(self._vm.entries):
-            if tab.key in pending:
-                pending.remove(tab.key)
+        tabs = self._vm.entries
+        if not animate:
+            # A closed session never migrates to + or a newly opened tab.
+            self._busy_sessions.intersection_update(tab.key for tab in tabs)
+            if self._busy_sessions or self._clone_sources:
+                if not self._spin_timer.isActive():
+                    self._spin_timer.start()
+            else:
+                self._spin_timer.stop()
+        pending = self._clone_sources.copy()
+        globe = remote_spinner = local_spinner = None
+        for index, tab in enumerate(tabs):
+            key = tab.key
+            cloning = key in pending
+            if not animate:
+                self._tab_bar.setTabToolTip(index, self._tooltip(tab, cloning))
+            if cloning or self.session_busy(key):
+                pending.discard(key)
                 if tab.target:
-                    frame = _globe_pixmap(16, self._angle)
-                    icon = QIcon(frame)
-                    icon.addPixmap(frame, QIcon.Mode.Disabled)
+                    if remote_spinner is None:
+                        frame = _globe_pixmap(16, self._angle)
+                        remote_spinner = QIcon(frame)
+                        remote_spinner.addPixmap(frame, QIcon.Mode.Disabled)
+                    self._tab_bar.setTabIcon(index, remote_spinner)
                 else:
-                    icon = spinner_icon(self._angle)
-                self._tab_bar.setTabIcon(index, icon)
+                    if local_spinner is None:
+                        local_spinner = spinner_icon(self._angle)
+                    self._tab_bar.setTabIcon(index, local_spinner)
             elif not animate:
                 if tab.target and globe is None:
                     globe = globe_icon()
                 self._tab_bar.setTabIcon(index, globe if tab.target else QIcon())
+            else:
+                continue
+            label = self._tab_bar.tabButton(index, QTabBar.ButtonPosition.LeftSide)
+            label.icon = self._tab_bar.tabIcon(index)
+            label.update()
         if pending or not animate:
             self._add_btn.setIcon(spinner_icon(self._angle) if pending else QIcon())
         if not animate:
             self._add_btn.setText("" if pending else "+")
             self._add_btn.setToolTip("Cloning repository…" if pending else "Add repository")
+            self._more_btn.setIcon(_chevron_icon())
+
+    def _tooltip(self, tab: RepoTab, cloning: bool) -> str:
+        tooltip = tab.path
+        if tab.target:
+            kind = "SSH config" if tab.target.from_config else "SSH"
+            tooltip = f"{kind} · {tab.label}"
+        branches = self._branches.get(tab.key)
+        if branches and (branch := branches.current_branch_name()):
+            tooltip += f" · {branch}"
+        if cloning:
+            tooltip += " · Cloning repository…"
+        elif self.session_busy(tab.key):
+            tooltip += " · Working…"
+        # POSIX repository names can include tags that Qt would render as HTML.
+        return f"<qt>{escape(tooltip)}</qt>" if "<" in tooltip else tooltip
 
     # ----- event filter -------------------------------------------------
 
@@ -255,26 +596,35 @@ class RepoBarWidget(QWidget):
             if event.type() in (QEvent.Type.HoverMove, QEvent.Type.HoverEnter):
                 self._hide_timer.stop()
                 tab_idx = self._tab_bar.tabAt(event.pos())
-                self._set_hovered_tab(tab_idx)
+                if tab_idx != self._hovered_tab:
+                    self._set_hovered_tab(tab_idx)
             elif event.type() == QEvent.Type.HoverLeave:
                 self._hide_timer.start()
         elif isinstance(obj, _CloseTabButton):
             if event.type() == QEvent.Type.Enter:
                 self._hide_timer.stop()
+                obj.update()
                 # Resolve the hovered tab from the button's screen
                 # position in the tab bar (H16 — no cached index).
                 local_pos = obj.mapTo(self._tab_bar, QPoint(0, 0))
                 self._set_hovered_tab(self._tab_bar.tabAt(local_pos))
             elif event.type() == QEvent.Type.Leave:
+                obj.update()
                 self._hide_timer.start()
         return super().eventFilter(obj, event)
 
     # ----- hover management ---------------------------------------------
 
     def _set_hovered_tab(self, index: int) -> None:
-        for idx, btn in self._close_buttons.items():
-            btn.set_hovered(idx == index)
         self._hovered_tab = index
+        current = self._tab_bar.currentIndex()
+        for idx in range(self._tab_bar.count()):
+            btn = self._tab_bar.tabButton(idx, QTabBar.ButtonPosition.RightSide)
+            label = self._tab_bar.tabButton(idx, QTabBar.ButtonPosition.LeftSide)
+            if btn is not None:
+                btn.set_glyph_visible(idx in (index, current))
+            if label is not None:
+                label.set_state(idx == current, idx == index)
 
     def _on_hide_timer(self) -> None:
         self._set_hovered_tab(-1)
@@ -284,7 +634,11 @@ class RepoBarWidget(QWidget):
     def _rebuild_tabs(self) -> None:
         if self._updating_tab_bar:
             return
-        self._close_buttons.clear()
+        self._hovered_tab = -1
+        keys = {tab.key for tab in self._vm.entries}
+        self._branches = {k: vm for k, vm in self._branches.items() if k in keys}
+        self._more_btn.setEnabled(bool(keys))
+        self._tab_bar.setVisible(bool(keys))
         self._updating_tab_bar = True
         self._tab_bar.blockSignals(True)
         while self._tab_bar.count() > 0:
@@ -292,18 +646,12 @@ class RepoBarWidget(QWidget):
         for tab in self._vm.entries:
             idx = self._tab_bar.addTab(tab.label.replace("&", "&&"))
             self._tab_bar.setTabData(idx, tab if tab.target else tab.path)
-            tooltip = tab.path
-            if tab.target:
-                kind = "SSH config" if tab.target.from_config else "SSH"
-                tooltip = f"{kind} · {tab.label}"
-            # POSIX repository names can include tags that Qt would render as HTML.
-            if "<" in tooltip:
-                tooltip = f"<qt>{escape(tooltip)}</qt>"
-            self._tab_bar.setTabToolTip(idx, tooltip)
             self._install_close_button(idx)
+        self._refresh_branches()
         self._refresh_icons()
         self._tab_bar.blockSignals(False)
         self._updating_tab_bar = False
+        self._fit_tabs()
         self._sync_tab_bar_index(self._vm.active_index)
 
     def _install_close_button(self, index: int) -> None:
@@ -315,14 +663,19 @@ class RepoBarWidget(QWidget):
         self._tab_bar.setTabButton(
             index, QTabBar.ButtonPosition.RightSide, btn,
         )
-        self._close_buttons[index] = btn
 
     def _sync_tab_bar_index(self, index: int) -> None:
+        # A click on a visible tab can start a drag. Keep the same tabs
+        # under the pointer until the user actually selects a hidden entry.
+        if index >= 0 and not self._tab_bar.isTabVisible(index) and not self._updating_tab_bar:
+            self._fit_tabs()
+        self._tab_bar.set_dormant(index < 0 and self._tab_bar.count() > 0)
         if 0 <= index < self._tab_bar.count() and self._tab_bar.currentIndex() != index:
             self._tab_bar.setCurrentIndex(index)
+        self._set_hovered_tab(self._hovered_tab)
 
     def _on_tab_selected(self, index: int) -> None:
-        if self._updating_tab_bar:
+        if self._updating_tab_bar or self._tab_bar.currentIndex() < 0:
             return
         if self._vm.locked:
             with QSignalBlocker(self._tab_bar):
@@ -344,10 +697,6 @@ class RepoBarWidget(QWidget):
             self._vm.move_tab(source, destination)
         finally:
             self._updating_tab_bar = False
-        self._close_buttons = {
-            index: self._tab_bar.tabButton(index, QTabBar.ButtonPosition.RightSide)
-            for index in range(self._tab_bar.count())
-        }
         self._set_hovered_tab(-1)
 
     def _on_tab_close_requested(self, local_pos: QPoint) -> None:
@@ -364,13 +713,31 @@ class RepoBarWidget(QWidget):
         self._vm.remove_tab(index)
 
     def _on_active_tab_changed(self, index: int) -> None:
-        if index < 0 or index >= self._tab_bar.count():
-            return
-        if self._tab_bar.currentIndex() != index:
-            self._sync_tab_bar_index(index)
+        self._sync_tab_bar_index(index)
 
     def _on_add_clicked(self) -> None:
         self.add_requested.emit()
+
+    def _show_tabs_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        for index, tab in enumerate(self._vm.entries):
+            label = self._tab_bar.tabButton(index, QTabBar.ButtonPosition.LeftSide)
+            title = tab.label if tab.target else tab.path
+            if label.branch:
+                title += f" · {label.branch}"
+            action = menu.addAction(title.replace("&", "&&"))
+            action.setCheckable(True)
+            action.setChecked(tab is self._vm.active_tab)
+            action.triggered.connect(lambda checked=False, t=tab: self._select_entry(t))
+        pos = QPoint(self._more_btn.width() - menu.sizeHint().width(), self._more_btn.height())
+        menu.popup(self._more_btn.mapToGlobal(pos))
+
+    def _select_entry(self, tab: RepoTab) -> None:
+        for index, entry in enumerate(self._vm.entries):
+            if entry is tab:
+                self._vm.set_active_tab(index)
+                return
 
     # ----- right-click context menu -------------------------------------
 

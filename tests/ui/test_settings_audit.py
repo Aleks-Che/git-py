@@ -54,12 +54,13 @@ def test_graph_widths_follow_tabs_and_survive_restart(window_factory, tmp_path):
     assert graph.divider_positions() == [260, 400]
     graph.set_divider_positions([280, 440])
     tabs.set_active_tab(1)
-    assert graph.divider_positions() == [320, 500]
-    graph.set_divider_positions([340, 540])
+    second = window._graph_table
+    assert second is not graph and second.divider_positions() == [320, 500]
+    second.set_divider_positions([340, 540])
     tabs.set_active_tab(2)
-    assert graph.divider_positions() == [180, 500]
+    assert window._graph_table.divider_positions() == [180, 500]
     tabs.set_active_tab(0)
-    assert graph.divider_positions() == [280, 440]
+    assert window._graph_table is graph and graph.divider_positions() == [280, 440]
     # An unrelated on-disk change must survive the layout save.
     latest = load_config(config_path)
     latest["author_name"] = "Changed while window was open"
@@ -191,7 +192,7 @@ def test_interface_settings_apply_to_open_window_and_survive_restart(
     window = window_factory(path)
     main = window.main_view_model()
     rebase = InteractiveRebaseDialog(main.interactive_rebase, window._config, window)
-    window._interactive_rebase_dialog = rebase
+    window.active_page._interactive_rebase_dialog = rebase
     old_icon = window._search_icon.icon().cacheKey()
     monkeypatch.setattr(QColorDialog, "getColor", lambda *_: QColor("#694FA0"))
 

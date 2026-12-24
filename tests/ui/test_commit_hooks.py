@@ -130,7 +130,8 @@ def test_cancel_waits_for_git_and_preserves_or_records_exactly_once(
     qtbot.waitUntil(lambda: "checking" in window._hook_panel._output.toPlainText())
     assert vm.is_busy() and not window.close()
     assert window._hook_panel._cancel.isVisible()
-    assert not window._repo_bar.isEnabled() and not panel._staged_list.isEnabled()
+    assert window._repo_bar.isEnabled() and not panel._staged_list.isEnabled()
+    assert not window.active_page.session.can_close
     vm.commit_changes("duplicate")
     vm.close_repository()
     assert vm.repository_manager() is committed_repo

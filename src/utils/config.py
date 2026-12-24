@@ -31,6 +31,8 @@ from src.core.exceptions import GitError
 from src.core.graph_v2 import BRANCH_PALETTE
 from src.core.history_query import HistoryQuery
 from src.core.operations import DEFAULT_PUSH_TIMEOUT_SECONDS
+from src.core.remote.clone import looks_like_remote_url, validate_remote_path
+from src.core.remote.target import SshTarget
 from src.utils.ai_config import AISettings
 
 if TYPE_CHECKING:
@@ -124,9 +126,11 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     # When ``True``, read author name/email from ``git config`` instead of
     # the ``author_name`` / ``author_email`` keys above.
     "use_default_git_credentials": True,
-    # Recent repositories shown in the tab bar (list of absolute paths).
+    # Ordered tab descriptors. Only the active one is opened on startup.
+    "repo_tabs": [],
+    "active_repo_tab": -1,
+    # Compatibility projection for versions supporting local paths only.
     "recent_repos": [],
-    # The active repository path (str or null).
     "active_repo": None,
     # ``command_processor_history_size`` and
     # ``discard_file_max_backup_bytes`` are intentionally ordinary config
@@ -244,7 +248,9 @@ def load_config(path: Path | str) -> dict[str, Any]:
 def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
     """Validate known fields, retaining unknown keys for forward compatibility."""
     defaults = deepcopy(_DEFAULT_CONFIG)
-    config = {**defaults, **deepcopy(data)}
+    settings = deepcopy(data)
+    _normalize_repository_settings(settings)
+    config = {**defaults, **settings}
     for key, default in defaults.items():
         value = config[key]
         if isinstance(default, bool):
@@ -315,13 +321,6 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         if query.text or query.has_filters:
             presets[name] = query.to_dict()
     config["history_search_presets"] = presets
-    recent = config.get("recent_repos")
-    config["recent_repos"] = (
-        list(dict.fromkeys(p for p in recent if _is_path_string(p)))
-        if isinstance(recent, list) else []
-    )
-    if not _is_path_string(config.get("active_repo")):
-        config["active_repo"] = None
     # Validate known nested fields without discarding extension keys.
     config["ai"].update(AISettings.from_config(data).to_dict())
     config["hotkeys"].update(_known_hotkeys(config["hotkeys"], strict=False))
@@ -332,6 +331,114 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
 
 def _is_path_string(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\0" not in value
+
+
+def _is_repository_path(value: Any) -> bool:
+    # A pasted clone URL can carry credentials, including in an old local list.
+    return (
+        _is_path_string(value) and value.isprintable()
+        and "://" not in value
+        and not looks_like_remote_url(value.lstrip().replace("\\", "/"))
+    )
+
+
+def load_repo_tabs(config: Mapping[str, Any]) -> tuple[list[tuple[str, SshTarget | None]], int]:
+    """Validate metadata without probing repositories, SSH or the local filesystem."""
+    records = config.get("repo_tabs")
+    if not isinstance(records, list) or not records:
+        recent = config.get("recent_repos")
+        if not isinstance(recent, list):
+            return [], -1
+        paths = list(dict.fromkeys(p for p in recent if _is_repository_path(p)))
+        active = config.get("active_repo")
+        index = len(paths) - 1
+        if _is_repository_path(active):
+            index = next((i for i, p in enumerate(paths) if Path(p) == Path(active)), index)
+        return [(p, None) for p in paths], index
+
+    selected = config.get("active_repo_tab")
+    entries: list[tuple[str, SshTarget | None]] = []
+    positions: dict[tuple[Path | str, SshTarget | None], int] = {}
+    active_index = last_local = -1
+    for i, record in enumerate(records):
+        if not isinstance(record, dict) or not _is_repository_path(record.get("path")):
+            continue
+        path = record["path"]
+        if record.get("kind") == "local":
+            target = None
+        elif record.get("kind") == "remote":
+            try:
+                validate_remote_path(path)
+                target = SshTarget(
+                    record.get("host"), record.get("user", ""), record.get("port", 22),
+                    from_config=record.get("from_config", False),
+                )
+            except GitError:
+                continue
+        else:
+            continue
+        # Local case/slash rules must never apply to a path on the server.
+        key = (path if target else Path(path), target)
+        index = positions.setdefault(key, len(entries))
+        if index == len(entries):
+            entries.append((path, target))
+            if target is None:
+                last_local = index
+        if type(selected) is int and i == selected:
+            active_index = index
+    # Never pick an arbitrary server when the saved selection was corrupt.
+    if active_index < 0 and not (type(selected) is int and selected == -1):
+        active_index = last_local
+    return entries, active_index
+
+
+def save_repo_tabs(
+    config: dict[str, Any], entries: list[tuple[str, SshTarget | None]], active_index: int,
+) -> None:
+    """Write an allowlist of connection metadata, excluding keys and clone URLs."""
+    records = []
+    local_paths = []
+    active_path = None
+    selected = -1
+    for i, (path, target) in enumerate(entries):
+        if not _is_repository_path(path):
+            continue
+        if i == active_index:
+            selected = len(records)
+        if target is None:
+            records.append({"kind": "local", "path": path})
+            local_paths.append(path)
+            if i == active_index:
+                active_path = path
+        else:
+            records.append({
+                "kind": "remote", "path": path, "host": target.host, "port": target.port,
+                "user": target.user, "from_config": target.from_config,
+            })
+    config.update(
+        repo_tabs=records, active_repo_tab=selected,
+        recent_repos=local_paths, active_repo=active_path,
+    )
+
+
+def _normalize_repository_settings(config: dict[str, Any]) -> None:
+    """Keep unknown app settings, but never round-trip arbitrary tab fields."""
+    records = config.get("repo_tabs")
+    if isinstance(records, list) and records:
+        save_repo_tabs(config, *load_repo_tabs(config))
+        return
+    if "repo_tabs" in config:
+        config["repo_tabs"] = []
+    if "active_repo_tab" in config:
+        config["active_repo_tab"] = -1
+    if "recent_repos" in config:
+        recent = config["recent_repos"]
+        config["recent_repos"] = (
+            list(dict.fromkeys(p for p in recent if _is_repository_path(p)))
+            if isinstance(recent, list) else []
+        )
+    if "active_repo" in config and not _is_repository_path(config["active_repo"]):
+        config["active_repo"] = None
 
 
 def _trusted_hook_paths(value: Any) -> list[Path]:
@@ -404,6 +511,8 @@ def save_config(path: Path | str, data: dict[str, Any]) -> None:
     or power loss never leaves a half-written config behind. On any
     failure the temp file is removed.
     """
+    data = dict(data)
+    _normalize_repository_settings(data)
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp: Path | None = None
@@ -765,10 +874,12 @@ __all__ = [
     "load_graph_column_widths",
     "load_hotkey",
     "load_push_timeout",
+    "load_repo_tabs",
     "load_splitter_sizes",
     "normalize_config",
     "save_config",
     "save_graph_column_widths",
+    "save_repo_tabs",
     "save_ssh_key_paths",
     "set_commit_hooks_enabled",
 ]

@@ -60,6 +60,14 @@ def read_text_file(root: str, path: str, max_bytes: int) -> TextFileSnapshot:
         target = _worktree_file(root, path)
         with target.open("rb") as stream:
             data = stream.read(max_bytes + 1)
+        return decode_text_file(root, path, data, max_bytes)
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise GitError(f"Cannot edit {path!r}: {exc}") from exc
+
+
+def decode_text_file(root: str, path: str, data: bytes, max_bytes: int) -> TextFileSnapshot:
+    """Decode a local or SSH working copy without normalising its saved bytes."""
+    try:
         if len(data) > max_bytes:
             raise GitError(f"File exceeds the editor size limit ({max_bytes} bytes).")
         encoding = "utf-8"

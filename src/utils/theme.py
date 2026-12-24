@@ -262,11 +262,9 @@ QWidget {{
 
 QToolBar#repo-tab-toolbar {{
     background-color: {bg_elevated};
-    border-bottom: none;
+    border: none;
     padding: 0;
     spacing: 0;
-    min-height: 28;
-    max-height: 32;
 }}
 
 QToolBar#repo-tab-toolbar::separator {{
@@ -277,67 +275,62 @@ QToolBar#repo-tab-toolbar::separator {{
 
 QWidget#repo-bar {{
     background-color: {bg_elevated};
+    border-bottom: 1px solid {border};
 }}
 
 QWidget#repo-bar > QTabBar {{
-    background-color: {bg_elevated};
+    background-color: transparent;
     qproperty-drawBase: 0;
-    font-size: 12px;
 }}
 
 QWidget#repo-bar > QTabBar::tab {{
-    background-color: {bg_panel};
-    color: {text_dim};
-    padding: 1px 7px 6px 10px;
+    background-color: transparent;
+    padding: 0 5px 0 10px;
     border: 1px solid transparent;
-    border-right: 1px solid {border};
-    margin: 0;
-    border-top-left-radius: 2px;
-    border-top-right-radius: 2px;
+    border-top-width: 2px;
+    border-bottom: none;
+    margin: 0 2px 0 0;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
 }}
 
 QWidget#repo-bar > QTabBar::tab:hover {{
     background-color: {bg_hover};
-    color: {text};
 }}
 
 QWidget#repo-bar > QTabBar::tab:selected {{
-    background-color: {bg};
-    color: {text};
+    background-color: {bg_panel};
     border-color: {border};
-    border-bottom-color: {bg};
+    border-top-color: {link};
 }}
 
-/* --- floating close button for repo tabs --- */
-QPushButton#tab-close-btn {{
-    background: transparent;
+QPushButton#repo-add-btn, QPushButton#repo-more-btn {{
+    background-color: transparent;
     color: {text_dim};
     border: none;
-    font-size: 14px;
-    font-weight: normal;
+    border-radius: 6px;
+    font-size: 18px;
+    min-width: 28px;
     padding: 0;
     margin: 0;
 }}
 
-QPushButton#tab-close-btn:hover {{
-    background: transparent;
-    color: {text};
-}}
-
-QPushButton#repo-add-btn {{
-    background-color: transparent;
-    color: {text_dim};
-    font-size: 16px;
+QPushButton#repo-more-btn {{
+    font-size: 12px;
     font-weight: bold;
-    border: none;
-    border-radius: 2px;
-    padding: 0;
-    margin: 2px 4px 2px 2px;
 }}
 
-QPushButton#repo-add-btn:hover {{
+QPushButton#repo-add-btn:hover, QPushButton#repo-more-btn:hover {{
     background-color: {bg_hover};
     color: {text};
+}}
+
+QPushButton#repo-add-btn:pressed, QPushButton#repo-more-btn:pressed {{
+    background-color: {bg_selected_inactive};
+}}
+
+QPushButton#repo-add-btn:focus, QPushButton#repo-more-btn:focus {{
+    border: 1px solid {border_focus};
 }}
 
 /* --- menus / toolbars / status bar --- */

@@ -52,7 +52,8 @@ def _confirm(qtbot, window, button):
     button.click()
     assert window.main_view_model().submodules.mutating
     assert window._busy_spinner.isVisible()
-    assert not window._repo_bar.isEnabled() and not window._terminal.isEnabled()
+    assert window._repo_bar.isEnabled() and not window._terminal.isEnabled()
+    assert not window.active_page.session.can_close
     assert not window.close() and not window._action_submodules.isEnabled()
     window._submodule_dialog.reject()
     assert window._submodule_dialog.isVisible()
@@ -96,16 +97,19 @@ def test_palette_init_pinned_update_open_child_tab_and_reuse(
     assert not main.command_processor().can_undo and not main.command_processor().can_redo
     assert not errors, errors
     panel._open.click()
+    qtbot.waitUntil(lambda: window.main_view_model() is not main)
+    qtbot.waitUntil(lambda: not window.main_view_model().is_busy())
     _idle(qtbot, window)
     assert not dialog.isVisible()
     assert tabs.count == 2 and Path(tabs.active_path) == root / "deps/lib"
-    assert main.repository_manager().head_info()[0] == first
-    assert not main.commit_panel_view_model().commit_summary()
+    child = window.main_view_model()
+    assert child is not main and child.repository_manager().head_info()[0] == first
+    assert not child.commit_panel_view_model().commit_summary()
     assert window._action_submodules.isEnabled()
     window._action_submodules.trigger()
     _idle(qtbot, window)
-    assert main.submodules.items == () and not errors
-    dialog.reject()
+    assert child.submodules.items == () and not errors
+    window._submodule_dialog.reject()
     tabs.set_active_tab(0)
     _idle(qtbot, window)
     assert main.commit_panel_view_model().commit_summary() == "For the parent"
@@ -119,6 +123,7 @@ def test_palette_init_pinned_update_open_child_tab_and_reuse(
     panel._open.click()
     _idle(qtbot, window)
     assert tabs.count == 2 and tabs.active_index == 1
+    assert window.main_view_model() is child
     assert git("rev-parse", "HEAD") == parent and not git("status", "--porcelain")
     assert not errors and window.close()
     config = load_config(cfg)

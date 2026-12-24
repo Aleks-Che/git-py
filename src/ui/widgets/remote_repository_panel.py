@@ -1,27 +1,34 @@
-"""Read-only views for an SSH checkout, independent of all local checkout actions."""
+"""Inspect and update one server checkout without binding a local repository."""
 from __future__ import annotations
 
-from PySide6.QtCore import QDateTime, Qt, Signal
+from PySide6.QtCore import QDateTime, Qt, QTimer, Signal
 from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
+    QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSplitter,
     QStackedWidget,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-from src.ui.widgets.diff_view_widget import DiffViewWidget
+from src.core.models import FileStatus
+from src.ui.widgets.diff_view_widget import DiffLineActionMode, DiffViewWidget
 from src.ui.widgets.graph_panel import GraphTableWidget
-from src.viewmodels.remote_repository_viewmodel import RemoteRepositoryViewModel
+from src.viewmodels.remote_repository_viewmodel import FileReview, RemoteRepositoryViewModel
 from src.viewmodels.repo_tabs_viewmodel import RepoTab
 
 _DATA = Qt.ItemDataRole.UserRole
@@ -58,7 +65,7 @@ def _tree() -> QTreeWidget:
     return tree
 
 
-class _ReadOnlyGraphWidget(GraphTableWidget):
+class _RemoteGraphWidget(GraphTableWidget):
     """Keep row selection, scrolling, tooltips and column resizing."""
 
     def __init__(self, vm) -> None:
@@ -99,7 +106,7 @@ class RemoteRepositoryPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
         top = QHBoxLayout()
-        top.addWidget(_label("SSH · Read only", bold=True))
+        top.addWidget(_label("SSH", bold=True))
         self._server = QLineEdit(readOnly=True, accessibleName="SSH server")
         self._directory = QLineEdit(readOnly=True, accessibleName="Directory")
         top.addWidget(self._server, 1)
@@ -107,6 +114,11 @@ class RemoteRepositoryPanel(QWidget):
         copy = QPushButton("Copy path")
         copy.clicked.connect(lambda: self.copy_requested.emit(self._directory.text()))
         top.addWidget(copy)
+        self._history = QHBoxLayout()
+        top.addLayout(self._history)
+        self._create = QPushButton("New branch…")
+        self._create.clicked.connect(lambda: self._new_branch())
+        top.addWidget(self._create)
         self._refresh = QPushButton("Refresh")
         self._refresh.clicked.connect(vm.refresh)
         self._refresh.setShortcut(QKeySequence.StandardKey.Refresh)
@@ -121,9 +133,11 @@ class RemoteRepositoryPanel(QWidget):
         self._refs.setHeaderLabel("References")
         self._refs.itemClicked.connect(self._navigate)
         self._refs.itemActivated.connect(self._navigate)
+        self._refs.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._refs.customContextMenuRequested.connect(self._ref_actions)
         splitter.addWidget(self._refs)
         self._center = QStackedWidget()
-        self._graph = _ReadOnlyGraphWidget(vm.graph)
+        self._graph = _RemoteGraphWidget(vm.graph)
         self._center.addWidget(self._graph)
         self._center.addWidget(self._build_preview())
         splitter.addWidget(self._center)
@@ -136,6 +150,17 @@ class RemoteRepositoryPanel(QWidget):
         vm.preview_changed.connect(self._preview)
         vm.busy_changed.connect(self._loading)
         vm.error_occurred.connect(self._error)
+        vm.review_ready.connect(self._review_ready)
+        vm.commit_created.connect(self._summary.clear)
+        vm.commit_created.connect(self._description.clear)
+        self._controls()
+
+    def set_history_actions(self, undo, redo) -> None:
+        for action in (undo, redo):
+            button = QToolButton()
+            button.setDefaultAction(action)
+            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+            self._history.addWidget(button)
 
     def _build_preview(self) -> QWidget:
         page = QWidget()
@@ -150,12 +175,20 @@ class RemoteRepositoryPanel(QWidget):
         shortcut.activated.connect(self._vm.close_preview)
         self._file_path = QLineEdit(readOnly=True, accessibleName="File path")
         header.addWidget(self._file_path, 1)
+        self._stage = QPushButton()
+        self._stage.clicked.connect(self._stage_preview)
+        header.addWidget(self._stage)
+        self._edit = QPushButton("Edit working file…")
+        self._edit.clicked.connect(self._edit_preview)
+        header.addWidget(self._edit)
         self._toggle = QPushButton("View file")
         self._toggle.clicked.connect(self._toggle_content)
         header.addWidget(self._toggle)
         layout.addLayout(header)
         self._preview_stack = QStackedWidget()
         self._diff = DiffViewWidget()
+        self._diff.line_action_requested.connect(self._vm.apply_diff_line)
+        self._diff.ignore_whitespace_changed.connect(self._controls)
         self._preview_stack.addWidget(self._diff)
         self._file = QPlainTextEdit(readOnly=True)
         self._file.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
@@ -177,12 +210,46 @@ class RemoteRepositoryPanel(QWidget):
         self._details.setMaximumHeight(175)
         self._details.setAccessibleName("Commit details")
         layout.addWidget(self._details)
+        self._revision_actions = QPushButton("Commit actions")
+        self._revision_menu = QMenu(self._revision_actions)
+        self._revision_menu.aboutToShow.connect(self._populate_revision_menu)
+        self._revision_actions.setMenu(self._revision_menu)
+        layout.addWidget(self._revision_actions)
+        self._bulk = QWidget()
+        row = QHBoxLayout(self._bulk)
+        row.setContentsMargins(0, 0, 0, 0)
+        self._stage_all = QPushButton("Stage all")
+        self._stage_all.clicked.connect(self._vm.stage_all_unstaged)
+        self._unstage_all = QPushButton("Unstage all")
+        self._unstage_all.clicked.connect(self._vm.unstage_all_staged)
+        self._discard = QPushButton("Discard…")
+        self._discard.setToolTip("Discard all tracked changes on the server")
+        self._discard.clicked.connect(self._discard_tracked)
+        for control in (self._stage_all, self._unstage_all, self._discard):
+            row.addWidget(control)
+        layout.addWidget(self._bulk)
         self._files = _tree()
         self._files.setHeaderHidden(True)
         self._files.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self._files.itemClicked.connect(self._open_file)
         self._files.itemActivated.connect(self._open_file)
+        self._files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._files.customContextMenuRequested.connect(self._file_actions)
         layout.addWidget(self._files, 1)
+        self._form = QWidget()
+        form = QVBoxLayout(self._form)
+        form.setContentsMargins(0, 0, 0, 0)
+        self._summary = QLineEdit(placeholderText="Commit summary")
+        self._summary.textChanged.connect(self._controls)
+        self._description = QPlainTextEdit(placeholderText="Description (optional)")
+        self._description.setMaximumHeight(95)
+        self._commit_button = QPushButton("Commit staged changes")
+        self._commit_button.setToolTip("Commit on this SSH server. Git hooks are disabled.")
+        self._commit_button.clicked.connect(self._commit)
+        form.addWidget(self._summary)
+        form.addWidget(self._description)
+        form.addWidget(self._commit_button)
+        layout.addWidget(self._form)
         return panel
 
     def set_tab(self, tab: RepoTab) -> None:
@@ -194,16 +261,20 @@ class RemoteRepositoryPanel(QWidget):
 
     def _loading(self, busy: bool) -> None:
         self._refresh.setEnabled(not busy)
-        self._refresh.setText("Loading…" if busy else "Refresh")
-        self._notice.hide()
+        self._refresh.setText("Writing…" if self._vm.writing else "Loading…" if busy else "Refresh")
+        if busy:
+            self._notice.hide()
+        self._controls()
 
     def _error(self, message: str) -> None:
+        self._controls()
         self._notice.setText(message)
         self._notice.show()
         if not self._vm.snapshot:
             self._refresh.setText("Retry")
 
     def _snapshot(self) -> None:
+        self._controls()
         self._refs.clear()
         snap = self._vm.snapshot
         self._changes.setVisible(bool(snap and not snap.manager.is_bare))
@@ -239,6 +310,8 @@ class RemoteRepositoryPanel(QWidget):
                     head = title == "Local" and entry.is_head
                     item = QTreeWidgetItem(group, [entry.name + ("  (HEAD)" if head else "")])
                     item.setData(0, _DATA, entry.target_sha)
+                    if title == "Local":
+                        item.setData(0, _DATA + 1, entry.name)
         if refs.stash_list():
             group = _group(self._refs, "Stash")
             for stash in refs.stash_list():
@@ -256,6 +329,7 @@ class RemoteRepositoryPanel(QWidget):
             self._vm.graph.select_commit(sha)
 
     def _selection(self) -> None:
+        self._controls()
         self._files.clear()
         commit = self._vm.commit
         self._details.setVisible(commit is not None)
@@ -294,6 +368,7 @@ class RemoteRepositoryPanel(QWidget):
             self._vm.open_file(preview.path, preview.staged, content=preview.content is None)
 
     def _preview(self) -> None:
+        self._controls()
         preview = self._vm.preview
         if preview is None:
             self._center.setCurrentIndex(0)
@@ -306,7 +381,10 @@ class RemoteRepositoryPanel(QWidget):
         if preview.content is None:
             self._toggle.setText("View file")
             self._preview_stack.setCurrentWidget(self._diff)
-            self._diff.show_revision_patch(preview.patch or "No textual changes.")
+            if self._line_mode() and preview.patch:
+                self._diff.show_worktree_patch(preview.patch, self._line_mode())
+            else:
+                self._diff.show_revision_patch(preview.patch or "No textual changes.")
             return
         data = preview.content.data
         if preview.content.before_deletion:
@@ -323,3 +401,254 @@ class RemoteRepositoryPanel(QWidget):
             if len(data) > 1_000_000 or text != prefix:
                 text += "\n… File preview truncated."
             self._file.setPlainText(text)
+
+    def _line_mode(self) -> DiffLineActionMode | None:
+        vm, preview = self._vm, self._vm.preview
+        if not (vm.can_write and preview and not vm.commit and vm.snapshot.head[0]):
+            return None
+        side = "Staged" if preview.staged else "Unstaged"
+        if any(c.path == preview.path and c.status == FileStatus.MODIFIED
+               for c in vm.groups.get(side, ())):
+            return DiffLineActionMode.UNSTAGE if preview.staged else DiffLineActionMode.STAGE
+        return None
+
+    def _controls(self) -> None:
+        vm = self._vm
+        snap, preview = vm.snapshot, vm.preview
+        worktree = bool(snap and not snap.manager.is_bare and not snap.operation)
+        wip = worktree and not vm.commit and not vm.pending_sha
+        ready = vm.can_write
+        self._create.setEnabled(bool(ready and snap.head[0]))
+        self._revision_actions.setVisible(bool(vm.commit and worktree))
+        self._revision_actions.setEnabled(ready)
+        self._bulk.setVisible(wip)
+        exact = ready and not (preview and not preview.content and self._diff.ignore_whitespace())
+        self._stage_all.setEnabled(exact and bool(vm.groups.get("Unstaged")))
+        self._unstage_all.setEnabled(exact and bool(vm.groups.get("Staged")))
+        self._discard.setEnabled(bool(exact and snap.head[0] and vm.tracked_paths))
+        self._form.setVisible(wip)
+        self._summary.setReadOnly(vm.writing)
+        self._description.setReadOnly(vm.writing)
+        count = len(vm.groups.get("Staged", ()))
+        self._commit_button.setEnabled(bool(ready and count and self._summary.text().strip()))
+        self._commit_button.setText(f"Commit {count} staged file{'s' if count != 1 else ''}"
+                                    if count else "Commit staged changes")
+        self._stage.setVisible(bool(wip and preview))
+        self._stage.setText("Unstage file" if preview and preview.staged else "Stage file")
+        self._stage.setEnabled(exact)
+        self._edit.setVisible(bool(wip and preview and vm.can_edit(preview.path)))
+        self._edit.setEnabled(ready)
+        self._toggle.setEnabled(not vm.busy)
+        self._diff.setEnabled(not vm.busy)
+
+    def _commit(self) -> None:
+        body = self._description.toPlainText().strip()
+        self._vm.commit_changes(self._summary.text().strip() + (f"\n\n{body}" if body else ""))
+
+    def _stage_preview(self) -> None:
+        preview = self._vm.preview
+        if preview and not self._vm.commit:
+            self._vm.stage_files([preview.path], staged=not preview.staged)
+
+    def _edit_preview(self) -> None:
+        if self._vm.preview and not self._vm.commit:
+            self._vm.review_files("edit", [self._vm.preview.path])
+
+    def _discard_tracked(self) -> None:
+        self._vm.review_files("discard", self._vm.tracked_paths)
+
+    def _confirm(self, title: str, message: str) -> bool:
+        snapshot = self._vm.snapshot
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle(title)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(message)
+        dialog.setInformativeText(f"{self._server.text()}  ·  {self._directory.text()}")
+        dialog.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        dialog.setDefaultButton(QMessageBox.StandardButton.No)
+        return (dialog.exec() == QMessageBox.StandardButton.Yes
+                and self._vm.snapshot is snapshot and self._vm.can_write)
+
+    def _new_branch(self, sha: str | None = None) -> None:
+        snapshot = self._vm.snapshot
+        source = sha[:8] if sha else "HEAD"
+        name, ok = QInputDialog.getText(self, "New branch", f"Create branch at {source}")
+        if ok and name and self._vm.snapshot is snapshot:
+            self._vm.create_branch(name, sha)
+
+    def _ref_actions(self, pos) -> None:
+        item = self._refs.itemAt(pos)
+        name = item.data(0, _DATA + 1) if item else None
+        if not name or not self._vm.can_write:
+            return
+        snap = self._vm.snapshot
+        sha = item.data(0, _DATA)
+        menu = QMenu(self)
+        checkout = menu.addAction("Check out branch")
+        create = menu.addAction("Create branch here…")
+        rename = menu.addAction("Rename branch…")
+        delete = menu.addAction("Delete branch…")
+        checkout.setEnabled(name != snap.head[1])
+        delete.setEnabled(name != snap.head[1])
+        action = menu.exec(self._refs.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+        if self._vm.snapshot is not snap or not self._vm.can_write:
+            return
+        if action is checkout:
+            self._vm.checkout_branch(name)
+        elif action is create:
+            self._new_branch(sha)
+        elif action is rename:
+            new, ok = QInputDialog.getText(self, "Rename branch", "New branch name", text=name)
+            if ok and new and name != new and self._vm.snapshot is snap:
+                self._vm.rename_branch(name, new)
+        elif action is delete and self._confirm("Delete branch", f"Delete {name} at {sha[:8]}?"):
+            self._vm.delete_branch(name)
+
+    def _populate_revision_menu(self) -> None:
+        menu = self._revision_menu
+        menu.clear()
+        if not self._vm.commit or not self._vm.can_write:
+            return
+        sha = self._vm.commit.sha
+        menu.addAction("Create branch here…", lambda: self._new_branch(sha))
+        menu.addAction("Check out detached HEAD…", lambda: self._detach(sha))
+        reset = menu.addMenu(f"Reset to {sha[:8]}")
+        for mode, description in (
+            ("soft", "Keep index and working files"),
+            ("mixed", "Replace index, keep working files"),
+            ("hard", "Replace index and working files"),
+        ):
+            action = reset.addAction(f"{mode.title()} · {description}…")
+            action.triggered.connect(
+                lambda checked=False, m=mode, d=description: self._reset(sha, m, d),
+            )
+
+    def _detach(self, sha: str) -> None:
+        if self._confirm("Detached HEAD", f"Check out {sha[:8]} without a branch?"):
+            self._vm.checkout_commit(sha)
+
+    def _reset(self, sha: str, mode: str, description: str) -> None:
+        if self._confirm(f"{mode.title()} reset", f"Move HEAD to {sha[:8]}?\n{description}."):
+            self._vm.reset(sha, mode)
+
+    def _file_actions(self, pos) -> None:
+        item = self._files.itemAt(pos)
+        data = item.data(0, _DATA) if item else None
+        vm, snap = self._vm, self._vm.snapshot
+        if not data or not vm.can_write or vm.commit or not self._stage.isEnabled():
+            return
+        path, staged = data
+        menu = QMenu(self)
+        stage = menu.addAction("Unstage file" if staged else "Stage file")
+        edit = menu.addAction("Edit working file…")
+        edit.setEnabled(vm.can_edit(path))
+        ignore = menu.addAction("Ignore this path")
+        stop = menu.addAction("Stop tracking ignored file…")
+        repair = menu.addAction("Repair file status")
+        tracked = path in vm.tracked_paths
+        stop.setEnabled(tracked)
+        repair.setEnabled(tracked)
+        menu.addSeparator()
+        remove = menu.addAction("Discard changes…" if tracked else "Delete from disk…")
+        remove.setEnabled(not tracked or bool(snap.head[0]))
+        action = menu.exec(self._files.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+        if snap is not vm.snapshot or not vm.can_write or vm.commit:
+            return
+        if action is stage:
+            vm.stage_files([path], staged=not staged)
+        elif action is edit:
+            vm.review_files("edit", [path])
+        elif action is ignore:
+            vm.ignore_file(path)
+        elif action is stop and self._confirm("Stop tracking", f"Remove {path} from the index?"):
+            vm.stop_tracking_files([path])
+        elif action is repair:
+            vm.repair_file_status([path])
+        elif action is remove:
+            vm.review_files("discard" if tracked else "delete", [path])
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        if self._vm.pending_review:
+            QTimer.singleShot(0, self, self._show_pending_review)
+
+    def _show_pending_review(self) -> None:
+        if self._vm.pending_review:
+            self._review_ready(self._vm.pending_review)
+
+    def _review_ready(self, review: FileReview) -> None:
+        if not self.isVisible():
+            return
+        self._vm.pending_review = None
+        if self._vm.snapshot is not review.snapshot or not self._vm.can_write:
+            return
+        if review.action == "edit":
+            _RemoteEditorDialog(self._vm, review, self).open()
+            return
+        data = review.data
+        names = "\n".join(data.paths[:10])
+        if len(data.paths) > 10:
+            names += f"\n… and {len(data.paths) - 10} more"
+        title = ("Discard staged and unstaged changes"
+                 if review.action == "discard" else "Delete file")
+        detail = "Restore to HEAD" if review.action == "discard" else "Delete from disk"
+        message = f"{detail}?\n\n{names}\n\nUndo backup · {data.backup_bytes:,} bytes"
+        if self._confirm(title, message):
+            self._vm.apply_review(review)
+
+
+class _RemoteEditorDialog(QDialog):
+    """Edit the complete file, independently of any truncated read-only preview."""
+
+    def __init__(self, vm: RemoteRepositoryViewModel, review: FileReview, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.setWindowTitle(f"{review.data.path} · {vm.tab.target.label}")
+        self.resize(800, 540)
+        self._vm = vm
+        self._review = review
+        layout = QVBoxLayout(self)
+        path = f"{vm.tab.path.rstrip('/')}/{review.data.path}"
+        layout.addWidget(_label(f"SSH · {vm.tab.target.label}  ·  {path}", bold=True))
+        self._editor = QPlainTextEdit()
+        self._editor.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self._editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self._editor.setPlainText(review.data.text)
+        self._initial_text = self._editor.toPlainText()
+        layout.addWidget(self._editor)
+        self._status = _label()
+        layout.addWidget(self._status)
+        self._buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel,
+        )
+        self._buttons.accepted.connect(self._save)
+        self._buttons.rejected.connect(self.reject)
+        self._buttons.button(QDialogButtonBox.StandardButton.Save).setShortcut(
+            QKeySequence.StandardKey.Save,
+        )
+        layout.addWidget(self._buttons)
+        vm.busy_changed.connect(self._activity)
+        vm.file_saved.connect(self.accept)
+        vm.error_occurred.connect(self._status.setText)
+
+    def _save(self) -> None:
+        text = self._editor.toPlainText()
+        if text == self._initial_text:
+            self.accept()
+            return
+        self._vm.apply_review(self._review, text=text)
+
+    def _activity(self, busy: bool) -> None:
+        self._editor.setReadOnly(busy)
+        self._buttons.setEnabled(not busy)
+        if busy:
+            self._status.setText("Saving on the server…")
+        elif not self._vm.can_write:
+            self._buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(False)
+
+    def reject(self) -> None:
+        if not self._vm.writing:
+            super().reject()

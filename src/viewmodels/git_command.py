@@ -24,6 +24,21 @@ class GitCommand(ABC):
     # merge).
     is_noop = False
 
+    @property
+    def is_remote(self) -> bool:
+        """Only server checkouts use the SSH operation backend."""
+        from src.core.remote.repository import RemoteRepositoryManager
+
+        return isinstance(getattr(self, "_repo", None), RemoteRepositoryManager)
+
+    @property
+    def operations(self):
+        if self.is_remote:
+            from src.core.remote import operations
+        else:
+            from src.core import operations
+        return operations
+
     @abstractmethod
     def execute(self) -> None:
         """Apply the command to the repository."""

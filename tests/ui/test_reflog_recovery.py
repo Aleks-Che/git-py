@@ -86,7 +86,8 @@ def test_reset_in_another_client_then_find_recover_undo_redo(qtbot, committed_re
     QTimer.singleShot(0, confirm)
     panel._recover.click()
     assert vm.mutating and not window._action_undo.isEnabled()
-    assert not window._repo_bar.isEnabled() and not window._terminal.isEnabled()
+    assert window._repo_bar.isEnabled() and not window._terminal.isEnabled()
+    assert not window.active_page.session.can_close
     vm.recover_branch(vm.selected, lost, "duplicate")
     dialog.reject()
     assert dialog.isVisible() and not window.close()
@@ -160,7 +161,13 @@ def test_reflog_from_palette_branch_tree_graph_and_tab_switch(
     stale.trigger()
     next(a for a in graph if a.text() == "View reflog…").trigger()
     assert not dialog.isVisible()
+    sibling = window.main_view_model()
+    qtbot.waitUntil(lambda: not sibling.is_busy())
     window._action_reflog.trigger()
-    _ready(qtbot, main)
-    assert dialog.isVisible() and not dialog.panel._filter.text()
+    _ready(qtbot, sibling)
+    other = window._reflog_dialog
+    assert other is not dialog and other.isVisible() and not other.panel._filter.text()
+    window.repo_tabs_view_model().set_active_tab(0)
+    assert not other.isVisible() and dialog.isVisible()
+    assert dialog.panel._filter.text() == "query in the first worktree"
     window.close()

@@ -96,9 +96,11 @@ def test_context_add_review_and_explicit_open_reuses_tab(
     _wait(qtbot, window)
     assert not dialog.isVisible()
     assert tabs.count == 2 and Path(tabs.active_path) == target
-    assert Path(main.repository_manager().path) == target
-    assert not panel.commit_message()
-    panel.set_commit_summary("Draft for worktree")
+    linked = window.main_view_model()
+    assert linked is not main and Path(linked.repository_manager().path) == target
+    linked_panel = linked.commit_panel_view_model()
+    assert not linked_panel.commit_message()
+    linked_panel.set_commit_summary("Draft for worktree")
     tabs.set_active_tab(0)
     _wait(qtbot, window)
     assert panel.commit_summary() == "Draft for main"
@@ -111,14 +113,16 @@ def test_context_add_review_and_explicit_open_reuses_tab(
     assert "tab" in dialog._remove.toolTip()
     dialog._open.click()
     _wait(qtbot, window)
-    assert tabs.count == 2 and Path(main.repository_manager().path) == target
-    assert panel.commit_summary() == "Draft for worktree"
-    assert not panel.commit_description()
+    assert tabs.count == 2 and window.main_view_model() is linked
+    assert Path(linked.repository_manager().path) == target
+    assert linked_panel.commit_summary() == "Draft for worktree"
+    assert not linked_panel.commit_description()
     tabs.remove_tab(1)
     _wait(qtbot, window)
     tabs.add_tab(str(target))
     _wait(qtbot, window)
-    assert not panel.commit_message()
+    assert window.main_view_model() is not linked
+    assert not window.main_view_model().commit_panel_view_model().commit_message()
 
 
 def test_sidebar_focus_preview_without_switching_and_saved_layout(

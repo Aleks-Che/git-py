@@ -870,9 +870,9 @@ LeftPanel получил ту же drag-and-drop + context-menu функцион
 - [x] R2 — Read-API remote: `RemoteRepositoryManager` (дубль интерфейса
   `RepositoryManager`), батч-парсеры porcelain/log/for-each-ref, «Open
   remote…».
-- [ ] R3 — Сессии вкладок: `RepoSessionRegistry` + `QStackedWidget` по
+- [x] R3 — Сессии вкладок: `RepoSessionRegistry` + `QStackedWidget` по
   сессиям, per-session busy-гард и пулы — независимость local/remote.
-- [ ] R4 — Базовые мутации remote (commit/checkout/ветки/discard/ignore/
+- [x] R4 — Базовые мутации remote (commit/checkout/ветки/discard/ignore/
   сохранение файлов), диспетчер local/remote в `GitCommand`.
 - [ ] R5 — Merge/Rebase/Cherry-pick/Revert/Squash/Drop и полный workflow
   конфликтов на remote.
@@ -902,6 +902,25 @@ LeftPanel получил ту же drag-and-drop + context-menu функцион
 По итогам прогонов по слоям и повторных проверок прошли 3726 тестов
 из 3728. На Windows пропущены две проверки для POSIX. Команды SSH
 исполнялись на временных репозиториях через локальную POSIX-оболочку.
+
+**R3 завершён 24 декабря 2026 года.** Проверен локальный коммит во время
+чтения по SSH. Вкладки сохраняют свои графы, черновики и историю Undo/Redo.
+При перезапуске загружается активная вкладка, остальные открываются при
+первом выборе. Проверены закрытие и повторное открытие до ответа, защита
+записи и завершение клонирования в фоне. По итогам прогонов по слоям
+и повторных проверок прошли 3814 тестов из 3816, два требуют POSIX.
+[Галерея R3](../../!researches/gitkraken/analysis/after/ssh-sessions/index.html)
+и [контракты сессий](REMOTE_REPOSITORIES_PLAN.md).
+
+**R4 завершён 24 декабря 2026 года.** В SSH-вкладке доступны команды
+индекса и отдельных строк, коммит, checkout, ветки, reset, редактор,
+сброс и удаление файлов, игнорирование и прекращение отслеживания.
+Проверены отдельная очередь записи, Undo/Redo и защита от внешних изменений.
+По результатам прогонов по слоям и повторных проверок прошли 3907 тестов
+из 3909. Два теста требуют POSIX. Серверные команды выполнялись локально
+в оболочке Git for Windows.
+[Галерея R4](../../!researches/gitkraken/analysis/after/ssh-actions/index.html)
+и [результаты проверки](REMOTE_REPOSITORIES_PLAN.md#12-проверка-r4-на-windows).
 
 ## План F: возможности по итогам сравнения Git-клиентов (2026-11-22)
 

@@ -67,13 +67,15 @@ def test_close_worktree_tab_returns_to_original_repository(
         qtbot.wait(20)  # Allow the newly selected panel to finish layout.
         with qtbot.waitSignal(vm.open_worktree_requested):
             qtbot.mouseClick(window._right_panel._open_worktree_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: not vm.is_busy())
-        assert Path(vm.repository_manager().path) == Path(linked_worktree.path)
+        linked_vm = window.main_view_model()
+        assert linked_vm is not vm
+        qtbot.waitUntil(lambda: not linked_vm.is_busy())
+        assert Path(linked_vm.repository_manager().path) == Path(linked_worktree.path)
         tabs = window._repo_bar._tab_bar
         assert tabs.count() == 2
         if reordered:
             tabs.moveTab(1, 0)
-            assert Path(vm.repository_manager().path) == Path(linked_worktree.path)
+            assert Path(linked_vm.repository_manager().path) == Path(linked_worktree.path)
         button = tabs.tabButton(0 if reordered else 1, QTabBar.ButtonPosition.RightSide)
 
         qtbot.mouseClick(button, Qt.MouseButton.LeftButton, pos=button.rect().center())
@@ -81,6 +83,7 @@ def test_close_worktree_tab_returns_to_original_repository(
 
         assert window.repo_tabs_view_model().tabs == [Path(committed_repo.path).as_posix()]
         assert Path(vm.repository_manager().path) == Path(committed_repo.path)
+        assert window.main_view_model() is vm
         assert tabs.count() == 1
         assert edited_file.read_text() == "linked edit\n"
         assert str(committed_repo.repo.head.target) == original_head

@@ -574,7 +574,8 @@ def test_no_pipe_from_horizontal_into_stash_below(qtbot) -> None:
     image.fill(0)
     painter = QPainter(image)
     try:
-        widget._draw_cells(painter, widget._cfg.header_height)
+        # Include the stash bars: the edge layer now stops at the circle.
+        widget._draw_graph_column(painter, widget._cfg.header_height, *widget.divider_positions())
     finally:
         painter.end()
 
@@ -582,9 +583,10 @@ def test_no_pipe_from_horizontal_into_stash_below(qtbot) -> None:
     x = int(widget._lane_x(1, cfg.node_radius * 2 + 8))
     above_y = int(widget._row_y(0) + cfg.row_height / 2)
     stash_y = int(widget._row_y(1) + cfg.row_height / 2)
-    # Both endpoints are painted; only the vertical gap must stay empty.
+    # Both endpoints are painted, with no line above or inside the stash.
     assert image.pixelColor(x, above_y).alpha() > 0
     assert image.pixelColor(x, stash_y).alpha() > 0
+    assert image.pixelColor(x, stash_y - 7).alpha() == 0
     probe_start = above_y + cfg.node_radius + 4
     probe_end = stash_y - cfg.node_radius - 4
     assert probe_start < probe_end

@@ -45,12 +45,8 @@ from src.core.operations import (
     add_remote,
     add_to_gitignore,
     apply_pull,
-    checkout_branch,
-    checkout_commit,
     cherry_pick,
-    commit_changes,
     complete_revert,
-    create_branch,
     create_tag,
     delete_branch,
     delete_tag,
@@ -71,7 +67,6 @@ from src.core.operations import (
     push,
     rebase_branch,
     remove_remote,
-    rename_branch,
     reset,
     restore_index_entry,
     restore_pull,
@@ -92,6 +87,8 @@ from src.core.operations import (
     unstage_diff_line,
 )
 from src.core.pull_strategy import is_pull_rebase
+from src.core.remote import ref_operations as remote_refs
+from src.core.remote.repository import RemoteRepositoryManager
 from src.core.remote_targets import RemoteTargets, remote_targets
 from src.core.repository import RepositoryManager
 from src.core.reviewed_stash import SavedWip, StashReview, save_reviewed_wip, undo_reviewed_wip
@@ -129,7 +126,7 @@ class RepairFileStatusCommand(GitCommand):
 
     is_noop = True
 
-    def __init__(self, repo: RepositoryManager, paths: list[str]) -> None:
+    def __init__(self, repo: RepositoryManager | RemoteRepositoryManager, paths: list[str]) -> None:
         self._repo = repo
         self._paths = list(paths)
 
@@ -138,7 +135,8 @@ class RepairFileStatusCommand(GitCommand):
         return "Repair File Status"
 
     def execute(self) -> None:
-        repair_file_status(self._repo, self._paths)
+        repair = self.operations.repair_file_status if self.is_remote else repair_file_status
+        repair(self._repo, self._paths)
 
     def undo(self) -> None:
         pass
@@ -417,16 +415,16 @@ class CommandProcessor(QObject):
 # in the undo stack, so the user can reconcile manually and retry.
 
 
-def _current_head_oid(repo: RepositoryManager) -> str | None:
+_RefRepository = RepositoryManager | RemoteRepositoryManager
+
+
+def _current_head_oid(repo: _RefRepository) -> str | None:
     """Return the resolved HEAD OID hex, or ``None`` when HEAD is unborn."""
-    r = repo.repo
-    if r.head_is_unborn:
-        return None
-    return str(r.head.target)
+    return repo.head_info()[0]
 
 
 def _ensure_head_at(
-    repo: RepositoryManager,
+    repo: _RefRepository,
     expected: str | None,
     action: str,
     expected_ref: str | None = None,
@@ -438,12 +436,13 @@ def _ensure_head_at(
     """
     if expected is None:
         return
-    if expected_ref is not None and repo.repo.head.name != expected_ref:
+    current, branch = repo.head_info()
+    current_ref = f"refs/heads/{branch}" if branch and branch != "HEAD" else "HEAD"
+    if expected_ref is not None and current_ref != expected_ref:
         raise GitError(
             f"Cannot {action}: HEAD is on a different branch "
-            f"(expected {expected_ref}, now {repo.repo.head.name}).",
+            f"(expected {expected_ref}, now {current_ref}).",
         )
-    current = _current_head_oid(repo)
     if current == expected:
         return
     cur = current[:7] if current else "unborn"
@@ -470,9 +469,12 @@ _UNSAFE_UNDO_STATUS_FLAGS = (
 
 
 def _ensure_no_uncommitted_changes(
-    repo: RepositoryManager, action: str, target: str | None = None,
+    repo: _RefRepository, action: str, target: str | None = None,
 ) -> None:
     """Refuse a destructive ``action`` while the index/worktree is dirty."""
+    if isinstance(repo, RemoteRepositoryManager):
+        remote_refs.ensure_safe_tree_update(repo, target, action)
+        return
     if target is not None:
         ensure_safe_tree_update(repo, target, action)
         return
@@ -506,7 +508,7 @@ class CommitCommand(GitCommand):
 
     def __init__(
         self,
-        repo: RepositoryManager,
+        repo: _RefRepository,
         message: str,
         author: pygit2.Signature | None = None,
         committer: pygit2.Signature | None = None,
@@ -517,14 +519,22 @@ class CommitCommand(GitCommand):
         self._author = author
         self._committer = committer
         self._previous_head: str | None = None
+        self._committed: str | None = None
+        self._branch: str | None = None
         self.hooks = hooks
         self.hook_result: CommitResult | None = None
 
     def execute(self) -> None:
         if not self._message or not self._message.strip():
-            from src.core.exceptions import GitError
-
             raise GitError("Commit message must not be empty.")
+        if self.is_remote:
+            if self.hooks:
+                raise GitError("Local commit hooks cannot run on an SSH checkout.")
+            if self._committed and self._previous_head:
+                remote_refs.restore_commit(
+                    self._repo, self._previous_head, self._committed, self._branch, undo=False,
+                )
+                return
         if self.hooks:
             if self.hook_result:
                 restore_commit(self._repo, self.hook_result, undo=False)
@@ -536,15 +546,16 @@ class CommitCommand(GitCommand):
             self._previous_head = result.previous_sha
             self.is_noop = self._previous_head is None
             return
-        self._previous_head, _ = self._repo.head_info()
+        self._previous_head, self._branch = self._repo.head_info()
         self.is_noop = self._previous_head is None
-        commit_changes(
+        result = self.operations.commit_changes(
             self._repo,
             self._message,
             author=self._author,
             committer=self._committer,
             stage_all=False,
         )
+        self._committed = result.sha
 
     def undo(self) -> None:
         if self._previous_head is None:
@@ -552,7 +563,11 @@ class CommitCommand(GitCommand):
             # cannot ``reset --soft`` past the unborn point, so undo
             # is a no-op — the user has to clean up manually.
             return
-        if self.hook_result:
+        if self.is_remote:
+            remote_refs.restore_commit(
+                self._repo, self._previous_head, self._committed, self._branch, undo=True,
+            )
+        elif self.hook_result:
             restore_commit(self._repo, self.hook_result, undo=True)
         else:
             reset(self._repo, self._previous_head, mode="soft")
@@ -568,58 +583,63 @@ class CommitCommand(GitCommand):
         return f"commit{suffix}"
 
 
-class StageDiffLineCommand(GitCommand):
-    """Stage one diff row and restore the previous index blob on undo."""
+class _IndexLineCommand(GitCommand):
+    """Keep local line semantics and replay exact remote blobs on undo/redo."""
+
+    _stage: bool
 
     def __init__(
         self,
-        repo: RepositoryManager,
+        repo: RepositoryManager | RemoteRepositoryManager,
         path: str,
         line: ParsedDiffLine,
+        *,
+        expected_patch: str | None = None,
     ) -> None:
         self._repo = repo
         self._path = path
         self._line = line
+        self._expected_patch = expected_patch
+        self._change = None
         self._previous_entry: tuple[str, int] | None = None
         self._captured = False
 
     def execute(self) -> None:
+        if self.is_remote:
+            if self._change:
+                self._change.restore(self._repo, undo=False)
+                return
+            ops = self.operations
+            apply_line = ops.stage_diff_line if self._stage else ops.unstage_diff_line
+            self._change = apply_line(
+                self._repo, self._path, self._line, expected_patch=self._expected_patch,
+            )
+            self._expected_patch = None
+            return
         if not self._captured:
             self._previous_entry = snapshot_index_entry(self._repo, self._path)
             self._captured = True
-        stage_diff_line(self._repo, self._path, self._line)
+        apply_line = stage_diff_line if self._stage else unstage_diff_line
+        apply_line(self._repo, self._path, self._line)
 
     def undo(self) -> None:
-        restore_index_entry(self._repo, self._path, self._previous_entry)
+        if self.is_remote:
+            if self._change:
+                self._change.restore(self._repo, undo=True)
+        else:
+            restore_index_entry(self._repo, self._path, self._previous_entry)
+
+
+class StageDiffLineCommand(_IndexLineCommand):
+    _stage = True
 
     @property
     def name(self) -> str:
         return f"stage line in {self._path}"
 
 
-class UnstageDiffLineCommand(GitCommand):
-    """Unstage one diff row and restore the previous index blob on undo."""
-
-    def __init__(
-        self,
-        repo: RepositoryManager,
-        path: str,
-        line: ParsedDiffLine,
-    ) -> None:
-        self._repo = repo
-        self._path = path
-        self._line = line
-        self._previous_entry: tuple[str, int] | None = None
-        self._captured = False
-
-    def execute(self) -> None:
-        if not self._captured:
-            self._previous_entry = snapshot_index_entry(self._repo, self._path)
-            self._captured = True
-        unstage_diff_line(self._repo, self._path, self._line)
-
-    def undo(self) -> None:
-        restore_index_entry(self._repo, self._path, self._previous_entry)
+class UnstageDiffLineCommand(_IndexLineCommand):
+    _stage = False
 
     @property
     def name(self) -> str:
@@ -629,7 +649,21 @@ class UnstageDiffLineCommand(GitCommand):
 # ----- branches ---------------------------------------------------------
 
 
-class CheckoutCommand(GitCommand):
+class _CheckoutCommand(GitCommand):
+    """Keep both branch identities and tips for guarded SSH Undo and Redo."""
+
+    _before: tuple[str, str] | None = None
+    _after: tuple[str, str] | None = None
+
+    def _restore_remote(self, *, undo: bool) -> bool:
+        if not self.is_remote or not self._before or not self._after:
+            return False
+        source, target = (self._after, self._before) if undo else (self._before, self._after)
+        remote_refs.restore_checkout(self._repo, source, target)
+        return True
+
+
+class CheckoutCommand(_CheckoutCommand):
     """Switch ``HEAD`` to ``target_branch``; undo by switching back.
 
     The previous branch shorthand is captured on :meth:`execute` and
@@ -638,14 +672,21 @@ class CheckoutCommand(GitCommand):
     no-op — there is nothing meaningful to return to.
     """
 
-    def __init__(self, repo: RepositoryManager, target_branch: str) -> None:
+    def __init__(self, repo: _RefRepository, target_branch: str) -> None:
         self._repo = repo
         self._target_branch = target_branch
         self._previous_branch: str | None = None
+        self._target_sha = remote_refs.branch_tip(repo, target_branch) if self.is_remote else None
 
     def execute(self) -> None:
-        previous = self._previous_branch_for_undo()
-        result = checkout_branch(self._repo, self._target_branch)
+        if self._restore_remote(undo=False):
+            return
+        previous = self._repo.head_info()
+        if self.is_remote and remote_refs.branch_tip(
+            self._repo, self._target_branch,
+        ) != self._target_sha:
+            raise GitError("The branch changed. Review it before checking out.")
+        result = self.operations.checkout_branch(self._repo, self._target_branch)
         if result is not None:
             dirty = result.get("dirty_files", [])
             n = len(dirty)
@@ -657,29 +698,24 @@ class CheckoutCommand(GitCommand):
                 f"working tree has {n} uncommitted change(s) "
                 f"({preview}{suffix}).",
             )
-        self._previous_branch = previous
+        if self.is_remote:
+            self._before, self._after = previous, (self._target_sha, self._target_branch)
+        self._previous_branch = previous[1]
         self.is_noop = self._previous_branch is None
 
     def undo(self) -> None:
-        if self._previous_branch is None:
+        if self._previous_branch is None or self._restore_remote(undo=True):
             return
-        checkout_branch(self._repo, self._previous_branch, strategy=pygit2.GIT_CHECKOUT_FORCE)
+        self.operations.checkout_branch(
+            self._repo, self._previous_branch, strategy=pygit2.GIT_CHECKOUT_FORCE,
+        )
 
     @property
     def name(self) -> str:
         return f"checkout {self._target_branch}"
 
-    def _previous_branch_for_undo(self) -> str | None:
-        """Snapshot the current branch *before* switching.
 
-        ``HEAD.shorthand`` is safe to read as long as HEAD is not
-        unborn; an unborn HEAD returns ``None`` so :meth:`undo` becomes
-        a no-op.
-        """
-        return self._repo.head_info()[1]
-
-
-class CheckoutCommitCommand(GitCommand):
+class CheckoutCommitCommand(_CheckoutCommand):
     """Switch ``HEAD`` to a specific commit (detached HEAD); undo by switching back.
 
     On :meth:`execute` the repository enters a detached-HEAD state
@@ -693,7 +729,7 @@ class CheckoutCommitCommand(GitCommand):
     is used (always true for the initial execute; undo uses FORCE).
     """
 
-    def __init__(self, repo: RepositoryManager, sha: str) -> None:
+    def __init__(self, repo: _RefRepository, sha: str) -> None:
         self._repo = repo
         self._sha = sha
         self._previous_head: str | None = None
@@ -702,6 +738,8 @@ class CheckoutCommitCommand(GitCommand):
     def execute(self) -> None:
         from src.core.exceptions import DirtyWorkTreeError, GitError
 
+        if self._restore_remote(undo=False):
+            return
         try:
             self._previous_head, self._previous_branch = self._repo.head_info()
         except Exception as exc:
@@ -709,7 +747,8 @@ class CheckoutCommitCommand(GitCommand):
                 f"Failed to save pre-checkout HEAD state: {exc}",
             ) from exc
         try:
-            result = checkout_commit(self._repo, self._sha)
+            sha = self._repo.get_commit(self._sha).sha if self.is_remote else self._sha
+            result = self.operations.checkout_commit(self._repo, sha)
         except GitError:
             raise
         except Exception as exc:
@@ -726,19 +765,26 @@ class CheckoutCommitCommand(GitCommand):
                 f"({preview}{suffix}).",
             )
 
+        if self.is_remote:
+            self._before = (self._previous_head, self._previous_branch)
+            self._after = (sha, "HEAD")
+            self.is_noop = self._previous_head is None
+
     def undo(self) -> None:
-        if self._previous_head is None:
+        if self._previous_head is None or self._restore_remote(undo=True):
             return
         if self._previous_branch is not None:
             try:
-                checkout_branch(
+                self.operations.checkout_branch(
                     self._repo, self._previous_branch,
                     strategy=pygit2.GIT_CHECKOUT_FORCE,
                 )
                 return
             except Exception:
                 pass
-        checkout_commit(self._repo, self._previous_head, strategy=pygit2.GIT_CHECKOUT_FORCE)
+        self.operations.checkout_commit(
+            self._repo, self._previous_head, strategy=pygit2.GIT_CHECKOUT_FORCE,
+        )
 
     @property
     def name(self) -> str:
@@ -751,7 +797,7 @@ class CreateBranchCommand(GitCommand):
 
     def __init__(
         self,
-        repo: RepositoryManager,
+        repo: _RefRepository,
         name: str,
         target_sha: str | None = None,
     ) -> None:
@@ -764,10 +810,11 @@ class CreateBranchCommand(GitCommand):
         return self._repo.get_commit(self._target_sha or "HEAD").sha
 
     def _create_at(self, target: str) -> None:
-        create_branch(self._repo, self._name, target)
+        self.operations.create_branch(self._repo, self._name, target)
 
     def _delete_at(self, expected_sha: str) -> None:
-        delete_branch(self._repo, self._name, force=True, expected_sha=expected_sha)
+        delete = self.operations.delete_branch if self.is_remote else delete_branch
+        delete(self._repo, self._name, force=True, expected_sha=expected_sha)
 
     def execute(self) -> None:
         target = self._created_sha or self._resolve_target()
@@ -777,7 +824,8 @@ class CreateBranchCommand(GitCommand):
     def undo(self) -> None:
         if self._created_sha is None:
             return
-        if local_branch_settings(self._repo, self._name):
+        settings = remote_refs.local_branch_settings if self.is_remote else local_branch_settings
+        if settings(self._repo, self._name):
             raise GitError(f"Branch {self._name!r} has local settings. Review before deleting.")
         self._delete_at(self._created_sha)
 
@@ -790,20 +838,27 @@ class DeleteBranchCommand(GitCommand):
     """Undo restores both the original tip and the local branch configuration."""
 
     def __init__(
-        self, repo: RepositoryManager, name: str, force: bool = False,
+        self, repo: _RefRepository, name: str, force: bool = False,
         *, expected_sha: str | None = None,
     ) -> None:
         self._repo = repo
         self._name = name
         self._force = force
         self._target_sha = expected_sha
+        if self.is_remote and expected_sha is None:
+            self._target_sha = remote_refs.branch_tip(repo, name)
         self._settings: BranchSettings | None = None
 
+    def _read_settings(self) -> BranchSettings:
+        settings = remote_refs.local_branch_settings if self.is_remote else local_branch_settings
+        return settings(self._repo, self._name)
+
     def execute(self) -> None:
-        settings = local_branch_settings(self._repo, self._name)
+        settings = self._read_settings()
         if self._settings is not None and settings != self._settings:
             raise GitError(f"Branch {self._name!r} settings changed. Review before deleting.")
-        self._target_sha = delete_branch(
+        delete = self.operations.delete_branch if self.is_remote else delete_branch
+        self._target_sha = delete(
             self._repo, self._name, force=self._force, expected_sha=self._target_sha,
         )
         self._settings = settings
@@ -811,10 +866,11 @@ class DeleteBranchCommand(GitCommand):
     def undo(self) -> None:
         if self._settings is None or self._target_sha is None:
             return
-        if local_branch_settings(self._repo, self._name):
+        if self._read_settings():
             raise GitError(f"Branch settings for {self._name!r} already exist. Review before Undo.")
-        create_branch(self._repo, self._name, self._target_sha)
-        restore_branch_settings(self._repo, self._name, self._settings)
+        self.operations.create_branch(self._repo, self._name, self._target_sha)
+        restore = remote_refs.restore_branch_settings if self.is_remote else restore_branch_settings
+        restore(self._repo, self._name, self._settings)
 
     @property
     def name(self) -> str:
@@ -866,7 +922,7 @@ class RenameBranchCommand(GitCommand):
 
     def __init__(
         self,
-        repo: RepositoryManager,
+        repo: _RefRepository,
         old_name: str,
         new_name: str,
         force: bool = False,
@@ -875,12 +931,33 @@ class RenameBranchCommand(GitCommand):
         self._old_name = old_name
         self._new_name = new_name
         self._force = force
+        self._renamed_sha: str | None = None
+        self._replaced_sha: str | None = None
+        if self.is_remote:
+            self._renamed_sha = remote_refs.branch_tip(repo, old_name)
+            self._replaced_sha = remote_refs.branch_tip(repo, new_name)
 
     def execute(self) -> None:
-        rename_branch(self._repo, self._old_name, self._new_name, force=self._force)
+        if self.is_remote:
+            current = remote_refs.branch_tip(self._repo, self._old_name)
+            replaced = remote_refs.branch_tip(self._repo, self._new_name)
+            if (current, replaced) != (self._renamed_sha, self._replaced_sha):
+                raise GitError("A branch changed. Review it before renaming.")
+        self.operations.rename_branch(self._repo, self._old_name, self._new_name, force=self._force)
 
     def undo(self) -> None:
-        rename_branch(self._repo, self._new_name, self._old_name, force=False)
+        if self.is_remote and (
+            not self._renamed_sha
+            or remote_refs.branch_tip(self._repo, self._new_name) != self._renamed_sha
+        ):
+            raise GitError("The renamed branch changed. Review it before Undo.")
+        self.operations.rename_branch(self._repo, self._new_name, self._old_name, force=False)
+        if self._replaced_sha:
+            if self._repo.defer_refresh:
+                # The rename can itself move symbolic HEAD. The subsequent
+                # branch creation must validate against the new checkout.
+                self._repo.refresh()
+            self.operations.create_branch(self._repo, self._new_name, self._replaced_sha)
 
     @property
     def name(self) -> str:
@@ -2057,12 +2134,13 @@ class DiscardFileCommand(GitCommand):
     def __init__(
         self, repo: RepositoryManager, path: str | list[str] | tuple[str, ...], *,
         max_backup_bytes: int | None = None, expected_head: str | None = None,
-        scope: DiscardScope | None = None,
+        scope: DiscardScope | None = None, reviewed=None,
     ) -> None:
         self._repo = repo
         self._paths = (path,) if isinstance(path, str) else tuple(dict.fromkeys(path))
         self._expected_head = expected_head
         self._scope = scope
+        self._reviewed = reviewed
         self._snapshot = None
         if max_backup_bytes is None:
             from src.utils.config import default_config_path, load_config
@@ -2076,10 +2154,13 @@ class DiscardFileCommand(GitCommand):
         if self._snapshot is not None:
             self._snapshot.apply(self._repo, undo=False)
             return
-        self._snapshot = discard_file(
+        discard = self.operations.discard_file if self.is_remote else discard_file
+        self._snapshot = discard(
             self._repo, self._paths, max_backup_bytes=self._max_backup_bytes,
             expected_head=self._expected_head, scope=self._scope,
+            **({"reviewed": self._reviewed} if self.is_remote else {}),
         )
+        self._reviewed = None
         self.is_noop = self._snapshot is None
 
     def undo(self) -> None:
@@ -2154,13 +2235,16 @@ class StopTrackingCommand(GitCommand):
         self._snapshot: TrackingSnapshot | None = None
 
     def execute(self) -> None:
-        snapshot = self._snapshot or snapshot_tracking(self._repo, self._paths)
-        set_tracking(self._repo, snapshot, tracked=False)
+        capture = self.operations.snapshot_tracking if self.is_remote else snapshot_tracking
+        apply = self.operations.set_tracking if self.is_remote else set_tracking
+        snapshot = self._snapshot or capture(self._repo, self._paths)
+        apply(self._repo, snapshot, tracked=False)
         self._snapshot = snapshot
 
     def undo(self) -> None:
         if self._snapshot is not None:
-            set_tracking(self._repo, self._snapshot, tracked=True)
+            apply = self.operations.set_tracking if self.is_remote else set_tracking
+            apply(self._repo, self._snapshot, tracked=True)
 
     @property
     def name(self) -> str:
@@ -2179,11 +2263,23 @@ class IgnoreCommand(GitCommand):
     def __init__(self, repo: RepositoryManager, pattern: str) -> None:
         self._repo = repo
         self._pattern = pattern
+        self._snapshot = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            if self._snapshot is not None:
+                self._snapshot.apply(self._repo, undo=False)
+            else:
+                self._snapshot = self.operations.add_to_gitignore(self._repo, self._pattern)
+                self.is_noop = self._snapshot is None
+            return
         add_to_gitignore(self._repo, self._pattern)
 
     def undo(self) -> None:
+        if self.is_remote:
+            if self._snapshot is not None:
+                self._snapshot.apply(self._repo, undo=True)
+            return
         from src.core.repository import unwrap
 
         with unwrap(self._repo) as r:
@@ -2211,22 +2307,26 @@ class IgnoreCommand(GitCommand):
 class DiscardChangesCommand(GitCommand):
     """Discard all uncommitted changes (index + workdir) in the working tree.
 
-    The working tree is hard-reset to ``HEAD``.  Undo is a no-op since
-    the changes are discarded without a backup.
+    A local hard reset has no undo. SSH keeps a bounded backup of tracked
+    files, including their original index versions.
     """
 
-    # ``DiscardChangesCommand`` is destructive and irreversible: the
-    # working tree is hard-reset with no backup of the prior content.
-    # Marking it as ``is_noop`` keeps it out of the undo stack so the
-    # toolbar Undo button does not silently "succeed" on a no-op.
     # Legacy API only. WIP actions use a confirmed, bounded group of
     # paths via DiscardFileCommand, including "Discard All Tracked".
     is_noop = True
 
-    def __init__(self, repo: RepositoryManager) -> None:
+    def __init__(self, repo: RepositoryManager | RemoteRepositoryManager) -> None:
         self._repo = repo
+        self._snapshot = None
 
     def execute(self) -> None:
+        if self.is_remote:
+            if self._snapshot is not None:
+                self._snapshot.apply(self._repo, undo=False)
+            else:
+                self._snapshot = self.operations.discard_changes(self._repo)
+                self.is_noop = self._snapshot is None
+            return
         from src.core.repository import unwrap
 
         with unwrap(self._repo) as r:
@@ -2235,7 +2335,8 @@ class DiscardChangesCommand(GitCommand):
         discard_changes(self._repo)
 
     def undo(self) -> None:
-        pass
+        if self.is_remote and self._snapshot is not None:
+            self._snapshot.apply(self._repo, undo=True)
 
     @property
     def name(self) -> str:

@@ -1180,10 +1180,19 @@ class DiffViewWidget(QWidget):
 
     def show_revision_patch(self, text: str, full_document: str | None = None) -> None:
         """A read-only revision diff can consist entirely of rename/mode/binary headers."""
+        self._show_patch(text, full_document, None)
+
+    def show_worktree_patch(self, text: str, mode: DiffLineActionMode) -> None:
+        """A single patch with line controls, without selection or full-document actions."""
+        self._show_patch(text, None, mode)
+
+    def _show_patch(
+        self, text: str, full_document: str | None, mode: DiffLineActionMode | None,
+    ) -> None:
         previous = self._changes_only_text
-        self._revision = True
+        self._revision = mode is None
         self._revision_full = full_document is not None
-        self._line_mode = None
+        self._line_mode = mode
         self._selection_mode = None
         self._selection_reason = ""
         self._toolbar.hide()

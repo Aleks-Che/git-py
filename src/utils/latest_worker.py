@@ -27,6 +27,11 @@ class LatestWorker(QObject):
     def busy(self) -> bool:
         return self._busy
 
+    @property
+    def has_workers(self) -> bool:
+        """Invalidated reads can outlive the visible busy indicator."""
+        return bool(self._workers)
+
     def invalidate(self) -> None:
         """Discard queued work and ignore late results without waiting for a thread."""
         self._revision += 1

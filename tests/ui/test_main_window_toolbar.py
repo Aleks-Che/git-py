@@ -123,7 +123,7 @@ def test_clone_action_is_wired(qtbot) -> None:
     qtbot.addWidget(window)
     # Replace ``_open_clone_dialog`` with a sentinel to verify it's called.
     calls: list[bool] = []
-    window._open_clone_dialog = lambda: calls.append(True)  # type: ignore[method-assign]  # noqa: SLF001
+    window.active_page._open_clone_dialog = lambda: calls.append(True)
     # Trigger the menu action (does the same thing as clicking the menu).
     window._action_clone.trigger()  # noqa: SLF001
     assert calls
@@ -135,7 +135,7 @@ def test_init_action_is_wired(qtbot) -> None:
     window = MainWindow()
     qtbot.addWidget(window)
     calls: list[bool] = []
-    window._open_init_dialog = lambda: calls.append(True)  # type: ignore[method-assign]  # noqa: SLF001
+    window.active_page._open_init_dialog = lambda: calls.append(True)
     window._action_init.trigger()  # noqa: SLF001
     assert calls
 
@@ -147,6 +147,6 @@ def test_manage_remotes_action_is_wired(qtbot, committed_repo: RepositoryManager
     window.show()
     window.set_repository(committed_repo)
     calls: list[bool] = []
-    window._open_remote_manage_dialog = lambda: calls.append(True)  # type: ignore[method-assign]  # noqa: SLF001
+    window.active_page._open_remote_manage_dialog = lambda: calls.append(True)
     window._action_manage_remotes.trigger()  # noqa: SLF001
     assert calls

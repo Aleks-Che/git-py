@@ -45,22 +45,25 @@ def test_graph_click_and_button_open_sibling_tab_and_preserve_original(
         assert right._open_worktree_button.isEnabled()
         with qtbot.waitSignal(vm.open_worktree_requested):
             qtbot.mouseClick(right._open_worktree_button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda: not vm.is_busy())
-        assert Path(vm.repository_manager().path) == Path(linked_worktree.path)
+        sibling = window.main_view_model()
+        assert sibling is not vm
+        qtbot.waitUntil(lambda: not sibling.is_busy())
+        assert Path(sibling.repository_manager().path) == Path(linked_worktree.path)
         assert window.repo_tabs_view_model().count == 2
         assert Path(window.repo_tabs_view_model().tabs[0]) == Path(committed_repo.path)
-        assert vm.commit_panel_view_model().unstaged_paths() == ["hello.txt"]
-        assert any(row["sha"] == "WIP" for row in graph._rows)
-        assert vm.graph_view_model().other_worktrees() == []
+        assert sibling.commit_panel_view_model().unstaged_paths() == ["hello.txt"]
+        assert any(row["sha"] == "WIP" for row in window._graph_table._rows)
+        assert sibling.graph_view_model().other_worktrees() == []
         # Return to the original tab; the same worktree is activated, not duplicated.
         window.repo_tabs_view_model().set_active_tab(0)
+        assert window.main_view_model() is vm and window._graph_table is graph
         qtbot.waitUntil(lambda: not vm.is_busy())
         entry = vm.graph_view_model().other_worktrees()[0]
         menu = graph._build_node_menu(entry.node_id, "wip")
         menu.actions()[0].trigger()
-        qtbot.waitUntil(lambda: not vm.is_busy())
+        qtbot.waitUntil(lambda: window.main_view_model() is sibling)
         assert window.repo_tabs_view_model().count == 2
-        assert Path(vm.repository_manager().path) == Path(linked_worktree.path)
+        assert vm.repository_manager() is committed_repo
     finally:
         window.close()
         qtbot.waitUntil(lambda: vm._worktree_refresh_worker is None)

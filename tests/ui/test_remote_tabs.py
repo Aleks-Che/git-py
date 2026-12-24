@@ -2,7 +2,7 @@
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QTabBar
+from PySide6.QtWidgets import QStyle, QStyleOptionTab, QTabBar
 from src.core.remote.target import SshTarget
 from src.ui.widgets.repo_bar_widget import RepoBarWidget, globe_icon
 from src.utils.theme import DARK_THEME, LIGHT_THEME, apply_theme, current_theme
@@ -149,6 +149,83 @@ def test_clone_spinner_follows_source_and_falls_back_to_plus(qtbot, tmp_path):
     assert not bar._spin_timer.isActive()
 
 
+def test_busy_sessions_follow_keys_during_selection_drag_and_independent_finish(qtbot, tmp_path):
+    vm = RepoTabViewModel()
+    vm.add_tab(str(tmp_path))
+    vm.add_remote_tab(SshTarget(host="build"), "~/repo")
+    vm.add_remote_tab(SshTarget(host="test"), "~/repo")
+    local, build, test = vm.entries
+    bar = _show_bar(qtbot, vm)
+    tabs = bar._tab_bar
+    globe = _image(tabs.tabIcon(2))
+    bar.set_session_busy(local.key, True)
+    bar.set_session_busy(build.key, True)
+    first = [_image(tabs.tabIcon(i)) for i in range(3)]
+    assert first[1] != globe and first[2] == globe
+    assert "Working" in tabs.tabToolTip(0) and "Working" in tabs.tabToolTip(1)
+    assert not bar.session_busy(test.key) and bar.isEnabled()
+    qtbot.waitUntil(lambda: all(_image(tabs.tabIcon(i)) != first[i] for i in (0, 1)))
+    qtbot.mouseClick(tabs, Qt.MouseButton.LeftButton, pos=tabs.tabRect(0).center())
+    assert vm.active_tab == local
+    tabs.moveTab(1, 2)
+    assert vm.entries == (local, test, build)
+    assert _image(tabs.tabIcon(1)) == globe and _image(tabs.tabIcon(2)) != globe
+    qtbot.mouseClick(tabs, Qt.MouseButton.LeftButton, pos=tabs.tabRect(2).center())
+    assert vm.active_tab == build
+    bar.set_session_busy(local.key, False)
+    assert tabs.tabIcon(0).isNull()
+    assert bar.session_busy(build.key) and bar._spin_timer.isActive()
+    bar.set_session_busy(build.key, False)
+    assert _image(tabs.tabIcon(2)) == globe
+    assert "Working" not in tabs.tabToolTip(2)
+    assert not bar._spin_timer.isActive()
+
+
+def test_close_busy_session_drops_indicator_without_reusing_it(qtbot, tmp_path):
+    vm = RepoTabViewModel()
+    vm.add_remote_tab(SshTarget(host="build"), "~/repo")
+    vm.add_tab(str(tmp_path))
+    remote, local = vm.entries
+    bar = _show_bar(qtbot, vm)
+    tabs = bar._tab_bar
+    globe = _image(tabs.tabIcon(0))
+    bar.set_session_busy(remote.key, True)
+    qtbot.mouseClick(tabs.tabButton(0, QTabBar.ButtonPosition.RightSide), Qt.MouseButton.LeftButton)
+    assert vm.active_tab == local
+    assert not bar.session_busy(remote.key)
+    assert not bar._spin_timer.isActive() and bar._add_btn.icon().isNull()
+    # A late notification with no corresponding tab cannot revive the spinner.
+    bar.set_session_busy(remote.key, True)
+    assert not bar.session_busy(remote.key)
+    vm.add_remote_tab(remote.target, remote.path)
+    assert _image(tabs.tabIcon(1)) == globe
+    bar.set_session_busy(local.key, True)
+    bar.set_session_busy(remote.key, True)
+    vm.close_others(1)
+    assert bar.session_busy(remote.key) and not bar.session_busy(local.key)
+    assert _image(tabs.tabIcon(0)) != globe
+    vm.clear()
+    assert not bar._spin_timer.isActive() and bar._add_btn.icon().isNull()
+
+
+def test_plus_clone_spinner_and_session_spinner_are_independent(qtbot):
+    vm = RepoTabViewModel()
+    vm.add_remote_tab(SshTarget(host="dev"), "/repo")
+    bar = _show_bar(qtbot, vm)
+    key = vm.active_tab.key
+    bar.set_session_busy(key, True)
+    bar.set_clone_busy(True)
+    assert not bar._add_btn.icon().isNull()
+    bar.set_clone_busy(False)
+    assert bar.session_busy(key) and bar._spin_timer.isActive()
+    assert bar._add_btn.icon().isNull()
+    bar.set_clone_busy(True)
+    bar.set_session_busy(key, False)
+    assert bar._spin_timer.isActive() and not bar._add_btn.icon().isNull()
+    bar.set_clone_busy(False)
+    assert not bar._spin_timer.isActive()
+
+
 def test_locked_tabs_resist_late_selection_drag_and_close_actions(qtbot, tmp_path):
     vm = RepoTabViewModel()
     vm.add_tab(str(tmp_path))
@@ -171,3 +248,27 @@ def test_locked_tabs_resist_late_selection_drag_and_close_actions(qtbot, tmp_pat
     tabs.moveTab(1, 0)
     assert tabs.tabData(0) == vm.entries[0] == remote
     assert tabs.currentIndex() == vm.active_index == 0
+
+
+def test_dormant_ssh_tabs_wait_for_explicit_first_click_or_key(qtbot):
+    vm = RepoTabViewModel()
+    vm.add_remote_tab(SshTarget(host="build"), "~/repo")
+    vm.add_remote_tab(SshTarget(host="dev"), "~/repo")
+    vm.set_active_tab(-1)
+    changes = []
+    vm.active_tab_changed.connect(changes.append)
+    bar = _show_bar(qtbot, vm)
+    tabs = bar._tab_bar
+    assert tabs.currentIndex() == vm.active_index == -1
+    option = QStyleOptionTab()
+    tabs.initStyleOption(option, 0)
+    assert not option.state & QStyle.StateFlag.State_Selected
+    assert changes == []
+    qtbot.mouseClick(tabs, Qt.MouseButton.LeftButton, pos=tabs.tabRect(0).center())
+    assert changes == [0] and vm.active_tab == vm.entries[0]
+    vm.set_active_tab(-1)
+    tabs.moveTab(1, 0)
+    assert changes == [0, -1]
+    assert tabs.currentIndex() == vm.active_index == -1
+    qtbot.keyClick(tabs, Qt.Key.Key_Return)
+    assert changes == [0, -1, 0] and vm.active_tab == vm.entries[0]
