@@ -64,7 +64,7 @@ from src.core.pull_strategy import (
     restore_pull,
     resume_pull_rebase,
 )
-from src.core.repository import RepositoryManager, unwrap
+from src.core.repository import RepositoryManager, commit_diff, unwrap
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -1798,22 +1798,7 @@ def commit_file_diff_text(
     if isinstance(repo, RepositoryManager) and repo.cli:
         return repo.cli.commit_diff(sha, [f"-U{context_lines}"], [path]).decode("utf-8", "replace")
     with unwrap(repo) as r:
-        try:
-            obj = r.revparse_single(sha).peel(pygit2.Commit)
-        except (KeyError, pygit2.GitError, ValueError) as exc:
-            raise InvalidRefError(f"Unknown revision: {sha!r}") from exc
-        if obj.parent_ids:
-            try:
-                parent_tree = obj.parents[0].tree
-            except (KeyError, ValueError):
-                parent_tree = r.TreeBuilder().write()
-        else:
-            parent_tree = r.TreeBuilder().write()
-        try:
-            diff = r.diff(parent_tree, obj.tree, context_lines=context_lines)
-        except (pygit2.GitError, KeyError, ValueError) as exc:
-            raise GitError(f"Failed to diff {sha!r}: {exc}") from exc
-        return extract_file_patch(diff, path)
+        return extract_file_patch(commit_diff(r, sha, context_lines), path)
 
 
 def squash_commits(

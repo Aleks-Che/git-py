@@ -1,8 +1,11 @@
 """Use the SSH address form to open an existing repository, without running SSH."""
 
+from unittest.mock import Mock
+
 import pytest
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel
+from src.core.remote.ssh_config import read_ssh_config
 from src.core.remote.target import SshTarget
 from src.ui.dialogs.clone_dialog import CloneDialog
 from src.ui.dialogs.open_or_clone_dialog import OpenOrCloneDialog
@@ -51,7 +54,9 @@ def test_open_existing_repository_by_alias_on_enter(qtbot, config, path):
     assert not hasattr(dialog, "_remote_url_edit")
     assert dialog._use_config.isChecked() and dialog._server_combo.isVisible()
     assert "Include" in dialog._remote_notice.text()
-    assert any("read-only" in label.text() for label in dialog.findChildren(QLabel))
+    assert any(
+        "Changes are made on the server" in label.text() for label in dialog.findChildren(QLabel)
+    )
     dialog._server_combo.setCurrentIndex(1)
     assert "developer@example.org:2202" in dialog._server_combo.currentText()
     assert "private key" not in dialog._server_combo.toolTip()
@@ -63,6 +68,27 @@ def test_open_existing_repository_by_alias_on_enter(qtbot, config, path):
         path,
     ]
     assert dialog.result() == QDialog.DialogCode.Accepted
+
+
+def test_alias_list_is_read_once_per_open_dialog(qtbot, config, monkeypatch):
+    read_config = Mock(wraps=read_ssh_config)
+    monkeypatch.setattr("src.ui.dialogs.ssh_repository_dialog.read_ssh_config", read_config)
+    dialog, _ = _show(qtbot, config)
+    dialog._server_combo.setCurrentIndex(1)
+    dialog._use_config.click()
+    assert dialog._host_edit.isVisible()
+    config.write_text("Host updated\n User alex\n", encoding="utf-8")
+    dialog._use_config.click()
+    assert dialog._server_combo.isVisible() and dialog._server_combo.count() == 2
+    assert dialog._server_combo.currentData().host == "workstation"
+    read_config.assert_called_once_with(config)
+    dialog.reject()
+
+    reopened, _ = _show(qtbot, config)
+    assert read_config.call_count == 2
+    assert reopened._use_config.isChecked() and reopened._server_combo.count() == 1
+    assert reopened._server_combo.currentData() == SshTarget("updated", "alex", from_config=True)
+    assert not reopened._remote_notice.isVisible()
 
 
 @pytest.mark.parametrize("path", ["/", "~/"])

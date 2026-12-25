@@ -19,6 +19,8 @@ from src.core.remote.ref_operations import (
     _move_head,
     _oid,
     branch_tip,
+    check_ref_locks,
+    check_tree_index,
     checkout_branch,
     ensure_no_collisions,
     ensure_safe_tree_update,
@@ -69,6 +71,8 @@ def _start(repo: RemoteRepositoryManager, *, branch: bool = False) -> tuple[str,
     if branch and name == "HEAD":
         raise GitError("HEAD is detached. Check out a local branch first.")
     ensure_safe_tree_update(repo, None, "start this operation")
+    check_tree_index(repo, require_clean=True)
+    check_ref_locks(repo, head)
     return head, name
 
 

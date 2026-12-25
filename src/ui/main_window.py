@@ -21,18 +21,19 @@ from src.core.remote.target import SshTarget
 from src.core.repository import RepositoryManager
 from src.ui.dialogs.open_or_clone_dialog import OpenOrCloneDialog
 from src.ui.dialogs.open_remote_dialog import OpenRemoteDialog
-from src.ui.widgets.repo_bar_widget import RepoBarWidget
+from src.ui.widgets.repo_bar_widget import RepoBarWidget, globe_icon
 from src.ui.widgets.repository_page import RepositoryPageWidget
 from src.ui.widgets.terminal_widget import TerminalWidget
 from src.utils.config import (
     GRAPH_CONFIGS_KEY,
     load_config,
+    load_ssh_graph_dividers,
     load_window_size,
     normalize_config,
     save_config,
     save_graph_column_widths,
 )
-from src.utils.theme import apply_theme, current_theme, theme_from_config
+from src.utils.theme import apply_theme, current_theme, theme_from_config, watch_theme
 from src.viewmodels.main_viewmodel import MainViewModel
 from src.viewmodels.repo_session import RepoSession, RepoSessionRegistry
 from src.viewmodels.repo_tabs_viewmodel import RepoTab, RepoTabViewModel
@@ -46,6 +47,7 @@ class MainWindow(QMainWindow):
     def __init__(self, config_path: Path | str | None = None) -> None:
         super().__init__()
         self.setWindowTitle("git-py")
+        self._local_icon = self.windowIcon()
         self._closed = False
         self._config_path = Path(config_path) if config_path is not None else None
         self._config = load_config(self._config_path) if self._config_path else normalize_config({})
@@ -74,6 +76,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self._workspace)
         self._current = self._new_page("")
         self._current.activate()
+        watch_theme(self._update_window_title)
         app = QApplication.instance()
         app.applicationStateChanged.connect(self._on_app_state_changed)
         app.screenAdded.connect(self._on_screen_changed)
@@ -114,6 +117,8 @@ class MainWindow(QMainWindow):
         self._workspace.addWidget(page)
         session.busy_changed.connect(self._session_busy)
         vm = session.vm
+        vm.remote.apply_remote_settings(self._config)
+        vm.remote.connection_changed.connect(self._connection_changed)
         vm.remote_cloned.connect(self._remote_cloned)
         vm.local_cloned.connect(self._open_local_result)
         vm.open_worktree_requested.connect(self._open_local_result)
@@ -153,6 +158,26 @@ class MainWindow(QMainWindow):
         empty = self._sessions.get("")
         if empty and empty is not self.active_page.session and empty.can_close:
             self._retire(empty)
+
+    def _connection_changed(self) -> None:
+        remote = self.sender()
+        if self._closed or not remote.tab:
+            return
+        self._repo_bar.set_session_offline(remote.tab.key, remote.offline)
+        if remote is self.main_view_model().remote:
+            self._update_window_title()
+
+    def _update_window_title(self) -> None:
+        if self._closed:
+            return
+        tab = self.active_page.tab
+        if tab and tab.target:
+            offline = self.main_view_model().remote.offline
+            self.setWindowIcon(globe_icon(offline=offline))
+            self.setWindowTitle(f"{tab.label} — git-py" + (" · Offline" if offline else ""))
+        else:
+            self.setWindowIcon(self._local_icon)
+            self.setWindowTitle("git-py")
 
     def _open_local_result(self, path: str) -> None:
         self._repo_tabs_vm.add_tab(path, activate=self.sender() is self.main_view_model())
@@ -198,10 +223,27 @@ class MainWindow(QMainWindow):
         self._repo_bar.add_requested.connect(self._on_add_repository)
         self._repo_bar.show_folder_requested.connect(self._show_folder)
         self._repo_bar.copy_path_requested.connect(self._copy_path)
+        self._repo_bar.reconnect_requested.connect(self._reconnect)
         self._repo_tabs_vm.active_tab_changed.connect(self._on_tab_changed)
         self._repo_tabs_vm.tabs_changed.connect(self._tabs_changed)
         self._repo_tabs_vm.entries_changed.connect(self._entries_changed)
         self._repo_tabs_vm.set_close_guard(self._can_close_tab)
+
+    def _reconnect(self, key: str) -> None:
+        """A context action may target a dormant tab. Leave the current page alone."""
+        tabs = self._repo_tabs_vm
+        if self._closed or tabs.locked:
+            return
+        tab = next((entry for entry in tabs.entries if entry.key == key and entry.target), None)
+        if tab is None:
+            return
+        session = self._sessions.get(key)
+        if session is None:
+            page = self._new_page(key)
+            self._repo_bar.bind_branches(tab, page.session.vm.remote.branches)
+            page.bind(tab, None, deferred=True)
+        elif not session.busy:
+            session.vm.remote.refresh()
 
     def _copy_path(self, path: str) -> None:
         self.active_page._on_copy_repo_path(path)
@@ -267,6 +309,7 @@ class MainWindow(QMainWindow):
             self._repo_bar.bind_branches(tab, branches)
             page.bind(tab, manager, deferred=deferred)
         page.activate()
+        self._update_window_title()
         self._retire_empty_page()
 
     def _failed_open(self, message: str) -> None:
@@ -331,6 +374,11 @@ class MainWindow(QMainWindow):
         session.drained.connect(page.menu.deleteLater)
         session.drained.connect(page.deleteLater)
         self._sessions.close(session.key)
+
+    def _apply_remote_settings(self, settings: dict) -> None:
+        self._config.update(settings)
+        for session in self._sessions.sessions:
+            session.vm.remote.apply_remote_settings(settings)
 
     def _apply_interface_settings(self, interface: dict) -> None:
         if "repo_tab_layout" in interface:
@@ -424,6 +472,18 @@ class MainWindow(QMainWindow):
             self._repo_tabs_vm.save_to_config(config)
             for page in self._pages.values():
                 page._remember_graph_layout()
+            # Retain dormant tabs without connecting. Forget locations closed by the user.
+            ssh_layouts = {}
+            for tab in self._repo_tabs_vm.entries:
+                if tab.target:
+                    positions = (load_ssh_graph_dividers(self._graph_layout_updates, tab.key)
+                                 or load_ssh_graph_dividers(config, tab.key))
+                    if positions:
+                        ssh_layouts[tab.key] = positions
+            if ssh_layouts:
+                config["ssh_graph_dividers"] = ssh_layouts
+            else:
+                config.pop("ssh_graph_dividers", None)
             for path, widths in self._graph_layout_updates.get(GRAPH_CONFIGS_KEY, {}).items():
                 save_graph_column_widths(config, path, widths)
             try:

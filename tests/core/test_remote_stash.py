@@ -7,6 +7,7 @@ import pytest
 from src.core.exceptions import DirtyWorkTreeError, GitError, MergeConflictError, StashSaveError
 from src.core.remote import stash
 from src.core.remote.repository import RemoteRepositoryManager
+from src.core.remote.stash_history import change_stash
 from src.core.remote.target import SshTarget
 from src.core.remote.transport import CompletedRemoteCommand, LocalTransport, SshTransport
 
@@ -18,6 +19,35 @@ def _server(root, shell=False):
     with RemoteRepositoryManager(transport) as manager:
         manager.open()
         yield manager
+
+
+@pytest.mark.parametrize(("flag", "shell"), [
+    ("--assume-unchanged", True), ("--assume-unchanged", False), ("--skip-worktree", False),
+])
+def test_stash_all_cannot_erase_hidden_edits(interactive_history, ssh_shell, flag, shell):
+    root, git = interactive_history
+    git("update-index", flag, "one")
+    (root / "one").write_bytes(b"private")
+    (root / "extra").write_bytes(b"visible")
+    before = git("ls-files", "-v", "-s")
+    with _server(root.name if shell else root, shell) as repo:
+        assert set(repo.get_raw_status()) == {"extra"}
+        with pytest.raises(DirtyWorkTreeError, match="skip-worktree"):
+            change_stash(repo, "push")
+    assert (root / "one").read_bytes() == b"private"
+    assert (root / "extra").read_bytes() == b"visible"
+    assert git("ls-files", "-v", "-s") == before and not git("stash", "list")
+    assert bool(ssh_shell) == shell
+
+
+def test_stash_all_checks_existing_ref_lock_before_saving(interactive_history):
+    root, git = interactive_history
+    (root / "one").write_bytes(b"important")
+    (root / ".git/HEAD.lock").write_bytes(b"other writer")
+    with _server(root) as repo, pytest.raises(GitError, match="locked"):
+        stash.stash_push(repo)
+    assert (root / "one").read_bytes() == b"important"
+    assert not git("stash", "list")
 
 
 @pytest.mark.parametrize("interactive_history", ["sha1", "sha256"], indirect=True)

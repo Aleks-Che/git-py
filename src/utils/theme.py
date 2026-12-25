@@ -432,7 +432,8 @@ QToolBar[gitGroup="true"] {{
     border: none;
     spacing: 1px;
 }}
-QToolBar[gitGroup="true"] QToolButton {{
+QToolBar[gitGroup="true"] QToolButton,
+QToolButton[sshCommand="true"] {{
     padding: 1px;
     font-size: 12px;
     font-weight: bold;
@@ -441,7 +442,10 @@ QToolBar[gitGroup="true"] QToolButton {{
 QToolButton[gitAction="fetch"]:enabled,
 QToolButton[gitAction="pull"]:enabled {{ color: {link}; }}
 QToolButton[gitAction="push"]:enabled {{ color: {success}; }}
-QToolBar#stash-toolbar QToolButton:enabled {{ color: {stash_text}; }}
+QToolButton[sshCommand="true"]:enabled:hover {{ background-color: {bg_hover}; }}
+QToolButton[sshCommand="true"]:enabled:focus {{ border-color: {border_focus}; }}
+QToolBar#stash-toolbar QToolButton:enabled,
+QToolButton[gitAction="stash_push"]:enabled {{ color: {stash_text}; }}
 QToolBar[gitGroup="true"] QToolButton:enabled:focus {{ border-color: {border_focus}; }}
 QFrame#git-group-divider {{ background: {border}; border: none; }}
 QLabel[gitCount] {{
@@ -707,6 +711,7 @@ QTableWidget {{
     outline: 0;
 }}
 
+QTreeWidget#sshReferences::item {{ padding: 3px 1px; }}
 QTreeWidget#commandList::item,
 QListView#amendFiles::item,
 QListView#revisionFiles::item {{

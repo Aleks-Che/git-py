@@ -112,6 +112,10 @@ class NetworkError(RemoteTransportError):
     """Network-level failure during push/pull/fetch/clone (DNS, TLS, timeout, ...)."""
 
 
+class SshConnectionError(NetworkError):
+    """OpenSSH could not reach or lost the server hosting the worktree."""
+
+
 class GitNotInstalledError(GitError):
     """An operation shell out to the ``git`` CLI but it is not in PATH."""
 
@@ -127,5 +131,6 @@ __all__ = [
     "RebaseConflictError",
     "RemoteTransportError",
     "RepositoryNotFoundError",
+    "SshConnectionError",
     "StashSaveError",
 ]

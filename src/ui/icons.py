@@ -17,7 +17,8 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QStyle
 
 from src.utils.theme import current_theme
 
@@ -213,6 +214,40 @@ def toolbar_icon(name: str, *, color: str | None = None) -> QIcon:
         icon.addPixmap(_render(draw, active), QIcon.Mode.Active, QIcon.State.Off)
         _CACHE[key] = icon
     return icon
+
+
+def chevron_icon(style: QStyle, expanded: bool) -> QIcon:
+    """Return a chevron icon tinted with the theme's text color.
+
+    The standard pixmap (SP_ArrowRight / SP_ArrowDown) is drawn in
+    the platform's icon color, which on Windows stays near-black
+    even when a dark QSS is applied. We walk the source's alpha
+    channel and replace every non-transparent pixel with the
+    theme's text color, so the chevron reads like the row label
+    next to it. A direct pixel walk is more reliable than a
+    ``QPainter`` composition pass on the offscreen Qt platform
+    used by the test suite.
+    """
+    standard = (
+        QStyle.StandardPixmap.SP_ArrowDown
+        if expanded
+        else QStyle.StandardPixmap.SP_ArrowRight
+    )
+    source = style.standardPixmap(standard)
+    if source.isNull():
+        return QIcon(source)
+
+    image = source.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    text_color = QColor(current_theme().text)
+    r, g, b = text_color.red(), text_color.green(), text_color.blue()
+
+    for y in range(image.height()):
+        for x in range(image.width()):
+            alpha = (image.pixel(x, y) >> 24) & 0xFF
+            if alpha:
+                image.setPixel(x, y, (alpha << 24) | (r << 16) | (g << 8) | b)
+
+    return QIcon(QPixmap.fromImage(image))
 
 
 def icon_names() -> list[str]:

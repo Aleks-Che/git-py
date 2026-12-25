@@ -22,6 +22,19 @@ from src.core.models import (
 from src.core.operations import stash_push
 from src.core.repository import RepositoryManager
 
+
+@pytest.fixture
+def empty_reader(tmp_git_repo, repo_reader):
+    with repo_reader(tmp_git_repo) as reader:
+        yield reader
+
+
+@pytest.fixture
+def committed_reader(committed_repo, repo_reader):
+    with repo_reader(committed_repo.path) as reader:
+        yield reader
+
+
 # ----- lifecycle -----------------------------------------------------------
 
 
@@ -137,14 +150,13 @@ def test_close_drops_handle_without_touching_disk(tmp_git_repo: Path) -> None:
 # ----- properties ---------------------------------------------------------
 
 
-def test_head_commit_raises_when_unborn(tmp_git_repo: Path) -> None:
-    mgr = RepositoryManager(str(tmp_git_repo))
+def test_head_commit_raises_when_unborn(empty_reader) -> None:
     with pytest.raises(GitError, match="unborn"):
-        _ = mgr.head_commit
+        _ = empty_reader.head_commit
 
 
-def test_head_commit_returns_commit_info(committed_repo: RepositoryManager) -> None:
-    info = committed_repo.head_commit
+def test_head_commit_returns_commit_info(committed_reader) -> None:
+    info = committed_reader.head_commit
     assert isinstance(info, CommitInfo)
     assert info.message.strip() == "greet the world"
     assert len(info.sha) == 40
@@ -154,9 +166,9 @@ def test_head_commit_returns_commit_info(committed_repo: RepositoryManager) -> N
 
 
 def test_branches_includes_head_and_remote_only_when_present(
-    committed_repo: RepositoryManager,
+    committed_reader,
 ) -> None:
-    branches = committed_repo.branches
+    branches = committed_reader.branches
     assert len(branches) == 1
     assert branches[0] == BranchInfo(
         name="main",
@@ -249,28 +261,29 @@ def test_repository_tags_returns_git_error_for_missing_ref(
         _ = committed_repo.tags
 
 
-def test_stash_list_is_empty_by_default(committed_repo: RepositoryManager) -> None:
-    assert committed_repo.stash_list == []
+def test_stash_list_is_empty_by_default(committed_reader) -> None:
+    assert committed_reader.stash_list == []
 
 
 # ----- queries -------------------------------------------------------------
 
 
-def test_get_status_reports_untracked_file(tmp_git_repo: Path) -> None:
-    mgr = RepositoryManager(str(tmp_git_repo))
+def test_get_status_reports_untracked_file(tmp_git_repo: Path, repo_reader) -> None:
     (tmp_git_repo / "scratch.txt").write_text("x\n")
-    changes = mgr.get_status()
+    with repo_reader(tmp_git_repo) as mgr:
+        changes = mgr.get_status()
     assert changes == [FileChange(path="scratch.txt", status=FileStatus.UNTRACKED)]
 
 
-def test_get_status_prioritises_index_over_worktree(tmp_git_repo: Path) -> None:
+def test_get_status_prioritises_index_over_worktree(tmp_git_repo: Path, repo_reader) -> None:
     mgr = RepositoryManager(str(tmp_git_repo))
     (tmp_git_repo / "f.txt").write_text("a\n")
     mgr.repo.index.add("f.txt")
     mgr.repo.index.write()
     (tmp_git_repo / "f.txt").write_text("a modified\n")  # also dirty in worktree
 
-    changes = {c.path: c.status for c in mgr.get_status()}
+    with repo_reader(tmp_git_repo) as reader:
+        changes = {c.path: c.status for c in reader.get_status()}
     assert changes["f.txt"] == FileStatus.NEW  # staged-new wins over wt-modified
 
 
@@ -281,28 +294,26 @@ def test_get_status_marks_conflicts(committed_repo: RepositoryManager) -> None:
     assert RepositoryManager._map_status(pygit2.GIT_STATUS_IGNORED) == FileStatus.IGNORED  # noqa: SLF001
 
 
-def test_get_history_walks_newest_first(committed_repo: RepositoryManager) -> None:
-    history = committed_repo.get_history()
+def test_get_history_walks_newest_first(committed_reader) -> None:
+    history = committed_reader.get_history()
     assert [c.message.strip() for c in history] == ["greet the world", "init: hello"]
 
 
-def test_get_history_respects_max_count(committed_repo: RepositoryManager) -> None:
-    assert len(committed_repo.get_history(max_count=1)) == 1
+def test_get_history_respects_max_count(committed_reader) -> None:
+    assert len(committed_reader.get_history(max_count=1)) == 1
 
 
-def test_get_history_on_empty_repo_returns_empty_list(tmp_git_repo: Path) -> None:
-    mgr = RepositoryManager(str(tmp_git_repo))
-    assert mgr.get_history() == []
+def test_get_history_on_empty_repo_returns_empty_list(empty_reader) -> None:
+    assert empty_reader.get_history() == []
 
 
-def test_get_history_unknown_branch_raises(committed_repo: RepositoryManager) -> None:
+def test_get_history_unknown_branch_raises(committed_reader) -> None:
     with pytest.raises(InvalidRefError):
-        committed_repo.get_history(branch="does-not-exist")
+        committed_reader.get_history(branch="does-not-exist")
 
 
-def test_get_all_history_returns_empty_for_unborn_head(tmp_git_repo: Path) -> None:
-    mgr = RepositoryManager(str(tmp_git_repo))
-    assert mgr.get_all_history() == []
+def test_get_all_history_returns_empty_for_unborn_head(empty_reader) -> None:
+    assert empty_reader.get_all_history() == []
 
 
 def test_get_all_history_includes_commits_only_reachable_via_tags(
@@ -339,8 +350,8 @@ def test_get_all_history_merges_branches(
     assert all(history[i].author_time >= history[i + 1].author_time for i in range(n - 1))
 
 
-def test_get_all_history_respects_max_count(committed_repo: RepositoryManager) -> None:
-    assert len(committed_repo.get_all_history(max_count=1)) == 1
+def test_get_all_history_respects_max_count(committed_reader) -> None:
+    assert len(committed_reader.get_all_history(max_count=1)) == 1
 
 
 def test_get_all_history_deduplicates_across_tips(
@@ -357,7 +368,7 @@ def test_get_all_history_deduplicates_across_tips(
 
 
 def test_get_all_history_keeps_topological_order_under_duplicate_timestamps(
-    tmp_git_repo: Path,
+    tmp_git_repo: Path, repo_reader,
 ) -> None:
     """Regression: with ``GIT_SORT_TIME`` only a parent commit could
     appear **after** its child when they shared a timestamp, which
@@ -389,8 +400,8 @@ def test_get_all_history_keeps_topological_order_under_duplicate_timestamps(
         "child", tree_oid, [parent_oid],
     )
 
-    mgr = RepositoryManager(str(tmp_git_repo))
-    history = mgr.get_all_history()
+    with repo_reader(tmp_git_repo) as mgr:
+        history = mgr.get_all_history()
     shas = [c.sha for c in history]
     assert shas == [str(child_oid), str(parent_oid)], (
         f"Topological order broken under duplicate/inverted timestamps: {shas}"
@@ -399,7 +410,7 @@ def test_get_all_history_keeps_topological_order_under_duplicate_timestamps(
 
 
 def test_get_all_history_merges_parallel_branches_in_topological_order(
-    tmp_git_repo: Path,
+    tmp_git_repo: Path, repo_reader,
 ) -> None:
     """Two parallel branches off a common root must interleave
     correctly: root, then either branch tip, then the other. The
@@ -426,8 +437,8 @@ def test_get_all_history_merges_parallel_branches_in_topological_order(
         tree_oid, [root_oid],
     )
 
-    mgr = RepositoryManager(str(tmp_git_repo))
-    history = mgr.get_all_history()
+    with repo_reader(tmp_git_repo) as mgr:
+        history = mgr.get_all_history()
     shas = [c.sha for c in history]
 
     # Root must come last (it is the oldest topologically).
@@ -437,21 +448,21 @@ def test_get_all_history_merges_parallel_branches_in_topological_order(
     assert shas.index(str(feat_oid)) < shas.index(str(root_oid))
 
 
-def test_get_commit_resolves_short_sha(committed_repo: RepositoryManager) -> None:
-    full = committed_repo.head_commit.sha
+def test_get_commit_resolves_short_sha(committed_reader) -> None:
+    full = committed_reader.head_commit.sha
     short = full[:7]
-    info = committed_repo.get_commit(short)
+    info = committed_reader.get_commit(short)
     assert info.sha == full
 
 
-def test_get_commit_resolves_branch_name(committed_repo: RepositoryManager) -> None:
-    info = committed_repo.get_commit("main")
-    assert info.sha == committed_repo.head_commit.sha
+def test_get_commit_resolves_branch_name(committed_reader) -> None:
+    info = committed_reader.get_commit("main")
+    assert info.sha == committed_reader.head_commit.sha
 
 
-def test_get_commit_unknown_revision_raises(committed_repo: RepositoryManager) -> None:
+def test_get_commit_unknown_revision_raises(committed_reader) -> None:
     with pytest.raises(InvalidRefError):
-        committed_repo.get_commit("0" * 40)
+        committed_reader.get_commit("0" * 40)
 
 
 # ----- accessors -----------------------------------------------------------
@@ -485,10 +496,10 @@ def test_get_stash_diff_text_returns_unified_diff(
 
 
 def test_get_stash_diff_text_handles_unknown_sha(
-    committed_repo: RepositoryManager,
+    committed_reader,
 ) -> None:
     with pytest.raises(InvalidRefError):
-        committed_repo.get_stash_diff_text("deadbeef" * 5)
+        committed_reader.get_stash_diff_text("deadbeef" * 5)
 
 
 def test_get_commit_file_diff_text_returns_patch_for_path(
@@ -520,20 +531,20 @@ def test_get_commit_file_diff_text_returns_patch_for_path(
 
 
 def test_get_commit_file_diff_text_returns_empty_for_untouched_path(
-    committed_repo: RepositoryManager,
+    committed_reader,
 ) -> None:
     """A path the commit did not touch yields an empty string."""
-    head_sha = committed_repo.head_commit.sha
-    assert committed_repo.get_commit_file_diff_text(
+    head_sha = committed_reader.head_commit.sha
+    assert committed_reader.get_commit_file_diff_text(
         head_sha, "does_not_exist.txt",
     ) == ""
 
 
 def test_get_commit_file_diff_text_handles_unknown_sha(
-    committed_repo: RepositoryManager,
+    committed_reader,
 ) -> None:
     with pytest.raises(InvalidRefError):
-        committed_repo.get_commit_file_diff_text("deadbeef" * 5, "hello.txt")
+        committed_reader.get_commit_file_diff_text("deadbeef" * 5, "hello.txt")
 
 
 # ----- clone: SSH fallback (update10) ---------------------------------------

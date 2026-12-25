@@ -14,7 +14,7 @@ Right-click on a local tab opens a context menu with five actions:
 
 The two "close" actions are greyed out when they would not change
 state (only one tab, or clicked tab is already rightmost). SSH tabs
-only offer the three close actions.
+offer Reconnect and Copy SSH path in place of the local path actions.
 """
 from __future__ import annotations
 
@@ -68,21 +68,26 @@ from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.repo_tabs_viewmodel import RepoTab, RepoTabViewModel
 
 
-def globe_icon() -> QIcon:
+def globe_icon(*, offline: bool = False) -> QIcon:
     """Return the themed globe at tab and clone-result sizes (16 and 40 px)."""
-    icon = QIcon(_globe_pixmap(16))
-    icon.addPixmap(_globe_pixmap(40))
+    icon = QIcon(_globe_pixmap(16, offline=offline))
+    icon.addPixmap(_globe_pixmap(40, offline=offline))
     return icon
 
 
-def _globe_pixmap(size: int, angle: int | None = None) -> QPixmap:
+def _globe_pixmap(size: int, angle: int | None = None, *, offline: bool = False) -> QPixmap:
     pixmap = QPixmap(size * 2, size * 2)
     pixmap.setDevicePixelRatio(2)
     pixmap.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.scale(size / 16, size / 16)
-    painter.setPen(QPen(QColor(current_theme().stash_text), 1.25))
+    theme = current_theme()
+    color = QColor(theme.stash_text)
+    if offline:
+        gray = QColor(theme.text_dim).lightness()
+        color = QColor(gray, gray, gray)
+    painter.setPen(QPen(color, 1.25))
     if angle is not None:
         painter.drawArc(QRectF(1, 1, 14, 14), angle * 16, 250 * 16)
         painter.translate(2.4, 2.4)
@@ -90,6 +95,14 @@ def _globe_pixmap(size: int, angle: int | None = None) -> QPixmap:
     painter.drawEllipse(QRectF(1.5, 1.5, 13, 13))
     painter.drawEllipse(QRectF(5.2, 1.5, 5.6, 13))
     painter.drawLine(2, 8, 14, 8)
+    if offline:
+        # Clear a gap around the slash so it stands out on any tab background.
+        painter.save()
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        painter.setPen(QPen(color, 3.5))
+        painter.drawLine(2, 2, 14, 14)
+        painter.restore()
+        painter.drawLine(2, 2, 14, 14)
     painter.end()
     return pixmap
 
@@ -177,6 +190,7 @@ class RepoTabLabelWidget(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.motion = motion
         self.icon = QIcon()
+        self.offline = False
         self.branch = branch
         self._name = (PurePosixPath(tab.path).name or tab.path) if tab.target else tab.label
         self._host = f" · {tab.target.host}" if tab.target else ""
@@ -216,7 +230,8 @@ class RepoTabLabelWidget(QWidget):
     def _draw_icon(self, painter: QPainter, theme: Theme, highlight: float) -> None:
         painter.save()
         if self.stacked:
-            painter.setBrush(QColor(theme.stash_hover if self._host else theme.bg_info))
+            tile = theme.stash_hover if self._host else theme.bg_info
+            painter.setBrush(QColor(theme.bg_elevated if self.offline else tile))
             painter.setPen(Qt.PenStyle.NoPen)
             painter.drawRoundedRect(QRectF(8, 5, 28, 28), 6, 6)
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -251,7 +266,7 @@ class RepoTabLabelWidget(QWidget):
         painter.drawText(self._name_rect, align, name)
         painter.setFont(self._detail_font)
         if self._host:
-            painter.setPen(QColor(theme.stash_text))
+            painter.setPen(QColor(theme.text_dim if self.offline else theme.stash_text))
             host = painter.fontMetrics().elidedText(self._host, elide, self._host_rect.width())
             painter.drawText(self._host_rect, align, host)
         if self.branch:
@@ -475,7 +490,8 @@ class RepoBarWidget(QWidget):
 
     add_requested = Signal()
     show_folder_requested = Signal(str)   # repo root path
-    copy_path_requested = Signal(str)     # repo root path
+    copy_path_requested = Signal(str)     # local path or SSH address with path
+    reconnect_requested = Signal(str)     # SSH session key
 
     def __init__(self, view_model: RepoTabViewModel, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -535,6 +551,7 @@ class RepoBarWidget(QWidget):
         layout.addWidget(self._more_btn)
 
         self._busy_sessions: set[str] = set()
+        self._offline_sessions: set[str] = set()
         self._clone_sources: set[str | None] = set()
         self._angle = 0
         self._spin_timer = QTimer(self)
@@ -587,9 +604,7 @@ class RepoBarWidget(QWidget):
             label.icon = self._tab_bar.tabIcon(index)
             self._tab_bar.setTabButton(index, QTabBar.ButtonPosition.LeftSide, label)
             label.setVisible(self._tab_bar.isTabVisible(index))
-            name = f"{tab.label} · {branch}" if branch else tab.label
-            self._tab_bar.setAccessibleTabName(index, name)
-            self._tab_bar.setTabToolTip(index, self._tooltip(tab, tab.key in self._clone_sources))
+            self._update_tab_description(index, tab, label)
         if changed and not self._updating_tab_bar:
             self._fit_tabs()
 
@@ -641,6 +656,19 @@ class RepoBarWidget(QWidget):
     def session_busy(self, key: str) -> bool:
         return key in self._busy_sessions
 
+    def set_session_offline(self, key: str, offline: bool) -> None:
+        """Keep the disconnected marker until a refresh succeeds or the tab closes."""
+        if offline == self.session_offline(key):
+            return
+        if offline:
+            self._offline_sessions.add(key)
+        else:
+            self._offline_sessions.discard(key)
+        self._refresh_icons()
+
+    def session_offline(self, key: str) -> bool:
+        return key in self._offline_sessions
+
     def set_clone_busy(self, busy: bool, source_key: str | None = None) -> None:
         """Animate a clone source or +. False alone clears only clone indicators."""
         if busy:
@@ -665,18 +693,17 @@ class RepoBarWidget(QWidget):
         if not animate:
             # A closed session never migrates to + or a newly opened tab.
             self._busy_sessions.intersection_update(tab.key for tab in tabs)
+            self._offline_sessions.intersection_update(tab.key for tab in tabs if tab.target)
             if self._busy_sessions or self._clone_sources:
                 if not self._spin_timer.isActive():
                     self._spin_timer.start()
             else:
                 self._spin_timer.stop()
         pending = self._clone_sources.copy()
-        globe = remote_spinner = local_spinner = None
+        globe = disconnected = remote_spinner = local_spinner = None
         for index, tab in enumerate(tabs):
             key = tab.key
             cloning = key in pending
-            if not animate:
-                self._tab_bar.setTabToolTip(index, self._tooltip(tab, cloning))
             if cloning or self.session_busy(key):
                 pending.discard(key)
                 if tab.target:
@@ -689,6 +716,10 @@ class RepoBarWidget(QWidget):
                     if local_spinner is None:
                         local_spinner = spinner_icon(self._angle)
                     self._tab_bar.setTabIcon(index, local_spinner)
+            elif not animate and self.session_offline(key):
+                if disconnected is None:
+                    disconnected = globe_icon(offline=True)
+                self._tab_bar.setTabIcon(index, disconnected)
             elif not animate:
                 if tab.target and globe is None:
                     globe = globe_icon()
@@ -697,6 +728,8 @@ class RepoBarWidget(QWidget):
                 continue
             label = self._tab_bar.tabButton(index, QTabBar.ButtonPosition.LeftSide)
             label.icon = self._tab_bar.tabIcon(index)
+            if not animate:
+                self._update_tab_description(index, tab, label)
             label.update()
         if pending or not animate:
             self._add_btn.setIcon(spinner_icon(self._angle) if pending else QIcon())
@@ -705,20 +738,32 @@ class RepoBarWidget(QWidget):
             self._add_btn.setToolTip("Cloning repository…" if pending else "Add repository")
             self._more_btn.setIcon(_chevron_icon())
 
-    def _tooltip(self, tab: RepoTab, cloning: bool) -> str:
+    def _update_tab_description(
+        self, index: int, tab: RepoTab, label: RepoTabLabelWidget,
+    ) -> None:
+        label.offline = self.session_offline(tab.key)
+        name = f"{tab.label} · {label.branch}" if label.branch else tab.label
         tooltip = tab.path
         if tab.target:
             kind = "SSH config" if tab.target.from_config else "SSH"
             tooltip = f"{kind} · {tab.label}"
-        branches = self._branches.get(tab.key)
-        if branches and (branch := branches.current_branch_name()):
-            tooltip += f" · {branch}"
-        if cloning:
+        if label.branch:
+            tooltip += f" · {label.branch}"
+        if tab.key in self._clone_sources:
             tooltip += " · Cloning repository…"
+        elif label.offline:
+            status = "Reconnecting…" if self.session_busy(tab.key) else "Offline"
+            name += f" · {status}"
+            tooltip += f" · {status}"
+            if not self.session_busy(tab.key):
+                tooltip += " · Right-click to reconnect"
         elif self.session_busy(tab.key):
             tooltip += " · Working…"
         # POSIX repository names can include tags that Qt would render as HTML.
-        return f"<qt>{escape(tooltip)}</qt>" if "<" in tooltip else tooltip
+        if "<" in tooltip:
+            tooltip = f"<qt>{escape(tooltip)}</qt>"
+        self._tab_bar.setAccessibleTabName(index, name)
+        self._tab_bar.setTabToolTip(index, tooltip)
 
     # ----- event filter -------------------------------------------------
 
@@ -858,8 +903,8 @@ class RepoBarWidget(QWidget):
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         for index, tab in enumerate(self._vm.entries):
             label = self._tab_bar.tabButton(index, QTabBar.ButtonPosition.LeftSide)
-            title = tab.label if tab.target else tab.path
-            if label.branch:
+            title = self._tab_bar.accessibleTabName(index) if tab.target else tab.path
+            if not tab.target and label.branch:
                 title += f" · {label.branch}"
             action = menu.addAction(title.replace("&", "&&"))
             action.setCheckable(True)
@@ -919,7 +964,7 @@ class RepoBarWidget(QWidget):
         * **Close other tabs** — only enabled when ``tab_count > 1``.
         * **Close tabs to the right** — only enabled when ``index``
           is not already the rightmost tab (``index < tab_count - 1``).
-        * Folder and copy actions only apply to local paths.
+        * Reconnect is only available for idle SSH sessions.
 
         Resolve the clicked entry at trigger time: a background clone can
         finish while the menu's event loop is still running.
@@ -934,17 +979,43 @@ class RepoBarWidget(QWidget):
 
         actions: list[QAction] = []
 
-        if isinstance(path, str) and tab.kind == "local":
+        if tab.target:
+            def can_reconnect() -> bool:
+                return (not self._vm.locked and current_index() >= 0
+                        and not self.session_busy(tab.key) and tab.key not in self._clone_sources)
+
+            def reconnect() -> None:
+                if can_reconnect():
+                    self.reconnect_requested.emit(tab.key)
+
+            def copy_path() -> None:
+                if current_index() >= 0:
+                    self.copy_path_requested.emit(tab.label)
+
+            retry = QAction("Reconnect", self)
+            retry.setEnabled(can_reconnect())
+            retry.triggered.connect(reconnect)
+            actions.append(retry)
+
+            copy = QAction("Copy SSH path", self)
+            copy.triggered.connect(copy_path)
+            actions.append(copy)
+            actions.append(self._make_separator())
+        elif isinstance(path, str):
+            def show_folder() -> None:
+                if current_index() >= 0:
+                    self.show_folder_requested.emit(path)
+
+            def copy_local_path() -> None:
+                if current_index() >= 0:
+                    self.copy_path_requested.emit(path)
+
             show = QAction("Show repo folder", self)
-            show.triggered.connect(
-                lambda checked=False, p=path: self.show_folder_requested.emit(p),
-            )
+            show.triggered.connect(show_folder)
             actions.append(show)
 
             copy = QAction("Copy repo path", self)
-            copy.triggered.connect(
-                lambda checked=False, p=path: self.copy_path_requested.emit(p),
-            )
+            copy.triggered.connect(copy_local_path)
             actions.append(copy)
 
             actions.append(self._make_separator())

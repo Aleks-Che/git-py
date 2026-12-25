@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 
 import pytest
+from src.core.exceptions import NetworkError, SshConnectionError
 from src.core.remote.repository import RemoteRepositoryManager
 from src.core.remote.target import SshTarget
 from src.core.remote.transport import LocalTransport
@@ -123,9 +124,11 @@ def test_replaced_index_same_status_refuses_commit_and_undo(qtbot, session, comm
     assert committed_repo.repo[index[file.name].id].data == b"other writer\n"
 
 
-def test_failed_followup_read_preserves_history(qtbot, session, monkeypatch):
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_failed_followup_read_preserves_history(qtbot, session, monkeypatch, disconnect):
     main, file, errors = session
     vm = main.remote
+    vm.apply_remote_settings({"remote_auto_reconnect": True})
     file.write_bytes(b"new\n")
     original = RemoteRepositoryManager.refresh
     calls = []
@@ -133,6 +136,8 @@ def test_failed_followup_read_preserves_history(qtbot, session, monkeypatch):
     def refresh(repo):
         calls.append(True)
         if len(calls) == 2:
+            if disconnect:
+                raise SshConnectionError("SSH disconnected.")
             raise OSError("private details")
         original(repo)
 
@@ -141,12 +146,54 @@ def test_failed_followup_read_preserves_history(qtbot, session, monkeypatch):
     _wait(qtbot, main)
     assert errors and "Saved" in errors[0] and "private" not in errors[0]
     assert not vm.can_write and main.command_processor().can_undo
-    vm.refresh()
+    assert vm.offline == vm._reconnect_timer.isActive() == disconnect
+    if disconnect:
+        vm._reconnect_timer.start(1)
+        qtbot.waitUntil(lambda: not vm.offline)
+    else:
+        vm.refresh()
     _wait(qtbot, main)
     main.undo()
     _wait(qtbot, main)
     assert vm.can_write and main.command_processor().can_redo
     assert list(vm.groups) == ["Unstaged"]
+
+
+@pytest.mark.parametrize("disconnect", [True, False])
+def test_lost_reply_to_write_never_replays_command(qtbot, session, monkeypatch, disconnect):
+    main, file, errors = session
+    vm = main.remote
+    notices = []
+    vm.recovery_notice.connect(notices.append)
+    vm.apply_remote_settings({"remote_auto_reconnect": True})
+    file.write_bytes(b"server-side change\n")
+    original = StageFilesCommand.execute
+    writes = []
+
+    def lose_reply(command):
+        writes.append(command)
+        original(command)
+        if disconnect:
+            raise SshConnectionError("Connection lost.")
+        raise NetworkError("Git connection timed out.")
+
+    monkeypatch.setattr(StageFilesCommand, "execute", lose_reply)
+    vm.stage_file(file.name)
+    _wait(qtbot, main)
+    assert len(errors) == 1 and not vm.can_write
+    assert vm.offline == vm._reconnect_timer.isActive() == disconnect
+    if disconnect:
+        vm._reconnect_timer.start(1)
+        qtbot.waitUntil(lambda: not vm.offline)
+    else:
+        vm.refresh()
+    _wait(qtbot, main)
+    assert len(writes) == 1 and not main.command_processor().can_undo
+    assert vm.can_write and list(vm.groups) == ["Staged"]
+    if disconnect:
+        assert len(notices) == 1 and "may have completed" in notices[0]
+    else:
+        assert not notices
 
 
 def test_branch_reset_sequence_reopens_transport_for_history(qtbot, session):

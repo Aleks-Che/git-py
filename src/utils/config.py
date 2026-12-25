@@ -45,6 +45,11 @@ if TYPE_CHECKING:
 DEFAULT_WINDOW_WIDTH = 1280
 DEFAULT_WINDOW_HEIGHT = 800
 MAX_PUSH_TIMEOUT_SECONDS = 24 * 60 * 60
+MAX_REMOTE_TIMEOUT_SECONDS = 24 * 60 * 60
+REMOTE_SETTINGS_KEYS = (
+    "remote_call_timeout_s", "remote_op_timeout_s",
+    "remote_control_master", "remote_auto_reconnect",
+)
 DEFAULT_COMMIT_HOOK_TIMEOUT_SECONDS = 120
 MAX_COMMIT_HOOK_TIMEOUT_SECONDS = 3600
 COMMIT_HOOK_SETTINGS_KEYS = ("commit_hooks_trusted_paths", "commit_hook_timeout_seconds")
@@ -106,6 +111,7 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "remote_call_timeout_s": 30,
     "remote_op_timeout_s": 300,
     "remote_control_master": os.name == "posix",
+    "remote_auto_reconnect": False,
     # Local, explicit grants for individual working copies. Never portable.
     "commit_hooks_trusted_paths": [],
     "commit_hook_timeout_seconds": DEFAULT_COMMIT_HOOK_TIMEOUT_SECONDS,
@@ -185,8 +191,8 @@ _INT_RANGES = {
     "blame_max_lines": (1, _MAX_QT_INT),
     "graph_history_limit": (1, _MAX_QT_INT),
     "push_timeout_seconds": (1, MAX_PUSH_TIMEOUT_SECONDS),
-    "remote_call_timeout_s": (1, 86_400),
-    "remote_op_timeout_s": (1, 86_400),
+    "remote_call_timeout_s": (1, MAX_REMOTE_TIMEOUT_SECONDS),
+    "remote_op_timeout_s": (1, MAX_REMOTE_TIMEOUT_SECONDS),
     "commit_hook_timeout_seconds": (1, MAX_COMMIT_HOOK_TIMEOUT_SECONDS),
 }
 
@@ -750,6 +756,17 @@ def load_diff_view_mode(config: dict[str, Any]) -> str:
     return "changes_only"
 
 
+def load_ssh_graph_dividers(config: Mapping[str, Any], key: str) -> list[int] | None:
+    """Look up a session by its exact SSH key, never via local path normalization."""
+    layouts = config.get("ssh_graph_dividers")
+    values = layouts.get(key) if isinstance(layouts, dict) else None
+    if (isinstance(values, list) and len(values) == 2
+            and all(type(value) is int and 0 < value <= _MAX_QT_INT for value in values)
+            and values[0] >= 80 and values[0] + 60 <= values[1]):
+        return values.copy()
+    return None
+
+
 def load_graph_column_widths(
     config: dict[str, Any], repo_path: str | None,
 ) -> list[int] | None:
@@ -863,6 +880,8 @@ __all__ = [
     "GRAPH_CONFIGS_KEY",
     "MAX_COMMIT_HOOK_TIMEOUT_SECONDS",
     "MAX_PUSH_TIMEOUT_SECONDS",
+    "MAX_REMOTE_TIMEOUT_SECONDS",
+    "REMOTE_SETTINGS_KEYS",
     "SPLITTER_KEY_GRAPH",
     "SPLITTER_KEY_HORIZONTAL",
     "SPLITTER_KEY_RIGHT_VERTICAL",
@@ -879,6 +898,7 @@ __all__ = [
     "load_push_timeout",
     "load_repo_tabs",
     "load_splitter_sizes",
+    "load_ssh_graph_dividers",
     "normalize_config",
     "save_config",
     "save_graph_column_widths",

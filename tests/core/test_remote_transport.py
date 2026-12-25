@@ -19,6 +19,7 @@ from src.core.exceptions import (
     RebaseConflictError,
     RemoteTransportError,
     RepositoryNotFoundError,
+    SshConnectionError,
 )
 from src.core.remote.target import SshTarget
 from src.core.remote.transport import (
@@ -107,9 +108,10 @@ def test_missing_identity_cannot_silently_select_another_key(tmp_path, ssh_run):
     (255, b"Bad configuration option: Example", RemoteTransportError),
     (128, b"fatal: could not read Username for URL: terminal prompts disabled", AuthError),
     (128, b"The requested URL returned error: 403", AuthError),
-    (255, b"ssh: Could not resolve hostname", NetworkError),
-    (255, b"Connection timed out", NetworkError),
-    (255, b"Connection refused", NetworkError),
+    (255, b"ssh: Could not resolve hostname", SshConnectionError),
+    (255, b"Connection timed out", SshConnectionError),
+    (255, b"Connection refused", SshConnectionError),
+    (255, b"Unable to negotiate: no matching host key type found", RemoteTransportError),
     (128, b"Failed to connect", NetworkError),
     (127, b"env: 'git': No such file or directory", GitNotInstalledError),
     (128, b"git: command not found", GitNotInstalledError),
@@ -117,6 +119,8 @@ def test_missing_identity_cannot_silently_select_another_key(tmp_path, ssh_run):
     (128, b"fatal: could not create work tree dir 'x': Permission denied", RemoteTransportError),
     (128, b"fatal: not a git repository", RepositoryNotFoundError),
     (128, b"fatal: cannot change to '/tmp/conflict'", RepositoryNotFoundError),
+    (128, b"fatal: cannot change to '/secret': Permission denied", RepositoryNotFoundError),
+    (128, b"fatal: detected dubious ownership in repository at 'secret'", RepositoryNotFoundError),
     (128, b"CONFLICT: merge conflict in file", MergeConflictError),
     (1, b"failure", RemoteTransportError),
 ])
@@ -134,6 +138,55 @@ def test_exceptions_are_identical_for_injected_and_real_transport_results(
                 invoke()
             assert type(info.value) is expected
             assert "secret" not in str(info.value)
+
+
+@pytest.mark.parametrize(("stderr", "message"), [
+    (b"ssh: Could not resolve hostname secret", "resolve"),
+    (b"ssh: connect to host secret port 22: Connection refused", "refused"),
+    (b"Connection timed out during banner exchange", "timed out"),
+    (b"ssh: connect to host secret port 22: Network is unreachable", "network"),
+    (b"client_loop: send disconnect: Broken pipe", "reconnect"),
+    (b"Connection to secret closed by remote host.", "reconnect"),
+    (b"kex_exchange_identification: read: Connection reset by peer", "reconnect"),
+])
+def test_ssh_loss_is_distinct_from_the_same_error_on_an_upstream(ssh_run, stderr, message):
+    ssh_run.return_value = subprocess.CompletedProcess([], 255, b"", stderr)
+    with SshTransport(SshTarget("host"), "~/secret") as session:
+        with pytest.raises(SshConnectionError, match=message) as failure:
+            session.run_batch([["status"]])
+        assert isinstance(failure.value, NetworkError)
+        assert "secret" not in str(failure.value)
+    for code, ssh in ((128, True), (255, False)):
+        with pytest.raises(NetworkError, match="upstream") as upstream:
+            CompletedRemoteCommand(b"", stderr, code).raise_for_status(["fetch"], ssh=ssh)
+        assert not isinstance(upstream.value, SshConnectionError)
+        assert "secret" not in str(upstream.value)
+
+
+def test_unavailable_directory_is_not_an_ssh_authentication_failure(ssh_shell):
+    with SshTransport(SshTarget("example.invalid"), "~/secret missing") as session:
+        with pytest.raises(RepositoryNotFoundError, match="directory permissions") as failure:
+            session.read(["status"])
+    assert len(ssh_shell) == 1
+    assert "secret" not in str(failure.value)
+
+
+def test_streaming_transfer_identifies_the_endpoint_that_failed(monkeypatch):
+    run = Mock()
+    monkeypatch.setattr("src.core.remote.transport.stream_network", run)
+    with SshTransport(SshTarget("host"), "~/secret") as session:
+        run.return_value = b"", b"Connection reset by peer", 255
+        with pytest.raises(SshConnectionError):
+            session.run_network(["push"])
+        run.return_value = b"", b"ssh: connect to host secret port 22: Connection refused", 128
+        with pytest.raises(NetworkError, match="upstream") as upstream:
+            session.run_network(["fetch"])
+        assert not isinstance(upstream.value, SshConnectionError)
+        run.side_effect = TimeoutError("secret")
+        with pytest.raises(NetworkError, match="timed out after 12 s") as deadline:
+            session.run_network(["push"], timeout=12)
+        assert not isinstance(deadline.value, SshConnectionError)
+        assert "secret" not in str(deadline.value)
 
 
 def test_rebase_conflict_can_be_reported_on_stdout():
@@ -157,6 +210,7 @@ def test_start_and_timeout_errors_are_domain_exceptions_even_without_check(
             with pytest.raises(expected) as failure:
                 session.run(["--version"], timeout=1, check=False)
             assert "secret" not in str(failure.value)
+            assert not isinstance(failure.value, SshConnectionError)
             assert failure.value.__suppress_context__
 
 

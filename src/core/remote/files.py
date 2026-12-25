@@ -6,7 +6,8 @@ import re
 from dataclasses import dataclass
 
 from src.core.exceptions import GitError
-from src.core.models import FileChange, FileContent, FileStatus
+from src.core.models import FileChange, FileContent
+from src.core.name_status import PathChange, file_pathspecs, parse_name_status, patch_pathspecs
 from src.core.remote.transport import FILE_LIMIT, CommandTransport, check_file_path
 
 _PATCH_LIMIT = 32 * 1024 * 1024
@@ -15,43 +16,14 @@ _DIFF = (
     "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
     "--find-renames", "--ignore-submodules=dirty",
 )
-_STATUS = {
-    b"A": FileStatus.NEW, b"M": FileStatus.MODIFIED, b"D": FileStatus.DELETED,
-    b"T": FileStatus.TYPE_CHANGED, b"R": FileStatus.RENAMED, b"C": FileStatus.COPIED,
-    b"U": FileStatus.CONFLICTED,
-}
 
 
-@dataclass(frozen=True)
-class _Change:
-    status: FileStatus
-    path: str
-    old: str = ""
-
-
-def _changes(data: bytes) -> list[_Change]:
-    """Parse --name-status -z. A rename/copy consumes two NUL-delimited paths."""
-    if not data:
-        return []
-    if not data.endswith(b"\0"):
-        raise GitError("Incomplete file list from the server.")
-    records = iter(data[:-1].split(b"\0"))
-    changes = []
-    try:
-        for token in records:
-            if not re.fullmatch(rb"[AMDTU]|[RC](?:100|0[0-9]{2})", token):
-                raise GitError("Invalid change status from the server.")
-            status = _STATUS[token[:1]]
-            first = next(records).decode()
-            check_file_path(first)
-            if status in (FileStatus.RENAMED, FileStatus.COPIED):
-                second = next(records).decode()
-                check_file_path(second)
-                changes.append(_Change(status, second, first))
-            else:
-                changes.append(_Change(status, first))
-    except (UnicodeError, StopIteration):
-        raise GitError("Invalid file list from the server.") from None
+def _changes(data: bytes) -> list[PathChange]:
+    changes = parse_name_status(data)
+    for change in changes:
+        check_file_path(change.path)
+        if change.old:
+            check_file_path(change.old)
     return changes
 
 
@@ -126,16 +98,17 @@ class RemoteFilesMixin:
         if not head:
             return False
         args = ["--literal-pathspecs", "ls-tree", "-z", head, "--", path]
-        return bool(self._git(args).stdout)
+        entry = self._git(args).stdout
+        return bool(entry) and not entry.startswith(b"040000 tree ")
 
     def _commit_diff(self, sha: str) -> list[str]:
         commit = self.get_commit(sha)
         # Explicit endpoints avoid combined merge diffs. diff-tree --root also
         # works with SHA-256 without writing the empty-tree object anywhere.
         if commit.parents:
-            return ["--literal-pathspecs", "diff", *_DIFF, commit.parents[0], commit.sha]
+            return ["--no-literal-pathspecs", "diff", *_DIFF, commit.parents[0], commit.sha]
         return [
-            "--literal-pathspecs", "diff-tree", "--root", "--no-commit-id", "-r",
+            "--no-literal-pathspecs", "diff-tree", "--root", "--no-commit-id", "-r",
             *_DIFF, commit.sha,
         ]
 
@@ -187,9 +160,9 @@ class RemoteFilesMixin:
                     "--literal-pathspecs", "diff", *_DIFF, "--no-renames", "-p",
                     context, base, index, "--", *paths,
                 ])
-        if len(commit.parents) == 3:
-            # The third parent is a separate root containing untracked files.
-            commands.append([*self._commit_diff(commit.parents[2]), "-p", context, "--"])
+            if len(commit.parents) == 3:
+                # Only a stash stores untracked files in a separate third parent.
+                commands.append([*self._commit_diff(commit.parents[2]), "-p", context, "--"])
         results = self._batch(commands)
         for result in results:
             result.raise_for_status()
@@ -205,13 +178,15 @@ class RemoteFilesMixin:
         # Limiting Git to one path hides renames. Ask for the cheap name
         # list in the same round trip and include both paths only on a hit.
         patch = [*diff, "-p", _context(context), "--"]
-        names, selected = self._batch([[*diff, "--name-status", "-z", "--"], [*patch, path]])
+        single = file_pathspecs(path)
+        names, selected = self._batch([[*diff, "--name-status", "-z", "--"], [*patch, *single]])
         names.raise_for_status()
         selected.raise_for_status()
-        for change in _changes(names.stdout):
-            if change.old and path in (change.old, change.path):
-                selected = self._git([*patch, change.old, change.path])
-                break
+        paths = patch_pathspecs(_changes(names.stdout), path)
+        if not paths:
+            return ""
+        if paths != single:
+            selected = self._git([*patch, *paths])
         return _patch_text(selected.stdout)
 
     def _require_worktree(self) -> None:
@@ -231,15 +206,14 @@ class RemoteFilesMixin:
     ) -> str:
         self._require_worktree()
         check_file_path(path)
-        diff = ["--literal-pathspecs", "diff", *_DIFF]
         if staged:
             head = self.head_info()[0]
-            staged_diff = [*diff, "--cached"]
+            staged_diff = ["--no-literal-pathspecs", "diff", *_DIFF, "--cached"]
             if head:
                 staged_diff.append(head)
             return self._selected_patch(staged_diff, path, context_lines)
         files = ["--literal-pathspecs", "ls-files", "-z"]
-        patch = [*diff, _context(context_lines)]
+        patch = ["--literal-pathspecs", "diff", *_DIFF, _context(context_lines)]
         untracked, conflict, selected = self._batch([
             [*files, "--others", "--exclude-standard", "--", path],
             [*files, "--unmerged", "--", path],
@@ -265,7 +239,7 @@ class RemoteFilesMixin:
     ) -> FileContent:
         """Preview the selected bytes, falling back only for a deleted file."""
         check_file_path(path)
-        index = ["--literal-pathspecs", "ls-files", "-z", "--stage", "--", path]
+        index = ["--no-literal-pathspecs", "ls-files", "-z", "--stage", "--", *file_pathspecs(path)]
 
         def tree(oid: str) -> list[str]:
             return ["--literal-pathspecs", "ls-tree", "-z", "-l", oid, "--", path]
@@ -288,7 +262,7 @@ class RemoteFilesMixin:
                 deleted = True
         for i, result in enumerate(self._batch(queries)):
             result.raise_for_status()
-            if not result.stdout:
+            if not result.stdout or result.stdout.startswith(b"040000 tree "):
                 continue
             oid, size = _blob_record(result.stdout, path, index=sha is None and i == 0)
             if size is None:

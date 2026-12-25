@@ -30,6 +30,49 @@ def _branch_ref(name: str) -> str:
     return ref
 
 
+def check_ref_locks(
+    repo: RemoteRepositoryManager, current: str | None,
+    other: tuple[str, str] | None = None,
+) -> None:
+    """Detect existing locks before Git touches the index or working files.
+
+    A verify-only transaction locks HEAD and its referent without moving them.
+    An empty expected value verifies an unborn HEAD. Git still arbitrates
+    races when the subsequent command actually moves the refs.
+    """
+    checks = [f"verify HEAD\0{current or ''}\0"]
+    if other and other[1] not in ("HEAD", repo.head_branch):
+        checks.append(f"verify {_branch_ref(other[1])}\0{other[0]}\0")
+    result = run(repo, ["update-ref", "-z", "--stdin"], stdin_bytes="".join(checks).encode(),
+                 check=False)
+    if result.returncode == 128 and b"cannot lock ref" in result.stderr.lower():
+        raise GitError("A branch changed or is locked. Check the server before retrying.")
+    result.raise_for_status()
+
+
+def check_visible_entries(flags: bytes) -> None:
+    """A full-tree cleanup can destroy edits that status and stash cannot see."""
+    if any(row and not row.startswith(b"H ") for row in flags.split(b"\0")):
+        raise DirtyWorkTreeError("Check assume-unchanged or skip-worktree files first.")
+
+
+def check_tree_index(repo: RemoteRepositoryManager, *, require_clean: bool) -> None:
+    """Check all index flags, including files absent from the status snapshot."""
+    queries = [("ls-files", "-v", "-z", "--")]
+    if require_clean:
+        # An intent-to-add entry appears as WT_NEW in the shared status map.
+        # A mixed or hard reset would silently remove it from the index.
+        queries.append(("diff", "--cached", "--quiet", "--ita-visible-in-index",
+                        "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--"))
+    flags, *changes = repo._batch(queries)
+    flags.raise_for_status()
+    check_visible_entries(flags.stdout)
+    if changes:
+        if changes[0].returncode == 1:
+            raise DirtyWorkTreeError("Check staged or intent-to-add files first.")
+        changes[0].raise_for_status()
+
+
 def branch_tip(repo: RemoteRepositoryManager, name: str) -> str | None:
     _branch_ref(name)
     return next((b.target_sha for b in repo.branches if not b.is_remote and b.name == name), None)
@@ -178,6 +221,7 @@ def _checkout(
     dirty = _dirty(repo)
     if dirty:
         return {"dirty_files": dirty}
+    check_ref_locks(repo, repo.head_info()[0], (sha, branch) if branch else None)
     # A previous command may have used FORCE locally. SSH never discards
     # newly arrived changes or silently overwrites ignored files on Undo.
     destination = [branch] if branch is not None else ["--detach", sha]
@@ -363,6 +407,8 @@ def reset(repo: RemoteRepositoryManager, target: str, mode: str = "mixed") -> No
         raise DirtyWorkTreeError("Uncommitted staged changes would be lost in this reset.")
     if mode == "hard":
         ensure_safe_tree_update(repo, sha, "reset")
+    check_tree_index(repo, require_clean=True)
+    check_ref_locks(repo, repo.head_info()[0])
     # From a clean checkout --keep reaches the same tree as --hard and
     # additionally refuses concurrent local modifications during the switch.
     run(repo, ["reset", "--keep" if mode == "hard" else "--mixed", sha, "--"])

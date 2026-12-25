@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Callable
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 # PySide6 ≥ 6.7 no longer ships bundled fonts, so an offscreen run falls
@@ -32,7 +33,40 @@ if os.name == "nt" and "QT_QPA_FONTDIR" not in os.environ:
 
 import pygit2
 import pytest
+from src.core.remote.repository import RemoteRepositoryManager
+from src.core.remote.transport import LocalTransport
 from src.core.repository import RepositoryManager
+
+
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--repo-backend", choices=("local", "remote", "both"), default="both",
+        help="Run shared Git scenarios with RepositoryManager, LocalTransport, or both.",
+    )
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """Keep backend-specific tests intact in either full regression run."""
+    if "repo_backend" in metafunc.fixturenames:
+        selected = metafunc.config.getoption("--repo-backend")
+        backends = ("local", "remote") if selected == "both" else (selected,)
+        metafunc.parametrize("repo_backend", backends)
+
+
+@pytest.fixture
+def repo_reader(repo_backend):
+    """Open the selected backend after the test has prepared the repository on disk."""
+    @contextmanager
+    def open_reader(root):
+        if repo_backend == "local":
+            with closing(RepositoryManager(str(root))) as manager:
+                yield manager
+        else:
+            with RemoteRepositoryManager(LocalTransport(root)) as remote:
+                remote.open()
+                yield remote
+
+    return open_reader
 
 
 @pytest.fixture

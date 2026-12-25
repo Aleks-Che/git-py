@@ -80,16 +80,18 @@ def test_remote_context_excludes_local_paths_and_tracks_clicked_tab(qtbot, tmp_p
     bar = _show_bar(qtbot, vm)
     tabs = bar._tab_bar
     actions = bar._build_tab_context_menu_actions(1, tabs.tabData(1), vm.count)
-    assert [a.text() for a in actions] == [
+    assert [a.text() for a in actions if not a.isSeparator()] == [
+        "Reconnect", "Copy SSH path",
         "Close repo tab", "Close other tabs", "Close tabs to the right",
     ]
     assert all(a.isEnabled() for a in actions)
     tabs.moveTab(1, 0)
     assert tabs.tabData(0) == vm.entries[0]
-    actions[0].trigger()
+    close = {a.text(): a for a in actions}
+    close["Close repo tab"].trigger()
     assert vm.count == tabs.count() == 2
     assert [tabs.tabData(i) for i in range(2)] == vm.tabs
-    actions[1].trigger()  # The entry from this menu no longer exists.
+    close["Close other tabs"].trigger()  # The entry from this menu no longer exists.
     assert vm.count == 2
 
 
@@ -236,7 +238,7 @@ def test_locked_tabs_resist_late_selection_drag_and_close_actions(qtbot, tmp_pat
     actions = bar._build_tab_context_menu_actions(1, remote, 2)
     vm.set_locked(True)
     bar.setDisabled(True)
-    actions[0].trigger()
+    next(a for a in actions if a.text() == "Close repo tab").trigger()
     tabs.setCurrentIndex(0)
     tabs.moveTab(1, 0)
     assert tabs.currentIndex() == vm.active_index == 1

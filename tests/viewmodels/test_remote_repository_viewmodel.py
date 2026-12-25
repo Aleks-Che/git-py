@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from threading import Event, get_ident
 
 import pytest
-from src.core.exceptions import NetworkError
+from src.core.exceptions import AuthError, NetworkError, SshConnectionError
 from src.core.models import FileChange, FileContent, FileStatus
 from src.core.remote.target import SshTarget
 from src.core.remote.transport import LocalTransport
@@ -294,6 +294,164 @@ def test_read_errors_hide_unexpected_diagnostics_and_retry(
     qtbot.waitUntil(session.idle)
     assert vm.snapshot and len(session.errors) == 1
     assert session.busy == [True, False, True, False]
+
+
+def test_retry_delay_caps_resets_and_stops_on_auth_failure(qtbot, session, monkeypatch):
+    vm = session.vm
+    timer = vm._reconnect_timer
+    failure = SshConnectionError("SSH disconnected.")
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(LocalTransport, "run_batch", fail)
+    vm.activate(_TAB)
+    qtbot.waitUntil(session.idle)
+    assert vm.offline and not timer.isActive() and not vm.auto_reconnect
+    vm.apply_remote_settings({"remote_auto_reconnect": True})
+    for delay in (5000, 10000, 20000, 40000, 60000, 60000):
+        assert timer.isActive() and timer.interval() == delay
+        # Advance only the single-shot timer. Every attempt still uses a real worker.
+        with qtbot.waitSignal(vm.error_occurred):
+            timer.start(1)
+        qtbot.waitUntil(session.idle)
+    assert len(session.clients) == 7
+    vm.refresh()
+    assert not timer.isActive()
+    qtbot.waitUntil(session.idle)
+    assert timer.isActive() and timer.interval() == 5000
+    vm.apply_remote_settings({"remote_auto_reconnect": False})
+    assert not timer.isActive() and vm.offline
+    vm.apply_remote_settings({"remote_auto_reconnect": True})
+    failure = AuthError("Access denied.")
+    with qtbot.waitSignal(vm.error_occurred):
+        timer.start(1)
+    qtbot.waitUntil(session.idle)
+    assert not timer.isActive() and not vm.offline and not vm.can_write
+    assert session.errors[-1] == "Access denied."
+
+
+@pytest.mark.parametrize("action", ["history", "details", "preview", "review"])
+def test_loss_preserves_snapshot_and_disables_writes_until_full_read(
+    qtbot, interactive_history, session, monkeypatch, action,
+):
+    vm = session.vm
+    vm.activate(_TAB)
+    qtbot.waitUntil(session.idle)
+    previous = vm.snapshot
+    assert vm.can_write
+
+    def disconnected(*args, **kwargs):
+        raise SshConnectionError("SSH connection refused.")
+
+    with monkeypatch.context() as patch:
+        if action == "history":
+            patch.setattr(remote.RemoteRepositoryManager, "get_all_history", disconnected)
+            vm.refresh()
+        else:
+            patch.setattr(remote, "SshTransport", disconnected)
+            if action == "details":
+                vm.select_commit(previous.head[0])
+            elif action == "preview":
+                vm.open_file("one", content=True)
+            else:
+                vm.review_files("edit", ["one"])
+        qtbot.waitUntil(session.idle)
+        assert vm.offline and not vm.can_write and vm.snapshot is previous
+        assert session.errors == ["SSH connection refused."] and not vm.pending_sha
+        vm.open_file("one")
+        vm.select_commit(previous.head[0])
+        assert not vm.busy
+    vm.refresh()
+    qtbot.waitUntil(session.idle)
+    assert not vm.offline and vm.can_write and vm.snapshot is not previous
+
+
+@pytest.mark.parametrize("paginate", [False, True])
+def test_read_started_before_disconnect_cannot_reenable_writes(
+    qtbot, interactive_history, session, monkeypatch, paginate,
+):
+    vm = session.vm
+    vm.activate(_TAB)
+    qtbot.waitUntil(session.idle)
+    previous = vm.snapshot
+    vm.apply_remote_settings({"remote_auto_reconnect": True})
+
+    def disconnected(*args, **kwargs):
+        raise SshConnectionError("SSH disconnected.")
+
+    with _hold_first_result(monkeypatch) as ready:
+        if paginate:
+            vm.graph.load_more_commits()
+        else:
+            vm.refresh()
+        qtbot.waitUntil(ready.is_set)
+        with monkeypatch.context() as patch:
+            patch.setattr(remote, "SshTransport", disconnected)
+            vm.select_commit(previous.head[0])
+            qtbot.waitUntil(lambda: vm.offline)
+    qtbot.waitUntil(session.idle)
+    assert vm.snapshot is previous and not vm.can_write and vm.offline
+    assert vm._reconnect_timer.isActive()
+    vm.refresh()
+    qtbot.waitUntil(session.idle)
+    assert vm.can_write and vm.snapshot is not previous and not vm.offline
+
+
+@pytest.mark.parametrize("action", ["retry", "switch", "close_on_success"])
+def test_connection_listener_can_retry_switch_or_close_during_delivery(
+    qtbot, interactive_history, session, monkeypatch, action,
+):
+    vm = session.vm
+    next_tab = RepoTab(_TAB.path, SshTarget("other-server"))
+    transport = remote.SshTransport
+    failed = False
+
+    def fail_once(*args, **kwargs):
+        nonlocal failed
+        if not failed:
+            failed = True
+            raise SshConnectionError("SSH disconnected.")
+        return transport(*args, **kwargs)
+
+    def connection_changed():
+        if vm.offline and action == "switch":
+            vm.activate(next_tab)
+        elif vm.offline and action == "retry":
+            vm.refresh()
+        elif not vm.offline and action == "close_on_success":
+            vm.deactivate()
+
+    monkeypatch.setattr(remote, "SshTransport", fail_once)
+    vm.connection_changed.connect(connection_changed)
+    vm.activate(_TAB)
+    qtbot.waitUntil(session.idle)
+    if action == "close_on_success":
+        assert vm.offline
+        vm.refresh()
+        qtbot.waitUntil(session.idle)
+        assert vm.tab is vm.snapshot is None
+        assert not vm.branches.branch_tips() and session.graphs[-1] == []
+    else:
+        expected = next_tab if action == "switch" else _TAB
+        assert vm.tab == expected and not vm.offline and vm.can_write
+        assert [tab for tab, *_ in session.updates] == [expected]
+
+
+def test_live_options_affect_new_workers_only(qtbot, interactive_history, session, monkeypatch):
+    vm = session.vm
+    with _hold_first_result(monkeypatch) as ready:
+        vm.activate(_TAB)
+        qtbot.waitUntil(ready.is_set)
+        vm.apply_remote_settings({"remote_call_timeout_s": 31, "remote_control_master": True})
+    qtbot.waitUntil(session.idle)
+    vm.select_commit(vm.snapshot.head[0])
+    qtbot.waitUntil(session.idle)
+    vm.graph.load_more_commits()
+    qtbot.waitUntil(session.idle)
+    assert [client.options[1] for client in session.clients] == [False, True, True]
+    assert [{seconds for _, seconds, _ in client.calls}
+            for client in session.clients] == [{17}, {31}, {31}]
 
 
 def test_invalid_path_never_opens_transport(qtbot, session):

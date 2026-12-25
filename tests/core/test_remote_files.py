@@ -106,6 +106,23 @@ def test_double_wip_untracked_ignored_and_deleted_versions(history):
         assert "-base\n" in manager.get_workdir_file_diff_text("work", staged=True)
 
 
+def test_staged_file_replaced_by_directory_has_only_deletion_patch(history):
+    root, git = history
+    file = root / "file [1]"
+    file.write_bytes(b"before\n")
+    git("add", ".")
+    git("commit", "-m", "file")
+    file.unlink()
+    file.mkdir()
+    (file / "other").write_bytes(b"unrelated\n")
+    git("add", "-A")
+    with RemoteRepositoryManager(LocalTransport(root)) as repo:
+        repo.open()
+        patch = repo.get_workdir_file_diff_text(file.name, staged=True)
+        assert "-before\n" in patch and "unrelated" not in patch
+        assert repo.read_file_content(file.name, staged=True) == FileContent(b"before\n", True)
+
+
 def test_first_parent_in_merge_stash_and_file_views(history):
     repo, git = history
     (repo / "file").write_bytes(b"base\n")

@@ -5,11 +5,12 @@ import subprocess
 import threading
 
 import pytest
-from src.core.exceptions import DirtyWorkTreeError, MergeConflictError
+from src.core.exceptions import DirtyWorkTreeError, MergeConflictError, SshConnectionError
 from src.core.remote.repository import RemoteRepositoryManager
 from src.core.remote.target import SshTarget
 from src.core.remote.transport import LocalTransport
 from src.utils.config import save_config
+from src.viewmodels import remote_repository_viewmodel as remote
 from src.viewmodels.commands import (
     CommandProcessor,
     DropCommitCommand,
@@ -143,6 +144,77 @@ def test_abort_conflicted_merge_restores_original_checkout(ssh_diverged, open_se
     assert not errors and main.remote.can_write and file.read_bytes() == b"dev side\n"
     assert git("branch", "--show-current") == "dev" and not git("status", "--porcelain")
     assert not main.command_processor().can_undo
+
+
+@pytest.mark.parametrize("operation", ["pick", "revert", "merge", "stash", "replaced"])
+def test_reconnect_after_confirmed_conflict_keeps_its_context(
+    ssh_diverged, open_session, qtbot, monkeypatch, operation,
+):
+    """SSH delivers the conflict, but the next graph request never comes back."""
+    file, git = ssh_diverged
+    if operation == "merge":
+        git("checkout", "-q", "dev")
+    elif operation == "stash":
+        git("checkout", "-q", "feature")
+        file.write_bytes(b"stash side\n")
+        git("stash", "push", "-m", "from feature")
+        git("checkout", "-q", "main")
+    before = git("rev-parse", "HEAD")
+    feature = git("rev-parse", "feature")
+    main, errors = open_session()
+    snapshot = remote._snapshot
+
+    def disconnect(repo, limit):
+        assert repo.write_blocker
+        raise SshConnectionError("Connection lost.")
+
+    monkeypatch.setattr(remote, "_snapshot", disconnect)
+    if operation == "stash":
+        main.stash_pop()
+    elif operation == "merge":
+        main.merge_branch("feature", target="main")
+    elif operation == "revert":
+        main.revert(feature)
+    else:
+        main.cherry_pick(feature)
+    _wait(qtbot, main)
+    assert main.remote.offline and "Conflict" in errors.pop()
+    assert not main.remote.can_resume and not main.command_processor().can_undo
+    if operation == "replaced":
+        git("cherry-pick", "--abort")
+        result = subprocess.run(
+            ["git", "-C", str(file.parent), "cherry-pick", "dev"], capture_output=True,
+        )
+        assert result.returncode == 1
+    monkeypatch.setattr(remote, "_snapshot", snapshot)
+    main.remote.refresh()
+    _wait(qtbot, main)
+    assert main.remote.can_resume and not errors
+    state = main.conflict_state()
+    if operation == "replaced":
+        assert state["source_oid"] == git("rev-parse", "dev") and state["auto_commit"]
+        return
+    if operation == "merge":
+        assert state["source"] == "feature"
+        main.abort_merge()
+        _wait(qtbot, main)
+        assert git("branch", "--show-current") == "dev"
+    else:
+        if operation == "stash":
+            assert state["operation"] == "stash"
+        else:
+            assert not state["auto_commit"]
+        main.resolve_conflict(file.name, "resolved\n")
+        _wait(qtbot, main)
+        assert git("show", ":story.txt") == "resolved"
+        if operation == "stash":
+            assert git("rev-parse", "refs/stash") == state["source_oid"]
+            assert not main.command_processor().can_undo
+        else:
+            main.undo()
+            _wait(qtbot, main)
+            assert main.command_processor().can_redo and not git("diff", "--cached")
+    assert git("rev-parse", "HEAD") == before and not main.conflict_state() and not errors
 
 
 def test_reopened_merge_refuses_replaced_operation(ssh_diverged, open_session, qtbot):

@@ -73,6 +73,7 @@ from src.utils.config import (
     load_diff_view_mode,
     load_graph_column_widths,
     load_splitter_sizes,
+    load_ssh_graph_dividers,
     save_config,
     save_graph_column_widths,
 )
@@ -138,6 +139,7 @@ class RepositoryPageWidget(QMainWindow):
         self._activity_active = False
         self._main_vm.busy_changed.connect(self._on_busy_changed)
         self._main_vm.remote.busy_changed.connect(self._remote_activity)
+        self._main_vm.remote.connection_changed.connect(self._connection_status)
         # Lightweight background reads (commit detail, per-file diff)
         # drive the same status-bar spinner but never touch the
         # mutation guard / toolbar state.
@@ -442,6 +444,9 @@ class RepositoryPageWidget(QMainWindow):
 
     def _focus_commit_search(self) -> None:
         self.activateWindow()
+        if self._remote_tab_active():
+            self._remote_panel.focus_search()
+            return
         self._search_bar.setFocus(Qt.FocusReason.ShortcutFocusReason)
         self._search_bar.selectAll()
 
@@ -460,34 +465,61 @@ class RepositoryPageWidget(QMainWindow):
             self._compare_commits(tips[left], tips[right], left, right, from_base=from_base)
 
     def _open_command_palette(self) -> None:
-        reason = "Operation in progress" if self._main_vm.is_busy() else "Open a repository"
-        if self._main_vm.conflict_state() or self._main_vm.command_processor().bisect_active:
+        vm = self._main_vm
+        ssh = vm.remote
+        reason = ""
+        if ssh.tab and ssh.offline:
+            reason = "Reconnect to the server"
+        elif vm.is_busy() or ssh.busy:
+            reason = "Operation in progress"
+        elif ssh.tab and not ssh.snapshot:
+            reason = "Refresh the SSH session"
+        elif ssh.tab and ssh.snapshot.manager.is_bare:
+            reason = "Requires a working tree"
+        elif vm.conflict_state() or vm.command_processor().sequence_active:
             reason = "Finish the current operation"
-        commands = [(action, reason) for action in self._history_actions()]
+        elif not ssh.tab and not self._repo_manager:
+            reason = "Open a repository"
+        local = "Local repositories only" if ssh.tab else reason
+        commands = [
+            (action, reason if action is self._action_find_commits else local)
+            for action in self._history_actions()
+        ]
         commands.extend([
             (self._action_open, ""),
             (self._action_open_remote, ""),
-            (self._action_clone, ""),
+            (self._action_clone, reason),
             (self._action_init, ""),
-            (self._action_worktrees, reason),
-            (self._action_submodules, reason),
+            (self._action_close, reason),
+            (self._action_worktrees, local),
+            (self._action_submodules, local),
             (self._action_manage_remotes, reason),
-            (self._action_fetch, reason),
-            (self._action_pull, reason if not self._repo_manager else "Pull unavailable"),
-            (self._action_push, reason),
+            (self._action_fetch, reason or "Add a remote"),
+            (self._action_pull, reason or "Pull unavailable"),
+            (self._action_push, reason or "Push unavailable"),
+            (self._action_undo, reason or "Nothing to undo"),
+            (self._action_redo, reason or "Nothing to redo"),
+            (self._action_stash_push, reason or "Select working changes"),
+            (self._action_stash_pop, reason or "Select a stash"),
             (self._action_settings, ""),
             (self._action_view_left_panel, ""),
             (self._action_view_history, ""),
-            (self._action_view_terminal, ""),
+            (self._action_view_terminal, local),
         ])
         dialog = CommandPaletteDialog(commands, self)
         self._main_vm.repository_changed.connect(dialog.reject)
         selected = dialog.exec()
         dialog.deleteLater()
-        if selected and dialog.chosen is not None:
+        if selected and dialog.chosen is not None and self is self._host.active_page:
             dialog.chosen.trigger()
 
     # ----- View menu toggle handlers ------------------------------------
+
+    def _on_view_left_panel_toggled(self, visible: bool) -> None:
+        if self._remote_tab_active():
+            self._remote_panel.set_references_visible(visible)
+        else:
+            self._left_panel.setVisible(visible)
 
     def _on_view_terminal_toggled(self, visible: bool) -> None:
         idx = self._bottom_tabs.indexOf(self._terminal_slot)
@@ -867,20 +899,14 @@ class RepositoryPageWidget(QMainWindow):
         self._bottom_tabs.setCornerWidget(self._reflog_button)
 
         # Wire View-menu toggle actions now that widgets exist.
-        self._action_view_left_panel.toggled.connect(self._left_panel.setVisible)
+        self._action_view_left_panel.toggled.connect(self._on_view_left_panel_toggled)
         self._action_view_terminal.toggled.connect(self._on_view_terminal_toggled)
         self._action_view_history.toggled.connect(self._on_view_history_toggled)
 
-        main_splitter = QSplitter(self)
-        main_splitter.setOrientation(Qt.Orientation.Vertical)
-        main_splitter.addWidget(top)
-        main_splitter.addWidget(self._bottom_tabs)
-        main_splitter.setStretchFactor(0, 5)
-        main_splitter.setStretchFactor(1, 1)
-
         self._panels = QStackedWidget(self)
-        self._panels.addWidget(main_splitter)
+        self._panels.addWidget(top)
         self._remote_panel = RemoteRepositoryPanel(self._main_vm.remote, self._panels)
+        bind_diff_preferences(self._main_vm.diff_preferences, self._remote_panel._diff)
         self._remote_panel.set_history_actions(self._action_undo, self._action_redo)
         self._remote_panel.set_sync_actions(
             self._action_fetch, self._action_pull, self._action_push, self._action_manage_remotes,
@@ -893,7 +919,14 @@ class RepositoryPageWidget(QMainWindow):
         self._main_vm.remote.error_occurred.connect(self._update_undo_redo_actions)
         self._remote_panel.copy_requested.connect(self._on_copy_repo_path)
         self._panels.addWidget(self._remote_panel)
-        self.setCentralWidget(self._panels)
+
+        # Log and History belong to this session on either kind of checkout.
+        self._main_splitter = QSplitter(Qt.Orientation.Vertical, self)
+        self._main_splitter.addWidget(self._panels)
+        self._main_splitter.addWidget(self._bottom_tabs)
+        self._main_splitter.setStretchFactor(0, 5)
+        self._main_splitter.setStretchFactor(1, 1)
+        self.setCentralWidget(self._main_splitter)
 
     def _build_status_bar(self) -> None:
         self._status = QStatusBar(self)
@@ -1330,7 +1363,7 @@ class RepositoryPageWidget(QMainWindow):
         else:
             self._graph_stack.setCurrentIndex(0)
             self._diff_view.setVisible(False)
-            self._left_panel.setVisible(True)
+            self._left_panel.setVisible(self._action_view_left_panel.isChecked())
             if (
                 self._top_splitter is not None
                 and self._last_normal_splitter_sizes is not None
@@ -1604,6 +1637,9 @@ class RepositoryPageWidget(QMainWindow):
         idx = self._stash_index_for_sha(sha)
         if idx >= 0:
             self._main_vm.stash_pop(idx)
+        else:
+            self._status.showMessage("The selected stash no longer exists.", 6000)
+            self._update_stash_actions()
 
     def _on_stash_drop_graph(self, sha: str) -> None:
         """Drop stash by OID (from graph context menu)."""
@@ -1939,10 +1975,22 @@ class RepositoryPageWidget(QMainWindow):
                 or vm.interactive_rebase_mutating
                 or vm.patch_mutating or vm.bisect_mutating or vm.submodules.mutating)
 
+    def _connection_status(self) -> None:
+        remote = self._main_vm.remote
+        if remote.tab:
+            state = "Offline" if remote.offline else "SSH"
+            if remote.offline and remote.busy and not remote.writing:
+                state = "Reconnecting…"
+            elif remote.offline and remote.auto_reconnect:
+                state = "Offline · Automatic reconnect on"
+            self._status.showMessage(f"{state} · {remote.tab.label}")
+
     def _remote_activity(self, _busy: bool) -> None:
         self._update_activity_indicators()
         self._update_undo_redo_actions()
         if self._main_vm.remote.tab:
+            if self._main_vm.remote.offline:
+                self._connection_status()
             self._update_repo_actions()
         else:
             self._update_stash_actions()
@@ -1996,6 +2044,7 @@ class RepositoryPageWidget(QMainWindow):
         # be re-evaluated against the new repository state.
         if not busy:
             self._status.clearMessage()
+            self._connection_status()
             self._update_repo_actions()
 
     def _on_activity_changed(self, active: bool) -> None:
@@ -2021,6 +2070,10 @@ class RepositoryPageWidget(QMainWindow):
 
     def _on_error(self, message: str) -> None:
         """Show error in the status bar and as a toast popup."""
+        if message and message == self._main_vm.remote.connection_error:
+            # The SSH panel keeps the failure visible across automatic retries.
+            self._connection_status()
+            return
         self._status.showMessage(f"Error: {message}", 8000)
         # A toast in this corner would cover the hook report and its Cancel button.
         hooks = self._main_vm.commit_hooks
@@ -2138,6 +2191,10 @@ class RepositoryPageWidget(QMainWindow):
 
     def _remember_graph_layout(self) -> None:
         """Keep the visible layout under the repository that actually owns it."""
+        if self.tab and self.tab.target:
+            layouts = self._graph_layout_updates.setdefault("ssh_graph_dividers", {})
+            layouts[self.tab.key] = self._remote_panel._graph.divider_positions()
+            return
         if self._graph_layout_repo_path is not None:
             first, second = self._graph_table.divider_positions()
             save_graph_column_widths(
@@ -2185,7 +2242,21 @@ class RepositoryPageWidget(QMainWindow):
         if remote:
             tab = self.tab
             self._remote_panel.set_tab(tab)
+            positions = (load_ssh_graph_dividers(self._graph_layout_updates, tab.key)
+                         or load_ssh_graph_dividers(self._config, tab.key))
+            if positions:
+                self._remote_panel._graph.set_divider_positions(positions)
             self._panels.setCurrentWidget(self._remote_panel)
+            self._action_view_terminal.setChecked(False)
+            # A hidden tab still reserves the local shell's minimum height.
+            self._bottom_tabs.removeTab(self._bottom_tabs.indexOf(self._terminal_slot))
+            self._reflog_button.hide()
+            self._bottom_tabs.setTabToolTip(
+                self._bottom_tabs.indexOf(self._action_history), "Undo and Redo for this session.",
+            )
+            self._main_splitter.setSizes([850, 150])
+            if not self._action_view_left_panel.isChecked():
+                self._remote_panel.set_references_visible(False)
             self._main_vm.remote.activate(tab)
             self._status.showMessage(f"SSH · {tab.label}")
             self._action_close.setEnabled(True)
@@ -2200,10 +2271,7 @@ class RepositoryPageWidget(QMainWindow):
         if not remote:
             self._panels.setCurrentIndex(0)
         self._git_bar.setVisible(not remote)
-        for action in (
-            self._action_view_left_panel, self._action_view_history, self._action_view_terminal,
-        ):
-            action.setEnabled(not remote)
+        self._action_view_terminal.setEnabled(not remote)
         self._update_repo_actions()
 
     def _update_repo_actions(self) -> None:
@@ -2233,6 +2301,7 @@ class RepositoryPageWidget(QMainWindow):
         labels = self._main_vm.remote_action_labels(targets)
         ssh = self._main_vm.remote
         if ssh.tab:
+            self._action_find_commits.setEnabled(self._remote_panel.search_available)
             available = ssh.available_remotes()
             if targets.fetch not in available and available:
                 labels["fetch"] = "Fetch from…"
@@ -2295,6 +2364,9 @@ class RepositoryPageWidget(QMainWindow):
         remote = self._main_vm.remote
         if remote.tab:
             self._action_stash_push.setEnabled(remote.can_stash and not remote.commit)
+            self._action_stash_pop.setData(
+                remote.selected_stash.sha if remote.selected_stash else None,
+            )
             self._action_stash_pop.setEnabled(remote.can_write and bool(remote.selected_stash))
             return
         manager = self._main_vm.repository_manager()
@@ -2309,6 +2381,7 @@ class RepositoryPageWidget(QMainWindow):
 
         selected = self._main_vm.selected_commit_sha()
         is_stash = selected is not None and self._main_vm.is_stash_sha(selected)
+        self._action_stash_pop.setData(selected if is_stash else None)
         is_wip = selected == WIP_SHA
         if is_stash:
             stash_count = len(
@@ -2338,12 +2411,13 @@ class RepositoryPageWidget(QMainWindow):
         self._main_vm.stash_push("WIP")
 
     def _on_stash_pop(self) -> None:
-        """Run :meth:`MainViewModel.stash_pop` on the most recent entry."""
+        """Resolve the selected OID again in case another client changed the list."""
         if self._main_vm.remote.tab:
             if stash := self._main_vm.remote.selected_stash:
                 self._remote_panel.run_stash_action("Pop", stash)
             return
-        self._main_vm.stash_pop(0)
+        if selected := self._main_vm.selected_commit_sha():
+            self._on_stash_pop_graph(selected)
 
     # ----- actions -----------------------------------------------------
 
@@ -2408,10 +2482,12 @@ class RepositoryPageWidget(QMainWindow):
             config_path=str(self._config_path) if self._config_path else None,
             parent=self, interface=interface, repo_path=hooks.workdir,
             hook_settings=hooks.settings if self._config_path is None else None,
+            remote_settings=self._config if self._config_path is None else None,
         )
         if show_hooks:
             dialog.show_hook_settings()
         dialog.commit_hooks_saved.connect(hooks.configure)
+        dialog.remote_settings_saved.connect(self._host._apply_remote_settings)
         dialog.settings_saved.connect(self._host._apply_interface_settings)
         try:
             dialog.exec()
@@ -2548,9 +2624,9 @@ class RepositoryPageWidget(QMainWindow):
 
     def _close_current_tab(self) -> None:
         """Remove the current repo tab (the repo on disk is untouched)."""
-        idx = self._repo_tabs_vm.active_index
-        if idx >= 0:
-            self._repo_tabs_vm.remove_tab(idx)
+        tabs = self._repo_tabs_vm
+        if self is self._host.active_page and self.tab is tabs.active_tab:
+            tabs.remove_tab(tabs.active_index)
 
     def _on_show_repo_folder(self, path: str) -> None:
         """Open the OS file explorer at the given *path*.

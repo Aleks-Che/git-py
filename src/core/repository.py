@@ -55,6 +55,25 @@ def unwrap(repo_or_manager: RepositoryManager | pygit2.Repository) -> Iterator[p
         yield repo_or_manager
 
 
+def commit_diff(repo: pygit2.Repository, sha: str, context_lines: int = 3) -> pygit2.Diff:
+    """Compare with the first parent without writing an empty tree for root commits."""
+    try:
+        commit = repo.revparse_single(sha).peel(pygit2.Commit)
+    except (KeyError, pygit2.GitError, ValueError) as exc:
+        raise InvalidRefError(f"Unknown revision: {sha!r}") from exc
+    try:
+        parents = commit.parent_ids
+        parent = repo.get(parents[0]) if parents else None
+        if parent is None:
+            # A shallow boundary is also displayed as a root.
+            return commit.tree.diff_to_tree(swap=True, context_lines=context_lines)
+        diff = repo.diff(parent.tree, commit.tree, context_lines=context_lines)
+        diff.find_similar(flags=pygit2.GIT_DIFF_FIND_RENAMES)
+        return diff
+    except (pygit2.GitError, KeyError, ValueError) as exc:
+        raise GitError(f"Failed to diff {sha!r}: {exc}") from exc
+
+
 def _delta_status(delta: pygit2.DiffDelta) -> FileStatus:
     """Translate a single ``pygit2`` delta into a :class:`FileStatus`.
 
@@ -137,11 +156,11 @@ class RepositoryManager:
 
     def head_contains_file(self, path: str) -> bool:
         if self.cli:
-            return bool(self.head_info()[0] and self.cli.git("ls-tree", "-z", "HEAD", "--", path))
+            entry = self.head_info()[0] and self.cli.git("ls-tree", "-z", "HEAD", "--", path)
+            return bool(entry) and not entry.startswith(b"040000 tree ")
         try:
-            self.repo.revparse_single(f"HEAD:{path}")
-            return True
-        except (KeyError, ValueError):
+            return not isinstance(self.repo.revparse_single(f"HEAD:{path}"), pygit2.Tree)
+        except (KeyError, ValueError, pygit2.GitError):
             return False
 
     def stage_file(self, path: str) -> None:
@@ -483,7 +502,7 @@ class RepositoryManager:
         """Read status without holding the Python GIL during the worktree scan."""
         from src.core.status import read_status
 
-        return {} if self.cli and self.is_bare else read_status(self.storage)
+        return {} if self.is_bare else read_status(self.storage)
 
     def get_status(self) -> list[FileChange]:
         """Working-tree and index status as a list of :class:`FileChange`.
@@ -695,24 +714,9 @@ class RepositoryManager:
         """
         if self.cli:
             return self.cli.changes(sha)
-        try:
-            obj = self.repo.revparse_single(sha).peel(pygit2.Commit)
-        except (KeyError, pygit2.GitError, ValueError) as exc:
-            raise InvalidRefError(f"Unknown revision: {sha!r}") from exc
-        if obj.parent_ids:
-            try:
-                parent_tree = obj.parents[0].tree
-            except (KeyError, ValueError):
-                parent_tree = self.repo.TreeBuilder().write()
-        else:
-            parent_tree = self.repo.TreeBuilder().write()
-        try:
-            diff = self.repo.diff(parent_tree, obj.tree)
-        except (pygit2.GitError, KeyError, ValueError) as exc:
-            raise GitError(f"Failed to diff {sha!r}: {exc}") from exc
+        diff = commit_diff(self.repo, sha)
         result: list[FileChange] = []
-        for patch in diff:
-            delta = patch.delta
+        for delta in diff.deltas:
             new_path = delta.new_file.path
             old_path = delta.old_file.path
             path = new_path or old_path
@@ -725,61 +729,58 @@ class RepositoryManager:
     def get_commit_diff_text(self, sha: str, context_lines: int = 3) -> str:
         """Return the full unified diff for ``sha`` vs its first parent.
 
-        Returns an empty string for the root commit (no parent) or when
-        the diff is empty. Raises :class:`InvalidRefError` if ``sha``
+        A root commit is compared with the empty tree. Returns an empty
+        string for an empty diff. Raises :class:`InvalidRefError` if ``sha``
         cannot be resolved.
         """
         if self.cli:
             return self.cli.commit_diff(sha, [f"-U{context_lines}"], []).decode("utf-8", "replace")
-        try:
-            obj = self.repo.revparse_single(sha).peel(pygit2.Commit)
-        except (KeyError, pygit2.GitError, ValueError) as exc:
-            raise InvalidRefError(f"Unknown revision: {sha!r}") from exc
-        if obj.parent_ids:
-            try:
-                parent_tree = obj.parents[0].tree
-            except (KeyError, ValueError):
-                parent_tree = self.repo.TreeBuilder().write()
-        else:
-            parent_tree = self.repo.TreeBuilder().write()
-        try:
-            diff = self.repo.diff(parent_tree, obj.tree, context_lines=context_lines)
-        except (pygit2.GitError, KeyError, ValueError) as exc:
-            raise GitError(f"Failed to diff {sha!r}: {exc}") from exc
-        return diff.patch or ""
+        return commit_diff(self.repo, sha, context_lines).patch or ""
 
     def get_stash_diff_text(self, sha: str, context_lines: int = 3) -> str:
-        """Return the unified diff for a stash commit.
+        """Show the saved worktree, index-only changes and any untracked files."""
+        commit = self.get_commit(sha)
+        patch = self.get_commit_diff_text(commit.sha, context_lines)
+        if len(commit.parents) not in (2, 3) or not any(
+            entry.sha == commit.sha for entry in self.stash_list
+        ):
+            return patch
 
-        A stash commit's tree is the working-tree state that was saved
-        when ``git stash`` ran; its first parent is the commit that was
-        current at that moment.  Diffing the two is exactly what
-        ``git stash show`` displays, and matches what ``git stash apply``
-        would replay onto the working tree.
-
-        Returns an empty string for stash entries with no parent (e.g.
-        the very first commit of an empty repo) or when the resulting
-        diff is empty.  Raises :class:`InvalidRefError` if ``sha`` does
-        not resolve to a commit.
-        """
+        # A file can match the base on disk but differ in the saved index.
+        # Compare literal endpoints so that each rename side counts as a path.
+        base, index, *untracked = commit.parents
         if self.cli:
-            return self.cli.commit_diff(sha, [f"-U{context_lines}"], []).decode("utf-8", "replace")
-        try:
-            obj = self.repo.revparse_single(sha).peel(pygit2.Commit)
-        except (KeyError, pygit2.GitError, ValueError) as exc:
-            raise InvalidRefError(f"Unknown revision: {sha!r}") from exc
-        if obj.parent_ids:
-            try:
-                parent_tree = obj.parents[0].tree
-            except (KeyError, ValueError):
-                parent_tree = self.repo.TreeBuilder().write()
+            args = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames")
+
+            def names(tip: str) -> set[str]:
+                data = self.cli.git(*args, "--name-only", "-z", base, tip, "--")
+                try:
+                    return set(data.decode().split("\0")) - {""}
+                except UnicodeDecodeError as exc:
+                    raise GitError("Cannot decode a file name in the stash.") from exc
+
+            paths = sorted(names(index) - names(commit.sha))
+            if paths:
+                patch += self.cli.git(
+                    *args, f"-U{context_lines}", base, index, "--", *paths,
+                ).decode("utf-8", "replace")
         else:
-            parent_tree = self.repo.TreeBuilder().write()
-        try:
-            diff = self.repo.diff(parent_tree, obj.tree, context_lines=context_lines)
-        except (pygit2.GitError, KeyError, ValueError) as exc:
-            raise GitError(f"Failed to diff stash {sha!r}: {exc}") from exc
-        return diff.patch or ""
+            try:
+                original = self.repo[base].tree
+                saved = self.repo.diff(original, self.repo[commit.sha].tree)
+                shown = {delta.new_file.path for delta in saved.deltas}
+                staged = self.repo.diff(
+                    original, self.repo[index].tree, context_lines=context_lines,
+                )
+                patch += "".join(
+                    staged[i].text or "" for i, delta in enumerate(staged.deltas)
+                    if delta.new_file.path not in shown
+                )
+            except (pygit2.GitError, KeyError, ValueError) as exc:
+                raise GitError(f"Failed to diff stash {sha!r}: {exc}") from exc
+        if untracked:
+            patch += self.get_commit_diff_text(untracked[0], context_lines)
+        return patch
 
     def get_commit_file_diff_text(
         self, sha: str, path: str, context_lines: int = 3,
@@ -846,10 +847,21 @@ class RepositoryManager:
             return self.cli.blob(oid, path)
         repo = self.repo
         if revision is None:
-            repo.index.read()
-            blob = repo[repo.index[path].id]
+            index = repo.index
+            index.read()
+            if any(
+                entry is not None and entry.path == path
+                for stages in index.conflicts or () for entry in stages
+            ):
+                # Stage zero is absent for both deletions and unresolved conflicts.
+                # Only a deleted file should fall back to its last committed bytes.
+                raise GitError(f"Resolve the index conflict for {path!r} before previewing it.")
+            blob = repo[index[path].id]
         else:
             blob = repo.revparse_single(revision).peel(pygit2.Commit).tree[path]
+            if isinstance(blob, pygit2.Tree):
+                # The previous file at this path was replaced by a directory.
+                raise KeyError(path)
         if not isinstance(blob, pygit2.Blob):
             raise GitError(f"Cannot preview {path!r}: it is not a regular file.")
         return blob.data

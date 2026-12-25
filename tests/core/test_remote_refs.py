@@ -176,3 +176,63 @@ def test_reject_dirty_reset_invalid_mode_and_literal_branch_options(remote):
         with pytest.raises(InvalidRefError):
             ops.create_branch(remote, name)
     assert file.read_bytes() == b"local edit"
+
+
+@pytest.mark.parametrize(("operation", "locked_ref"), [
+    ("checkout", "HEAD"),
+    ("merge", "refs/heads/main"),
+    ("merge_other", "refs/heads/old"),
+    ("rebase", "refs/heads/main"),
+    ("cherry_pick", "HEAD"),
+    ("revert", "refs/heads/main"),
+    ("hard", "refs/heads/main"),
+    ("mixed", "HEAD"),
+])
+def test_locked_ref_stops_before_changing_checkout(interactive_history, operation, locked_ref):
+    root, git = interactive_history
+    tip, parent = git("rev-parse", "HEAD"), git("rev-parse", "HEAD~")
+    git("branch", "old", parent)
+    if operation in ("merge", "rebase", "cherry_pick"):
+        git("branch", "-m", "incoming")
+        git("checkout", "-b", "main", "old")
+    start = git("rev-parse", "HEAD")
+    index = git("ls-files", "-s")
+    content = (root / "two").read_bytes()
+    lock = root / ".git" / (locked_ref + ".lock")
+    lock.write_bytes(b"other writer")
+    with RemoteRepositoryManager(LocalTransport(root)) as repo:
+        repo.open()
+        with pytest.raises(GitError, match="locked"):
+            if operation == "checkout":
+                ops.checkout_branch(repo, "old")
+            elif operation == "merge":
+                ops.merge_branch(repo, "incoming")
+            elif operation == "merge_other":
+                ops.merge_branch(repo, "main", "old")
+            elif operation == "rebase":
+                ops.rebase_branch(repo, "incoming")
+            elif operation == "cherry_pick":
+                ops.cherry_pick(repo, tip, create_commit=True)
+            elif operation == "revert":
+                ops.revert_commit(repo, tip)
+            else:
+                ops.reset(repo, parent, operation)
+    assert git("branch", "--show-current") == "main"
+    assert git("rev-parse", "HEAD") == start and git("rev-parse", "old") == parent
+    assert git("ls-files", "-s") == index and (root / "two").read_bytes() == content
+    assert lock.read_bytes() == b"other writer"
+    assert not git("status", "--short")
+
+
+@pytest.mark.parametrize("mode", ["mixed", "hard"])
+def test_reset_preserves_intent_to_add(interactive_history, mode):
+    root, git = interactive_history
+    (root / "draft").write_bytes(b"new")
+    git("add", "-N", "draft")
+    head, index = git("rev-parse", "HEAD"), git("ls-files", "-s")
+    with RemoteRepositoryManager(LocalTransport(root)) as repo:
+        repo.open()
+        with pytest.raises(DirtyWorkTreeError, match="intent-to-add"):
+            ops.reset(repo, "HEAD~", mode)
+    assert git("rev-parse", "HEAD") == head and git("ls-files", "-s") == index
+    assert git("status", "--short") == "A draft" and (root / "draft").read_bytes() == b"new"

@@ -53,32 +53,28 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import (
     QAction,
-    QColor,
     QDrag,
     QDragEnterEvent,
     QDragMoveEvent,
     QDropEvent,
     QFont,
-    QIcon,
-    QImage,
-    QPixmap,
 )
 from PySide6.QtWidgets import (
     QInputDialog,
     QLineEdit,
     QMenu,
     QMessageBox,
-    QStyle,
     QTreeWidget,
     QTreeWidgetItem,
 )
 
 from src.core.exceptions import GitError
+from src.ui.icons import chevron_icon
 from src.ui.widgets.branch_drag import (
     branch_mime_data,
     read_branch_mime,
 )
-from src.utils.theme import Theme, current_theme, watch_theme
+from src.utils.theme import Theme, watch_theme
 from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.main_viewmodel import MainViewModel
 from src.viewmodels.revision_compare_viewmodel import RevisionCompareViewModel
@@ -402,40 +398,7 @@ class LeftPanel(QTreeWidget):
         """
         if item.data(0, _ROLE_IS_GROUP) is not True:
             return
-        item.setIcon(0, self._tint_chevron(item.isExpanded()))
-
-    def _tint_chevron(self, expanded: bool) -> QIcon:
-        """Return a chevron icon tinted with the theme's text color.
-
-        The standard pixmap (SP_ArrowRight / SP_ArrowDown) is drawn in
-        the platform's icon color, which on Windows stays near-black
-        even when a dark QSS is applied. We walk the source's alpha
-        channel and replace every non-transparent pixel with the
-        theme's text color, so the chevron reads like the row label
-        next to it. A direct pixel walk is more reliable than a
-        ``QPainter`` composition pass on the offscreen Qt platform
-        used by the test suite.
-        """
-        standard = (
-            QStyle.StandardPixmap.SP_ArrowDown
-            if expanded
-            else QStyle.StandardPixmap.SP_ArrowRight
-        )
-        source = self.style().standardPixmap(standard)
-        if source.isNull():
-            return QIcon(source)
-
-        image = source.toImage().convertToFormat(QImage.Format.Format_ARGB32)
-        text_color = QColor(current_theme().text)
-        r, g, b = text_color.red(), text_color.green(), text_color.blue()
-
-        for y in range(image.height()):
-            for x in range(image.width()):
-                alpha = (image.pixel(x, y) >> 24) & 0xFF
-                if alpha:
-                    image.setPixel(x, y, (alpha << 24) | (r << 16) | (g << 8) | b)
-
-        return QIcon(QPixmap.fromImage(image))
+        item.setIcon(0, chevron_icon(self.style(), item.isExpanded()))
 
     def _rebuild_submodules(self) -> None:
         group = self._group_submodules

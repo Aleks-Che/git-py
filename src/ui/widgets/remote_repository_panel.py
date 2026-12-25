@@ -1,12 +1,14 @@
 """Inspect and update one server checkout without binding a local repository."""
 from __future__ import annotations
 
-from PySide6.QtCore import QDateTime, Qt, QTimer, Signal
-from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
+from html import escape
+
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFontDatabase, QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QBoxLayout,
     QDialog,
     QDialogButtonBox,
+    QFrame,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -20,6 +22,7 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSplitter,
     QStackedWidget,
+    QTextEdit,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -27,12 +30,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.models import FileStatus, StashInfo
+from src.core.models import CommitInfo, FileStatus, StashInfo
+from src.ui.icons import chevron_icon, toolbar_icon
+from src.ui.widgets.commit_detail_panel import _format_info
 from src.ui.widgets.conflict_editor_widget import ConflictEditorWidget
 from src.ui.widgets.conflict_panel import ConflictPanel
 from src.ui.widgets.diff_view_widget import DiffLineActionMode, DiffViewWidget
+from src.ui.widgets.file_list_model import STATUS_TOOLTIP, FileChangeRole
 from src.ui.widgets.graph_panel import GraphTableWidget
+from src.ui.widgets.remote_files_widget import RemoteFilesWidget
+from src.ui.widgets.search_bar import SearchBar
+from src.utils.theme import current_theme, watch_theme
 from src.viewmodels.remote_repository_viewmodel import FileReview, RemoteRepositoryViewModel
+from src.viewmodels.remote_search import RemoteSearchViewModel
 from src.viewmodels.repo_tabs_viewmodel import RepoTab
 
 _DATA = Qt.ItemDataRole.UserRole
@@ -56,15 +66,17 @@ def _group(tree: QTreeWidget, name: str) -> QTreeWidgetItem:
     font = item.font(0)
     font.setBold(True)
     item.setFont(0, font)
+    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsSelectable)
     item.setExpanded(True)
     return item
 
 
 def _tree() -> QTreeWidget:
     tree = QTreeWidget()
-    tree.setIndentation(14)
-    tree.header().setStretchLastSection(False)
-    tree.header().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    tree.setObjectName("sshReferences")
+    tree.setIndentation(18)
+    tree.header().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+    tree.setTextElideMode(Qt.TextElideMode.ElideMiddle)
     tree.setUniformRowHeights(True)
     return tree
 
@@ -72,7 +84,8 @@ def _tree() -> QTreeWidget:
 class _RemoteGraphWidget(GraphTableWidget):
     """Keep row selection, scrolling, tooltips and column resizing."""
 
-    stash_menu_requested = Signal(str, object)
+    row_menu_requested = Signal(str, object)
+    branch_menu_requested = Signal(object, object)
 
     def __init__(self, vm) -> None:
         super().__init__(vm)
@@ -81,9 +94,13 @@ class _RemoteGraphWidget(GraphTableWidget):
 
     def _on_context_menu(self, position) -> None:
         # Never route SSH rows through the local graph's Git actions.
+        chip = self._branch_chip_at(position.x(), position.y())
+        if chip:
+            self.branch_menu_requested.emit(chip, self.mapToGlobal(position))
+            return
         sha = self._hit_test_commit(position.x(), position.y())
         if sha:
-            self.stash_menu_requested.emit(sha, self.mapToGlobal(position))
+            self.row_menu_requested.emit(sha, self.mapToGlobal(position))
 
     def _on_branch_popup_select(self, full_name: str) -> None:
         sha = self._branch_popup_row_sha
@@ -117,39 +134,60 @@ class RemoteRepositoryPanel(QWidget):
         self._conflict_editor: ConflictEditorWidget | None = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
-        # A horizontal layout's minimum would otherwise clamp the *first*
-        # resize before resizeEvent can move the commands onto their own row.
         bar = QWidget()
-        bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self._toolbar = QBoxLayout(QBoxLayout.Direction.TopToBottom, bar)
+        self._toolbar = QVBoxLayout(bar)
         self._toolbar.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(bar)
-        top = QHBoxLayout()
+        top = self._destination = QHBoxLayout()
         self._toolbar.addLayout(top)
         top.addWidget(_label("SSH", bold=True))
         self._server = QLineEdit(readOnly=True, accessibleName="SSH server")
         self._directory = QLineEdit(readOnly=True, accessibleName="Directory")
         top.addWidget(self._server, 1)
         top.addWidget(self._directory, 2)
-        copy = QPushButton("Copy path")
-        copy.clicked.connect(lambda: self.copy_requested.emit(self._directory.text()))
-        top.addWidget(copy)
+        self._copy = QToolButton(accessibleName="Copy path", toolTip="Copy path on SSH server")
+        self._copy.clicked.connect(lambda: self.copy_requested.emit(self._directory.text()))
+        top.addWidget(self._copy)
         actions = QHBoxLayout()
         self._toolbar.addLayout(actions)
+        actions.setSpacing(6)
+        actions.addStretch(1)
         self._history = QHBoxLayout()
+        self._history.setSpacing(1)
         actions.addLayout(self._history)
-        self._stash = QPushButton("Stash")
+        self._stash = self._tool_button("stash_push")
+        self._stash.setText("Stash")
+        self._stash.setToolTip("Save or restore changes on the SSH server")
+        self._stash.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._stash_menu = QMenu(self._stash)
         self._stash_menu.aboutToShow.connect(self._populate_stash_menu)
         self._stash.setMenu(self._stash_menu)
         actions.addWidget(self._stash)
+        self._search = RemoteSearchViewModel(vm)
+        self._search_bar = SearchBar(filters=False)
+        self._search_bar.setObjectName("commitSearch")
+        self._search_bar.setAccessibleName("Search SSH commits")
+        self._search_bar.setMinimumSize(250, 30)
+        self._search_bar.setMaximumWidth(398)
+        self._search_icon = self._search_bar.addAction(
+            toolbar_icon("search"), QLineEdit.ActionPosition.LeadingPosition,
+        )
+        self._search_bar.textChanged.connect(self._search.clear)
+        self._search_bar.search_requested.connect(self._search.search)
+        self._search_bar.match_requested.connect(self._search.navigate)
+        self._search_bar.more_requested.connect(self._search.more)
+        self._search.changed.connect(self._search_status)
+        actions.addWidget(self._search_bar, 1)
         self._create = QPushButton("New branch…")
         self._create.clicked.connect(lambda: self._new_branch())
-        actions.addWidget(self._create)
-        self._refresh = QPushButton("Refresh")
+        top.addWidget(self._create)
+        self._refresh = QPushButton("Reconnecting…")
+        self._refresh.setMinimumWidth(self._refresh.sizeHint().width())
+        self._refresh.setText("Refresh")
         self._refresh.clicked.connect(vm.refresh)
-        self._refresh.setShortcut(QKeySequence.StandardKey.Refresh)
-        actions.addWidget(self._refresh)
+        # QPushButton.setText clears its shortcut on every status transition.
+        QShortcut(QKeySequence.StandardKey.Refresh, self).activated.connect(self._refresh.click)
+        top.addWidget(self._refresh)
         self._progress = QProgressBar(accessibleName="Git transfer on SSH server")
         self._progress.setRange(0, 100)
         self._progress.setFormat("SSH · %p%")
@@ -170,7 +208,8 @@ class RemoteRepositoryPanel(QWidget):
         splitter.addWidget(self._refs)
         self._center = QStackedWidget()
         self._graph = _RemoteGraphWidget(vm.graph)
-        self._graph.stash_menu_requested.connect(self._graph_stash_menu)
+        self._graph.row_menu_requested.connect(self._graph_row_menu)
+        self._graph.branch_menu_requested.connect(self._graph_branch_menu)
         self._center.addWidget(self._graph)
         self._center.addWidget(self._build_preview())
         splitter.addWidget(self._center)
@@ -178,10 +217,19 @@ class RemoteRepositoryPanel(QWidget):
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([205, 680, 320])
         splitter.setChildrenCollapsible(False)
+        for tree in (self._refs, self._files):
+            tree.setExpandsOnDoubleClick(False)
+            tree.itemExpanded.connect(self._group_icon)
+            tree.itemCollapsed.connect(self._group_icon)
+            tree.itemClicked.connect(self._toggle_group)
+        watch_theme(self._refresh_icons)
+        self._refresh_icons(current_theme())
         vm.snapshot_changed.connect(self._snapshot)
         vm.selection_changed.connect(self._selection)
         vm.preview_changed.connect(self._preview)
         vm.busy_changed.connect(self._loading)
+        vm.connection_changed.connect(self._loading)
+        vm.recovery_notice.connect(self._show_notice)
         vm.error_occurred.connect(self._error)
         vm.review_ready.connect(self._review_ready)
         vm.conflict_editor_changed.connect(self._show_conflict_editor)
@@ -189,34 +237,86 @@ class RemoteRepositoryPanel(QWidget):
         vm.commit_created.connect(self._description.clear)
         self._controls()
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        # Leave space for both the SSH destination and its working directory
-        # when the window is narrow or the user has increased display scaling.
-        commands = self._toolbar.itemAt(1).minimumSize().width()
-        self._toolbar.parentWidget().setMinimumWidth(commands)
-        wide = event.size().width() >= commands + self.fontMetrics().horizontalAdvance("M") * 38
-        self._toolbar.setDirection(
-            QBoxLayout.Direction.LeftToRight if wide else QBoxLayout.Direction.TopToBottom,
-        )
-        super().resizeEvent(event)
+    def set_references_visible(self, visible: bool) -> None:
+        self._refs.setVisible(visible)
+
+    def references_visible(self) -> bool:
+        return not self._refs.isHidden()
+
+    @property
+    def search_available(self) -> bool:
+        return self._search.available
+
+    def focus_search(self) -> None:
+        self._search_bar.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self._search_bar.selectAll()
+
+    def _search_status(self) -> None:
+        search, snap = self._search, self._vm.snapshot
+        if not search.query or not snap:
+            self._search_bar.show_status()
+        elif search.failed or search.busy:
+            self._search_bar.show_status("Search failed" if search.failed else "Searching…")
+        else:
+            self._search_bar.show_position(
+                search.position, len(search.matches), scanned=min(snap.total, snap.limit),
+                more=bool(self._vm.graph.truncated_count), limit=self._vm.graph.page_size,
+            )
+
+    @staticmethod
+    def _toggle_group(item: QTreeWidgetItem) -> None:
+        if item.childCount():
+            item.setExpanded(not item.isExpanded())
+
+    def _group_icon(self, item: QTreeWidgetItem) -> None:
+        item.setIcon(0, chevron_icon(self.style(), item.isExpanded()))
+
+    def _refresh_icons(self, theme) -> None:
+        self._search_icon.setIcon(toolbar_icon("search"))
+        self._copy.setIcon(toolbar_icon("copy"))
+        self._stash.setIcon(toolbar_icon("stash_push", color=theme.stash_text))
+        for tree in (self._refs, self._files):
+            for i in range(tree.topLevelItemCount()):
+                item = tree.topLevelItem(i)
+                if item.childCount():
+                    self._group_icon(item)
+
+    def _tool_button(self, key: str) -> QToolButton:
+        button = QToolButton()
+        button.setProperty("gitAction", key)
+        button.setProperty("sshCommand", True)
+        button.setAutoRaise(True)
+        button.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        button.setIconSize(QSize(22, 22))
+        button.setMinimumSize(48 if key in ("undo", "redo") else 62, 48)
+        return button
+
+    def _divider(self) -> None:
+        divider = QFrame()
+        divider.setObjectName("git-group-divider")
+        divider.setFixedSize(1, 30)
+        self._history.addSpacing(8)
+        self._history.addWidget(divider)
+        self._history.addSpacing(8)
 
     def set_history_actions(self, undo, redo) -> None:
-        for action in (undo, redo):
-            button = QToolButton()
+        for key, action in (("undo", undo), ("redo", redo)):
+            button = self._tool_button(key)
             button.setDefaultAction(action)
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
             self._history.addWidget(button)
 
     def set_sync_actions(self, fetch, pull, push, manage) -> None:
-        for action in (fetch, pull, push):
-            button = QToolButton()
+        self._divider()
+        for key, action in (("fetch", fetch), ("pull", pull), ("push", push)):
+            button = self._tool_button(key)
             button.setDefaultAction(action)
-            button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             self._history.addWidget(button)
+        self._divider()
         self._manage = QToolButton()
         self._manage.setDefaultAction(manage)
         self._manage.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self._history.addWidget(self._manage)
+        self._destination.insertWidget(self._destination.indexOf(self._create), self._manage)
 
     def _network_progress(self, percent: int) -> None:
         if self._vm.writing:
@@ -280,7 +380,7 @@ class RemoteRepositoryPanel(QWidget):
         self._changes = QPushButton()
         self._changes.clicked.connect(self._vm.show_workdir)
         layout.addWidget(self._changes)
-        self._details = QPlainTextEdit(readOnly=True)
+        self._details = QTextEdit(readOnly=True)
         self._details.setMaximumHeight(175)
         self._details.setAccessibleName("Commit details")
         layout.addWidget(self._details)
@@ -293,17 +393,20 @@ class RemoteRepositoryPanel(QWidget):
         row = QHBoxLayout(self._bulk)
         row.setContentsMargins(0, 0, 0, 0)
         self._stage_all = QPushButton("Stage all")
+        self._stage_all.setProperty("role", "stage")
         self._stage_all.clicked.connect(self._vm.stage_all_unstaged)
         self._unstage_all = QPushButton("Unstage all")
+        self._unstage_all.setProperty("role", "discard")
         self._unstage_all.clicked.connect(self._vm.unstage_all_staged)
         self._discard = QPushButton("Discard…")
+        self._discard.setProperty("role", "discard")
         self._discard.setToolTip("Discard all tracked changes on the server")
         self._discard.clicked.connect(self._discard_tracked)
         for control in (self._stage_all, self._unstage_all, self._discard):
             row.addWidget(control)
         layout.addWidget(self._bulk)
-        self._files = _tree()
-        self._files.setHeaderHidden(True)
+        self._files = RemoteFilesWidget()
+        self._files.stage_requested.connect(self._stage_file)
         self._files.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self._files.itemClicked.connect(self._open_file)
         self._files.itemActivated.connect(self._open_file)
@@ -318,10 +421,15 @@ class RemoteRepositoryPanel(QWidget):
         form = QVBoxLayout(self._form)
         form.setContentsMargins(0, 0, 0, 0)
         self._summary = QLineEdit(placeholderText="Commit summary")
+        self._summary.setClearButtonEnabled(True)
         self._summary.textChanged.connect(self._controls)
         self._description = QPlainTextEdit(placeholderText="Description (optional)")
-        self._description.setMaximumHeight(95)
+        self._description.setMaximumHeight(72)
         self._commit_button = QPushButton("Commit staged changes")
+        self._commit_button.setProperty("role", "stage")
+        commit_key = QShortcut(QKeySequence("Ctrl+Return"), self._form)
+        commit_key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        commit_key.activated.connect(self._commit_button.click)
         self._commit_button.setToolTip("Commit on this SSH server. Git hooks are disabled.")
         self._commit_button.clicked.connect(self._commit)
         form.addWidget(self._summary)
@@ -331,30 +439,62 @@ class RemoteRepositoryPanel(QWidget):
         return panel
 
     def set_tab(self, tab: RepoTab) -> None:
+        self._search_bar.clear()
+        # A clipped port can look like a different, valid port.
+        metrics = self._server.fontMetrics()
+        width = min(
+            metrics.horizontalAdvance(tab.target.label), metrics.horizontalAdvance("M") * 23,
+        )
+        self._server.setMinimumWidth(width + 24)
         for field, text in ((self._server, tab.target.label), (self._directory, tab.path)):
             field.setText(text)
+            field.setToolTip(f"<qt>{escape(text)}</qt>" if "<" in text else text)
             field.setCursorPosition(0)
         self._snapshot()
         self._selection()
 
-    def _loading(self, busy: bool) -> None:
-        if not self._vm.writing:
+    def _loading(self) -> None:
+        vm = self._vm
+        if not vm.writing:
             self._progress.hide()
-        self._refresh.setEnabled(not busy)
-        self._refresh.setText("Writing…" if self._vm.writing else "Loading…" if busy else "Refresh")
-        if busy:
-            self._notice.hide()
+        self._refresh.setEnabled(not vm.busy)
+        if vm.offline:
+            self._refresh.setText("Reconnecting…" if vm.busy and not vm.writing else "Reconnect")
+            hint = "Automatic reconnect is on." if vm.auto_reconnect else "Reconnect to refresh."
+            self._refresh.setToolTip(hint)
+            if vm.busy and not vm.writing:
+                self._notice.setText("Checking the working copy on the SSH server…")
+        else:
+            label = "Writing…" if vm.writing else "Loading…" if vm.busy else "Refresh"
+            self._refresh.setText(label)
+            self._refresh.setToolTip("")
+            if vm.busy:
+                self._notice.hide()
         self._controls()
 
     def _error(self, message: str) -> None:
         self._controls()
-        self._notice.setText(message)
-        self._notice.show()
-        if not self._vm.snapshot:
+        if self._vm.offline:
+            message = f"Offline · {message}"
+            if self._vm.snapshot:
+                message += " Showing the last loaded data."
+        self._show_notice(message)
+        if not self._vm.snapshot and not self._vm.offline:
             self._refresh.setText("Retry")
 
+    def _show_notice(self, message: str) -> None:
+        self._notice.setText(message)
+        self._notice.show()
+
     def _snapshot(self) -> None:
+        if not self._vm.offline:
+            self._notice.hide()
         self._controls()
+        collapsed = {
+            entry.text(0)
+            for i in range(self._refs.topLevelItemCount())
+            if not (entry := self._refs.topLevelItem(i)).isExpanded()
+        }
         self._refs.clear()
         snap = self._vm.snapshot
         conflict = self._vm.conflict_state() if self._vm.can_resolve else None
@@ -392,6 +532,9 @@ class RemoteRepositoryPanel(QWidget):
                 for entry in entries:
                     head = title == "Local" and entry.is_head
                     item = QTreeWidgetItem(group, [entry.name + ("  (HEAD)" if head else "")])
+                    item.setToolTip(0, escape(entry.name))
+                    if head:
+                        item.setFont(0, group.font(0))
                     item.setData(0, _DATA, entry.target_sha)
                     if title in ("Local", "Remote"):
                         item.setData(0, _DATA + 1, entry.name)
@@ -400,6 +543,7 @@ class RemoteRepositoryPanel(QWidget):
             group = _group(self._refs, "Stash")
             for stash in refs.stash_list():
                 item = QTreeWidgetItem(group, [f"{stash.index} · {stash.message}"])
+                item.setToolTip(0, escape(item.text(0)))
                 item.setData(0, _DATA, stash.sha)
                 item.setData(0, _DATA + 3, stash.index)
         if refs.remotes():
@@ -407,6 +551,10 @@ class RemoteRepositoryPanel(QWidget):
             for remote in refs.remotes():
                 item = QTreeWidgetItem(group, [f"{remote.name} · {remote.url}"])
                 item.setData(0, _DATA + 4, remote.name)
+                item.setToolTip(0, escape(item.text(0)))
+        for i in range(self._refs.topLevelItemCount()):
+            group = self._refs.topLevelItem(i)
+            group.setExpanded(group.text(0) not in collapsed)
 
     def _navigate(self, item: QTreeWidgetItem) -> None:
         sha = item.data(0, _DATA)
@@ -429,23 +577,39 @@ class RemoteRepositoryPanel(QWidget):
             return
         if commit:
             self._graph.set_selected_sha(commit.sha)
-            date = QDateTime.fromSecsSinceEpoch(commit.author_time).toString("yyyy-MM-dd hh:mm")
-            self._details.setPlainText(
-                f"{commit.message.rstrip()}\n\n{commit.author_name} <{commit.author_email}>\n"
-                f"{date}\n{commit.sha}",
+            subject, _, body = commit.message.rstrip().partition("\n")
+            description = escape(body.strip()).replace("\n", "<br>")
+            self._details.setHtml(
+                f"<b>{escape(subject)}</b>"
+                + (f"<p>{description}</p>" if description else "")
+                + f"<p>{_format_info(commit)}</p>",
             )
         else:
             self._details.clear()
             self._graph.set_selected_sha("WIP" if self._vm.groups else None)
-        if not self._vm.groups and self._vm.snapshot and self._vm.snapshot.rows:
-            QTreeWidgetItem(self._files, ["Select a commit to view changes."])
+        if not any(self._vm.groups.values()) and self._vm.snapshot:
+            if commit:
+                hint = "No file changes in this commit."
+            elif self._vm.snapshot.rows:
+                hint = "Select a commit to view changes."
+            else:
+                hint = "No commits yet."
+            QTreeWidgetItem(self._files, [hint])
+            return
         for name, changes in self._vm.groups.items():
             label = "Stashed files" if stash else name
             group = _group(self._files, f"{label} ({len(changes)})")
             for change in changes:
-                status = change.status.value.replace("_", " ").capitalize()
-                item = QTreeWidgetItem(group, [f"{status}  ·  {change.path}"])
+                item = QTreeWidgetItem(group, [change.path])
                 item.setData(0, _DATA, (change.path, name == "Staged"))
+                item.setData(0, FileChangeRole, change)
+                status = STATUS_TOOLTIP[change.status]
+                item.setToolTip(0, f"<qt>{status}<br>{escape(change.path)}</qt>")
+                item.setData(0, Qt.ItemDataRole.AccessibleTextRole, f"{status} · {change.path}")
+
+    def _stage_file(self, path: str, staged: bool) -> None:
+        if self._files.staging_enabled:
+            self._vm.stage_files([path], staged=staged)
 
     def _open_file(self, item: QTreeWidgetItem) -> None:
         data = item.data(0, _DATA)
@@ -509,6 +673,7 @@ class RemoteRepositoryPanel(QWidget):
         worktree = bool(snap and not snap.manager.is_bare and not snap.operation)
         wip = worktree and not vm.commit and not vm.pending_sha
         ready = vm.can_write
+        self._search_bar.setEnabled(self._search.available)
         self._stash.setEnabled(bool(ready and (vm.can_stash or snap.manager.stash_list)))
         self._revision_actions.setText("Stash actions" if vm.selected_stash else "Commit actions")
         self._update_stash_files()
@@ -522,6 +687,8 @@ class RemoteRepositoryPanel(QWidget):
         self._revision_actions.setEnabled(ready)
         self._bulk.setVisible(wip)
         exact = ready and not (preview and not preview.content and self._diff.ignore_whitespace())
+        self._files.staging_enabled = bool(exact and wip)
+        self._files.viewport().update()
         self._stage_all.setEnabled(exact and bool(vm.groups.get("Unstaged")))
         self._unstage_all.setEnabled(exact and bool(vm.groups.get("Staged")))
         self._discard.setEnabled(bool(exact and snap.head[0] and vm.tracked_paths))
@@ -537,7 +704,7 @@ class RemoteRepositoryPanel(QWidget):
         self._stage.setEnabled(exact)
         self._edit.setVisible(bool(wip and preview and vm.can_edit(preview.path)))
         self._edit.setEnabled(ready)
-        self._toggle.setEnabled(not vm.busy)
+        self._toggle.setEnabled(not vm.busy and not vm.offline)
         self._diff.setEnabled(not vm.busy)
 
     def _commit(self) -> None:
@@ -677,15 +844,26 @@ class RemoteRepositoryPanel(QWidget):
         if self._confirm(f"{action} stash", f"{question}\n\n{label}"):
             method(stash.index)
 
-    def _graph_stash_menu(self, sha: str, position) -> None:
-        if not self._vm.can_write:
+    def _graph_row_menu(self, sha: str, position) -> None:
+        vm, snap = self._vm, self._vm.snapshot
+        if not snap:
             return
         menu = QMenu(self)
         if sha == "WIP":
-            self._add_stash_choices(menu)
-        elif stash := self._vm.stash_for_sha(sha):
-            self._add_stash_actions(menu, stash)
+            if vm.can_write:
+                self._add_stash_choices(menu)
+        else:
+            if vm.can_write:
+                if stash := vm.stash_for_sha(sha):
+                    self._add_stash_actions(menu, stash)
+                elif commit := snap.manager.cached_commit(sha):
+                    self._add_commit_actions(menu, commit)
+            if not menu.isEmpty():
+                menu.addSeparator()
+            menu.addAction("Copy commit SHA", lambda: QGuiApplication.clipboard().setText(sha))
         if not menu.isEmpty():
+            vm.snapshot_changed.connect(menu.close)
+            vm.connection_changed.connect(menu.close)
             menu.exec(position)
         menu.deleteLater()
 
@@ -728,30 +906,49 @@ class RemoteRepositoryPanel(QWidget):
                 self._vm.fetch_changes(remote)
             return
         if item and item.data(0, _DATA + 3) is not None:
-            self._graph_stash_menu(item.data(0, _DATA), self._refs.viewport().mapToGlobal(pos))
+            self._graph_row_menu(item.data(0, _DATA), self._refs.viewport().mapToGlobal(pos))
             return
         name = item.data(0, _DATA + 1) if item else None
         if not name or not self._vm.can_write:
             return
+        self._branch_menu(
+            name, item.data(0, _DATA), item.data(0, _DATA + 2),
+            self._refs.viewport().mapToGlobal(pos),
+        )
+
+    def _graph_branch_menu(self, chip: dict, position) -> None:
+        refs = self._vm.branches
+        remote = chip["is_remote"]
+        branches = refs.remote_branches() if remote else refs.local_branches()
+        for branch in branches:
+            if branch.name == chip["full_name"] and branch.target_sha == chip["row_sha"]:
+                self._branch_menu(branch.name, branch.target_sha, remote, position)
+                return
+
+    def _branch_menu(self, name: str, sha: str, remote: bool, position) -> None:
         snap = self._vm.snapshot
-        sha = item.data(0, _DATA)
+        if not self._vm.can_write:
+            return
         menu = QMenu(self)
         checkout = menu.addAction("Check out branch")
         create = menu.addAction("Create branch here…")
         rename = menu.addAction("Rename branch…")
         delete = menu.addAction("Delete branch…")
-        remote = item.data(0, _DATA + 2)
         for control in (checkout, rename, delete):
             control.setVisible(not remote)
         checkout.setEnabled(name != snap.head[1])
         delete.setEnabled(name != snap.head[1])
         menu.addSeparator()
         current = snap.head[1]
-        merge = menu.addAction(f"Merge into {current}…")
-        rebase = menu.addAction(f"Rebase {current} onto this branch…")
+        label = (current or "").replace("&", "&&")
+        merge = menu.addAction(f"Merge into {label}…")
+        rebase = menu.addAction(f"Rebase {label} onto this branch…")
         for control in (merge, rebase):
             control.setEnabled(bool(current and current not in (name, "HEAD")))
-        action = menu.exec(self._refs.viewport().mapToGlobal(pos))
+        menu.addSeparator()
+        menu.addAction("Copy branch name", lambda: QGuiApplication.clipboard().setText(name))
+        menu.addAction("Copy commit SHA", lambda: QGuiApplication.clipboard().setText(sha))
+        action = menu.exec(position)
         menu.deleteLater()
         if self._vm.snapshot is not snap or not self._vm.can_write:
             return
@@ -779,10 +976,13 @@ class RemoteRepositoryPanel(QWidget):
         menu.clear()
         if not self._vm.commit or not self._vm.can_write:
             return
-        sha = self._vm.commit.sha
         if stash := self._vm.selected_stash:
             self._add_stash_actions(menu, stash)
             return
+        self._add_commit_actions(menu, self._vm.commit)
+
+    def _add_commit_actions(self, menu: QMenu, commit: CommitInfo) -> None:
+        sha = commit.sha
         menu.addAction("Create branch here…", lambda: self._new_branch(sha))
         menu.addAction("Check out detached HEAD…", lambda: self._detach(sha))
         reset = menu.addMenu(f"Reset to {sha[:8]}")
@@ -796,7 +996,6 @@ class RemoteRepositoryPanel(QWidget):
                 lambda checked=False, m=mode, d=description: self._reset(sha, m, d),
             )
         menu.addSeparator()
-        commit = self._vm.commit
         pick = menu.addAction("Cherry-pick…", lambda: self._pick(sha))
         pick.setEnabled(len(commit.parents) <= 1)
         if len(commit.parents) > 1:
@@ -810,7 +1009,8 @@ class RemoteRepositoryPanel(QWidget):
             menu.addAction("Revert…", lambda: self._revert(sha))
         shas = self._graph.selected_shas()
         squash = menu.addAction("Squash selected commits…", lambda: self._squash(shas))
-        squash.setEnabled(len(shas) > 1 and "WIP" not in shas)
+        squash.setEnabled(len(shas) > 1 and sha in shas and "WIP" not in shas
+                          and not any(self._vm.stash_for_sha(s) for s in shas))
         squash.setToolTip("Shift-click a range in the graph to select commits.")
         menu.addAction("Drop commit…", lambda: self._drop(sha))
 

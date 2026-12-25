@@ -41,12 +41,16 @@
   управляет адресами и восстанавливает связанные настройки и ссылки.
   `core/remote_targets.py` разрешает направления Fetch, Pull и Push для
   обоих типов вкладок. Интерфейс читает снимок без обращения к сети.
+  В R8 `SshConnectionError` обозначает диагностированный сбой SSH-соединения
+  с рабочей копией. Ошибка сети при обращении самого Git к upstream
+  и истечение общего времени команды относятся к `NetworkError`.
 - `core/repository.py` содержит класс `RepositoryManager` для открытия, создания, клонирования и получения состояния репозитория (HEAD, ветки, теги, stash, статус файлов).
 - `core/submodules.py` и `core/submodule_inventory*.py` сопоставляют объявления
   подмодулей, адреса, gitlink и состояние рабочих копий. `core/submodule_operations.py`
   выполняет Init и Update через системный Git с повторной проверкой выбранного
   подмодуля и закреплённого коммита.
 - `core/sha256_repository.py` читает репозитории SHA-256 через системный Git, когда pygit2 не может их открыть. Граф и панели получают обычные доменные модели с полными OID. Изменения веток и коммиты используют существующий CommandProcessor.
+- `core/name_status.py` разбирает вывод `--name-status -z` для локального Git CLI и SSH. При переименовании сохраняются оба пути. SSH дополнительно проверяет допустимость полученных путей перед запросом патча. Для libgit2 общий `core.repository.commit_diff` определяет переименования и сравнивает корневой коммит с пустым деревом без записи в базу объектов.
 - `core/operations.py` – функции-обёртки: commit, branch create/delete/rename, checkout, merge, rebase, cherry-pick, revert, reset, stash push/pop/apply, push, pull, fetch, remote management.
 - `core/models.py` – структуры данных: CommitInfo, BranchInfo, TagInfo, FileStatus, DiffEntry, StashInfo – сериализуемые объекты без ссылок на Git-объекты.
 - `core/diff_parser.py` – получение диффов в удобном виде.
@@ -60,6 +64,9 @@
   `RemoteConflictCommand`. Решение отдельных файлов, продолжение и отмена
   проходят через очередь вкладки. Завершённая операция даёт одну запись
   в истории команд, если состояние изменилось.
+- `viewmodels/remote_search.py` ищет совпадения в загруженных данных
+  текущего снимка через `LatestWorker`. Дополнительную историю загружает
+  существующий механизм подгрузки графа этой сессии.
 - `viewmodels/main_viewmodel.py` – центральный диспетчер, владеет `RepositoryManager`, `CommandProcessor`, предоставляет свойства/сигналы для всех панелей. verb-методы: `commit_changes`, `checkout_branch`, `merge_branch(no_ff=False)`, `rebase_branch`, `cherry_pick`, `revert`, `reset_local_branch_to_remote(name)` (деструктивный hard-reset, **минует** `CommandProcessor` — диалог в UI компенсирует), `fetch_and_checkout_remote_branch`, `push_changes`, `pull_changes`, `fetch_changes`, `clone_repository`, `stash_push/pop/apply/drop`, `create_branch`/`delete_branch`/`rename_branch`, `add_remote`/`remove_remote`. Helpers: `repository_manager()`, `local_branch_exists(name)`.
 - `viewmodels/graph_viewmodel.py` – вычисление структуры графа коммитов (DAG), маппинг веток и тегов, обновление при fetch/изменениях.
 - `viewmodels/commit_panel_viewmodel.py` – состояние WIP (изменённые/индексированные файлы), управление staging/unstaging, сообщение коммита.
@@ -89,6 +96,12 @@
   менеджеров. Чтение по SSH выполняют фоновые задачи. У каждой свой
   транспорт. Результат получает исходная сессия, даже когда она скрыта.
   В SSH-сессии локальный менеджер не привязан к Git.
+- `RemoteRepositoryViewModel` хранит признак `offline` и одноразовый таймер
+  повторного чтения. При обрыве связи предыдущий снимок остаётся доступен
+  для просмотра. Для записи требуется новый снимок. Таймер запускает
+  только чтение в `LatestWorker`. Удаление вкладки останавливает таймер
+  и отменяет доставку ответов. `MainWindow` маршрутизирует `Reconnect` по
+  ключу сессии, в том числе при обращении к фоновой вкладке.
 - `GitCommand.operations` выбирает исполнителя по типу менеджера.
   `RemoteRepositoryViewModel` формирует команду по снимку вкладки.
   `MainViewModel._run_ssh_command` проверяет разрешение `CommandProcessor`
@@ -108,7 +121,10 @@
   без смены фокуса.
 - `RepoBarWidget` выбирает локальную или SSH-вкладку по `RepoTab`.
   Для SSH окно показывает `RemoteRepositoryPanel` с графом, ссылками,
-  файлами, построчным diff, редактором, формой коммита и Undo/Redo.
+  поиском, файлами, построчным diff, редактором, формой коммита и Undo/Redo.
+  `RemoteFilesWidget` рисует строки общим `FileListDelegate`. В обеих
+  вкладках журнал и история действий принадлежат конкретной сессии.
+  Терминал подключается только к локальным вкладкам.
   Для bare и незавершённых операций доступен просмотр.
   Индикатор операции привязан к ключу
   вкладки и следует за ней при перетаскивании.

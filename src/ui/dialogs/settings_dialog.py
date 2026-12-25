@@ -6,6 +6,7 @@ Generating a key activates its paths immediately; other edits still require OK.
 """
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -44,6 +45,8 @@ from src.utils.ai_config import AISettings
 from src.utils.config import (
     COMMIT_HOOK_SETTINGS_KEYS,
     MAX_PUSH_TIMEOUT_SECONDS,
+    MAX_REMOTE_TIMEOUT_SECONDS,
+    REMOTE_SETTINGS_KEYS,
     commit_hook_worktree,
     commit_hooks_enabled,
     default_ssh_key_path,
@@ -98,17 +101,19 @@ class SettingsDialog(QDialog):
       author info from ``git config`` instead of the fields above.
     * **SSH Private Key / SSH Public Key** — file paths for SSH auth.
     * **Push timeout (SSH)** — total push time limit in seconds.
+    * **Remote repositories over SSH** — timeouts, connection reuse and reconnect.
     * **Generate SSH Key…** — opens ``ssh-keygen`` to create a new
       ed25519 key pair, pre-fills the path fields and saves those paths immediately.
     """
 
     settings_saved = Signal(dict)
     commit_hooks_saved = Signal(dict)
+    remote_settings_saved = Signal(dict)
 
     def __init__(
         self, config_path: str | None = None, parent: QWidget | None = None,
         *, interface: dict | None = None, repo_path: str | None = None,
-        hook_settings: dict | None = None,
+        hook_settings: dict | None = None, remote_settings: dict | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings")
@@ -121,6 +126,9 @@ class SettingsDialog(QDialog):
         if not config_path and hook_settings:
             local = normalize_config(hook_settings)
             self._config.update({key: local[key] for key in COMMIT_HOOK_SETTINGS_KEYS})
+        if not config_path and remote_settings:
+            local = normalize_config(remote_settings)
+            self._config.update({key: local[key] for key in REMOTE_SETTINGS_KEYS})
         self._repo_path = repo_path
         self._hook_root = commit_hook_worktree(repo_path)
         self._hooks_allowed = commit_hooks_enabled(self._config, repo_path)
@@ -170,8 +178,6 @@ class SettingsDialog(QDialog):
         self._use_default_cred_cb.toggled.connect(self._on_default_cred_toggled)
         form.addRow(self._use_default_cred_cb)
 
-        form.addRow(QLabel())  # vertical spacer row
-
         # -- SSH section --
         self._ssh_priv_edit = QLineEdit()
         self._ssh_priv_edit.setPlaceholderText(str(Path.home() / ".ssh" / "id_rsa"))
@@ -180,9 +186,7 @@ class SettingsDialog(QDialog):
         priv_browse = QPushButton("Browse…")
         priv_browse.clicked.connect(lambda: self._on_browse(self._ssh_priv_edit))
         priv_row.addWidget(priv_browse)
-        priv_widget = QWidget()
-        priv_widget.setLayout(priv_row)
-        form.addRow("SSH Private Key:", priv_widget)
+        form.addRow("SSH Private Key:", priv_row)
 
         self._ssh_pub_edit = QLineEdit()
         self._ssh_pub_edit.setPlaceholderText(str(Path.home() / ".ssh" / "id_rsa.pub"))
@@ -191,9 +195,7 @@ class SettingsDialog(QDialog):
         pub_browse = QPushButton("Browse…")
         pub_browse.clicked.connect(lambda: self._on_browse(self._ssh_pub_edit))
         pub_row.addWidget(pub_browse)
-        pub_widget = QWidget()
-        pub_widget.setLayout(pub_row)
-        form.addRow("SSH Public Key:", pub_widget)
+        form.addRow("SSH Public Key:", pub_row)
 
         gen_btn = QPushButton("Generate SSH Key…")
         gen_btn.clicked.connect(self._on_generate_ssh)
@@ -224,19 +226,17 @@ class SettingsDialog(QDialog):
         pub_view_row = QHBoxLayout()
         pub_view_row.addWidget(self._ssh_pub_view, stretch=1)
         pub_view_row.addWidget(self._copy_btn)
-        pub_view_widget = QWidget()
-        pub_view_widget.setLayout(pub_view_row)
-        form.addRow("Public Key:", pub_view_widget)
+        form.addRow("Public Key:", pub_view_row)
 
-        self._push_timeout_spin = QSpinBox()
-        self._push_timeout_spin.setRange(1, MAX_PUSH_TIMEOUT_SECONDS)
-        self._push_timeout_spin.setSuffix(" s")
+        self._push_timeout_spin = self._add_timeout(
+            form, "Push timeout (SSH)", MAX_PUSH_TIMEOUT_SECONDS, "Push from a local repository",
+        )
         self._push_timeout_spin.setToolTip(
             "Maximum total duration of an SSH push, including packing and upload. "
             "Default: 1800 s (30 minutes). Maximum: 86400 s (24 hours). "
             "Increase for large uploads. Applies to the next push."
         )
-        form.addRow("Push timeout (SSH):", self._push_timeout_spin)
+        self._add_remote_settings(form)
 
         # React to path changes → debounced refresh.
         self._ssh_priv_edit.textChanged.connect(self._on_path_changed)
@@ -271,6 +271,50 @@ class SettingsDialog(QDialog):
         layout.addLayout(footer)
         self._shortcuts.validity_changed.connect(self._set_valid)
         self._set_valid(not self._shortcuts._error.text())
+
+    @staticmethod
+    def _add_timeout(form: QFormLayout, label: str, maximum: int, hint: str) -> QSpinBox:
+        spin = QSpinBox()
+        spin.setRange(1, maximum)
+        spin.setSuffix(" s")
+        spin.setAccessibleName(label + " in seconds")
+        spin.setAccessibleDescription(hint)
+        description = QLabel(hint)
+        description.setProperty("role", "hint")
+        description.setWordWrap(True)
+        row = QHBoxLayout()
+        row.addWidget(spin)
+        row.addWidget(description, 1)
+        form.addRow(label + ":", row)
+        return spin
+
+    def _add_remote_settings(self, form: QFormLayout) -> None:
+        title = QLabel("Remote repositories over SSH")
+        font = title.font()
+        font.setBold(True)
+        title.setFont(font)
+        title.setContentsMargins(0, 8, 0, 0)
+        form.addRow(title)
+        self._remote_call_timeout_spin = self._add_timeout(
+            form, "Command timeout", MAX_REMOTE_TIMEOUT_SECONDS, "Each Git command on the server",
+        )
+        self._remote_op_timeout_spin = self._add_timeout(
+            form, "Transfer timeout", MAX_REMOTE_TIMEOUT_SECONDS,
+            "Clone, fetch, pull and push on the server",
+        )
+        reuse = "Reuse SSH connections with ControlMaster"
+        self._remote_control_master_cb = QCheckBox(
+            reuse if os.name == "posix" else reuse + " (POSIX only)",
+        )
+        self._remote_control_master_cb.setEnabled(os.name == "posix")
+        form.addRow(self._remote_control_master_cb)
+        self._remote_auto_reconnect_cb = QCheckBox("Reconnect automatically when offline")
+        form.addRow(self._remote_auto_reconnect_cb)
+        hint = QLabel("Retries refresh the view with increasing delays. Writes are never repeated.")
+        hint.setProperty("role", "hint")
+        hint.setWordWrap(True)
+        self._remote_auto_reconnect_cb.setAccessibleDescription(hint.text())
+        form.addRow(hint)
 
     def show_hook_settings(self) -> None:
         self._tabs.setCurrentWidget(self._hooks)
@@ -341,6 +385,10 @@ class SettingsDialog(QDialog):
         self._ssh_priv_edit.setText(c.get("ssh_private_key", ""))
         self._ssh_pub_edit.setText(c.get("ssh_public_key", ""))
         self._push_timeout_spin.setValue(load_push_timeout(c))
+        self._remote_call_timeout_spin.setValue(c["remote_call_timeout_s"])
+        self._remote_op_timeout_spin.setValue(c["remote_op_timeout_s"])
+        self._remote_control_master_cb.setChecked(c["remote_control_master"])
+        self._remote_auto_reconnect_cb.setChecked(c["remote_auto_reconnect"])
         # Load public key content synchronously at startup so the user
         # sees it immediately when they open Settings.
         self._refresh_public_key_view()
@@ -373,6 +421,14 @@ class SettingsDialog(QDialog):
         c["ssh_private_key"] = self._ssh_priv_edit.text().strip()
         c["ssh_public_key"] = self._ssh_pub_edit.text().strip()
         c["push_timeout_seconds"] = self._push_timeout_spin.value()
+        remote = {
+            "remote_call_timeout_s": self._remote_call_timeout_spin.value(),
+            "remote_op_timeout_s": self._remote_op_timeout_spin.value(),
+            "remote_control_master": self._remote_control_master_cb.isChecked(),
+            "remote_auto_reconnect": self._remote_auto_reconnect_cb.isChecked(),
+        }
+        # Preserve a concurrent opt-out when saving unrelated edits.
+        c.update({key: value for key, value in remote.items() if self._config[key] != value})
         previous_ai = c.get("ai", {})
         c["ai"] = {
             **(previous_ai if isinstance(previous_ai, dict) else {}),
@@ -387,6 +443,7 @@ class SettingsDialog(QDialog):
         self._config = c
         self._hooks_allowed = allowed
         self.commit_hooks_saved.emit({key: c[key] for key in COMMIT_HOOK_SETTINGS_KEYS})
+        self.remote_settings_saved.emit({key: c[key] for key in REMOTE_SETTINGS_KEYS})
         self.settings_saved.emit({key: c[key] for key in SETTINGS_KEYS})
         self.accept()
 

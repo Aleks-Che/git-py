@@ -3,28 +3,20 @@ from __future__ import annotations
 
 from src.core.exceptions import DirtyWorkTreeError, GitError
 from src.core.pull_strategy import PullPreview
-from src.core.remote.mutation import ensure_writable, run
-from src.core.remote.ref_operations import _branch_ref, _oid, ensure_no_collisions
+from src.core.remote.mutation import ensure_writable
+from src.core.remote.ref_operations import (
+    _branch_ref,
+    _oid,
+    check_ref_locks,
+    check_visible_entries,
+    ensure_no_collisions,
+)
 from src.core.remote.repository import RemoteRepositoryManager
 from src.core.remote.sequences import merge_branch, rebase_branch
 from src.core.remote_targets import remote_targets
 
 _Head = tuple[str, str]
 _STALE = "HEAD or a branch changed since the operation. Review the current checkout."
-
-
-def _check_ref_locks(repo: RemoteRepositoryManager, current: str, other: _Head | None) -> None:
-    # reset --keep and checkout can update files and the index before
-    # discovering an existing ref lock. Git's verify-only transaction
-    # checks HEAD, its referent and the other branch without moving any.
-    checks = [f"verify HEAD\0{current}\0"]
-    if other and other[1] != "HEAD":
-        checks.append(f"verify {_branch_ref(other[1])}\0{other[0]}\0")
-    result = run(repo, ["update-ref", "-z", "--stdin"], stdin_bytes="".join(checks).encode(),
-                 check=False)
-    if result.returncode == 128 and b"cannot lock ref" in result.stderr.lower():
-        raise GitError("A branch changed or is locked. Check the server before retrying.")
-    result.raise_for_status()
 
 
 def check_history(
@@ -100,12 +92,11 @@ def check_history(
         results = results[:-2]
         if status.stdout:
             raise DirtyWorkTreeError("Cannot restore history with uncommitted changes.")
-        if any(row and not row.startswith(b"H ") for row in flags.stdout.split(b"\0")):
-            raise DirtyWorkTreeError("Check assume-unchanged or skip-worktree files first.")
+        check_visible_entries(flags.stdout)
     others, *paths = results
     for tree in paths:
         ensure_no_collisions(others.stdout, tree.stdout)
-    _check_ref_locks(repo, current, other)
+    check_ref_locks(repo, current, other)
 
 
 def pull_rebase_issue(repo: RemoteRepositoryManager, preview: PullPreview) -> str:

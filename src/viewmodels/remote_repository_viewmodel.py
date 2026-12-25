@@ -5,11 +5,16 @@ from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
 from src.core.conflict_resolution import ConflictSnapshot
 from src.core.discard import DiscardScope
-from src.core.exceptions import GitError, MergeConflictError, RebaseConflictError
+from src.core.exceptions import (
+    GitError,
+    MergeConflictError,
+    RebaseConflictError,
+    SshConnectionError,
+)
 from src.core.file_edit import TextFileSnapshot, decode_text_file
 from src.core.models import CommitInfo, FileChange, FileContent, FileStatus, RemoteInfo, StashInfo
 from src.core.pull_strategy import PullPreview
@@ -26,7 +31,12 @@ from src.core.remote.repository import RemoteRepositoryManager
 from src.core.remote.stash_files import stash_files
 from src.core.remote.transport import SshTransport
 from src.core.remote_targets import RemoteTargets, remote_targets
-from src.utils.config import load_author_signature, load_config, normalize_config
+from src.utils.config import (
+    REMOTE_SETTINGS_KEYS,
+    load_author_signature,
+    load_config,
+    normalize_config,
+)
 from src.utils.latest_worker import LatestWorker
 from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.commands import (
@@ -96,11 +106,45 @@ class RemotePreview:
 
 
 @dataclass(frozen=True)
+class _PausedConflict:
+    """Keep the confirmed operation until its first successful post-write read."""
+
+    operation: str
+    source_oid: str | None
+    origin: HistoryOrigin | None = None
+    stash: tuple[str, tuple[str, str], frozenset[bytes]] | None = None
+
+    @classmethod
+    def history(
+        cls, command: HistoryCommand, error: MergeConflictError | RebaseConflictError,
+    ) -> _PausedConflict:
+        if isinstance(error, RebaseConflictError):
+            operation = "rebase"
+        elif isinstance(command, CherryPickCommand):
+            operation = "cherry-pick"
+        elif isinstance(command, RevertCommand | RevertCommitCommand):
+            operation = "revert"
+        else:
+            operation = "merge"
+        return cls(operation, error.source_oid, command.remote_origin)
+
+    def matching_origin(self, state: dict | None) -> HistoryOrigin | None:
+        # Another client may abort and replace the operation while SSH is down.
+        if (state and self.origin and self.operation == state["operation"]
+                and self.source_oid == state["source_oid"]
+                and self.origin.target == (state["target_oid"], state["target_branch"])):
+            return self.origin
+        return None
+
+
+@dataclass(frozen=True)
 class WriteResult:
     state: dict
     snapshot: RemoteSnapshot | None
     warning: str = ""
     record: bool = True
+    disconnected: bool = False
+    paused: _PausedConflict | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +174,11 @@ class _RemoteGraphViewModel(GraphViewModel):
         rows = snapshot.rows if snapshot else []
         self._visible_shas = {row["sha"] for row in rows}
         self.graph_updated.emit(rows)
+
+
+def _lost_connection(error: Exception) -> bool:
+    # A partial result (e.g. creating a stash) can wrap the transport error.
+    return isinstance(error, SshConnectionError) or isinstance(error.__cause__, SshConnectionError)
 
 
 def _workdir_groups(raw: dict[str, int]) -> dict[str, list[FileChange]]:
@@ -176,6 +225,11 @@ def _snapshot(repo: RemoteRepositoryManager, limit: int) -> RemoteSnapshot:
 class RemoteRepositoryViewModel(QObject):
     """Keep the displayed snapshot separate from the manager used by a writer."""
 
+    _FIRST_RETRY_MS = 5_000
+    _MAX_RETRY_MS = 60_000
+
+    connection_changed = Signal()
+    recovery_notice = Signal(str)
     snapshot_changed = Signal()
     selection_changed = Signal()
     preview_changed = Signal()
@@ -193,16 +247,21 @@ class RemoteRepositoryViewModel(QObject):
         self, config: dict, parent: QObject | None = None, *, config_path: Path | None = None,
     ) -> None:
         super().__init__(parent)
-        self._timeout = config["remote_call_timeout_s"]
-        self._multiplex = config["remote_control_master"]
         self._page = config["graph_history_limit"]
         self._config = normalize_config(config)
+        self.connection_error = ""
+        self._after_reconnect = ""
+        self._retry_ms = self._FIRST_RETRY_MS
+        self._reconnect_timer = QTimer(self)
+        self._reconnect_timer.setSingleShot(True)
+        self._reconnect_timer.timeout.connect(self._auto_refresh)
         self._config_path = config_path
         self._backup_limit = self._config["discard_file_max_backup_bytes"]
         self._editor_limit = self._config["file_editor_max_bytes"]
         self.writing = False
         self._stale = False
         self._origin: HistoryOrigin | None = None
+        self._paused: _PausedConflict | None = None
         self._editors: dict[str, ConflictEditorViewModel] = {}
         self._active_editor: ConflictEditorViewModel | None = None
         self.graph = _RemoteGraphViewModel(parent=self, history_limit=self._page)
@@ -230,6 +289,66 @@ class RemoteRepositoryViewModel(QObject):
             worker.failed.connect(self._failed)
             worker.busy_changed.connect(self._activity)
 
+    @property
+    def remote_settings(self) -> dict:
+        return {key: self._config[key] for key in REMOTE_SETTINGS_KEYS}
+
+    @property
+    def auto_reconnect(self) -> bool:
+        return self._config["remote_auto_reconnect"]
+
+    @property
+    def offline(self) -> bool:
+        return bool(self.connection_error)
+
+    def apply_remote_settings(self, settings: dict) -> None:
+        """Only newly submitted jobs see the new timeouts and SSH options."""
+        previous = self.auto_reconnect
+        options = {key: settings[key] for key in REMOTE_SETTINGS_KEYS if key in settings}
+        normalized = normalize_config({**self.remote_settings, **options})
+        self._config.update({key: normalized[key] for key in REMOTE_SETTINGS_KEYS})
+        if self.offline and previous != self.auto_reconnect:
+            self._reset_retry()
+            self._schedule_retry()
+            self.connection_changed.emit()
+
+    def _reset_retry(self) -> None:
+        self._reconnect_timer.stop()
+        self._retry_ms = self._FIRST_RETRY_MS
+
+    def _connection(self) -> tuple[RepoTab, int, bool]:
+        return (
+            self.tab, self._config["remote_call_timeout_s"], self._config["remote_control_master"],
+        )
+
+    def _schedule_retry(self) -> None:
+        if self.tab and self.offline and self.auto_reconnect:
+            self._reconnect_timer.start(self._retry_ms)
+
+    def _set_connection_error(self, message: str) -> None:
+        changed = self.connection_error != message
+        self.connection_error = message
+        if self.offline:
+            self._stale = True
+            self._schedule_retry()
+            # Retire reads from before the disconnect. A direct connection
+            # listener may immediately retry or activate a different tab.
+            self._invalidate_reads()
+        else:
+            self._reset_retry()
+        if changed and self.connection_error == message:
+            self.connection_changed.emit()
+
+    def _auto_refresh(self) -> None:
+        # A lost response can mean a successful mutation. Never replay the command.
+        if not (self.tab and self.offline and self.auto_reconnect):
+            return
+        if self.busy:
+            self._schedule_retry()
+            return
+        self._retry_ms = min(self._MAX_RETRY_MS, 2 * self._retry_ms)
+        self._read_history(self.snapshot.limit if self.snapshot else self._page)
+
     def _activity(self) -> None:
         busy = (self.writing or self._history.busy or self._detail.busy
                 or self._review.busy or self._conflict_read.busy)
@@ -238,13 +357,28 @@ class RemoteRepositoryViewModel(QObject):
             self.busy_changed.emit(self.busy)
 
     def _failed(self, _key, error: Exception) -> None:
-        if self.sender() is self._history:
+        tab = self.tab
+        history = self.sender() is self._history
+        if history:
             self._stale = True
-        if self.sender() is self._detail and self.pending_sha:
-            self.show_workdir()
         # Never surface raw process arguments or a traceback in the window.
-        message = str(error) if isinstance(error, GitError) else "Cannot read SSH repository."
+        message = str(error) if isinstance(error, GitError) else ""
+        message = message or "Cannot read SSH repository."
+        if _lost_connection(error):
+            self._set_connection_error(message)
+        elif history:
+            self._set_connection_error("")
+        if self.tab is not tab or (self.offline and self._history.busy):
+            return
+        if self.pending_sha and not self._detail.busy:
+            self.show_workdir()
         self.error_occurred.emit(message)
+
+    def _invalidate_reads(self) -> None:
+        self._history.invalidate()
+        self._detail.invalidate()
+        self._review.invalidate()
+        self._conflict_read.invalidate()
 
     def activate(self, tab: RepoTab) -> None:
         if self.writing:
@@ -258,10 +392,10 @@ class RemoteRepositoryViewModel(QObject):
     def deactivate(self) -> None:
         if self.tab is None or self.writing:
             return
-        self._history.invalidate()
-        self._detail.invalidate()
-        self._review.invalidate()
-        self._conflict_read.invalidate()
+        self._set_connection_error("")
+        self._after_reconnect = ""
+        self._paused = None
+        self._invalidate_reads()
         self.tab = None
         self.snapshot = None
         self._update_conflicts(None)
@@ -273,6 +407,11 @@ class RemoteRepositoryViewModel(QObject):
 
     def refresh(self) -> None:
         if self.tab and not self.writing and not self._history.busy:
+            self._reset_retry()
+            if self.pending_sha:
+                self.show_workdir()
+            else:
+                self._detail.invalidate()
             self._review.invalidate()
             self._conflict_read.invalidate()
             self._read_history(self.snapshot.limit if self.snapshot else self._page)
@@ -283,14 +422,17 @@ class RemoteRepositoryViewModel(QObject):
             self._read_history(self.snapshot.limit + self._page, self.snapshot.manager)
 
     def _read_history(self, limit: int, previous: RemoteRepositoryManager | None = None) -> None:
-        tab, timeout, multiplex = self.tab, self._timeout, self._multiplex
+        tab, timeout, multiplex = self._connection()
         stash_conflict = self.snapshot.manager.stash_conflict if self.snapshot else None
+        if self._paused and self._paused.stash:
+            # The core checks HEAD and each remaining index stage before enabling resolution.
+            stash_conflict = self._paused.stash
 
         def read() -> RemoteSnapshot:
             validate_remote_path(tab.path)
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
                 if previous:
-                    repo = previous.reader(transport)
+                    repo = previous.reader(transport, timeout=timeout)
                 else:
                     repo = RemoteRepositoryManager(transport, timeout=timeout)
                     repo.stash_conflict = stash_conflict
@@ -302,8 +444,14 @@ class RemoteRepositoryViewModel(QObject):
     def _apply(self, key, snapshot: RemoteSnapshot, origin: HistoryOrigin | None = None) -> None:
         _, _, more = key
         previous = self.conflict_state()
+        if self._paused:
+            origin = self._paused.matching_origin(snapshot.conflict)
+            self._paused = None
         self._stale = False
         self.snapshot = snapshot
+        self._set_connection_error("")
+        if self.snapshot is not snapshot:
+            return  # The connection listener retired the tab during delivery.
         self._update_conflicts(previous, origin)
         self.pending_review = None
         self.branches.set_repository(snapshot.manager, refresh=False)
@@ -312,6 +460,9 @@ class RemoteRepositoryViewModel(QObject):
         self.snapshot_changed.emit()
         if not more:
             self.show_workdir()
+            if self._after_reconnect:
+                message, self._after_reconnect = self._after_reconnect, ""
+                self.recovery_notice.emit(message)
 
     def show_workdir(self) -> None:
         self.pending_sha = None
@@ -322,7 +473,7 @@ class RemoteRepositoryViewModel(QObject):
         self.selection_changed.emit()
 
     def select_commit(self, sha: str) -> None:
-        if not self.snapshot or self.writing:
+        if not self.snapshot or self.writing or self.offline:
             return
         if self.can_resolve:
             return
@@ -339,11 +490,12 @@ class RemoteRepositoryViewModel(QObject):
         self.groups = {}
         self._clear_preview()
         self.selection_changed.emit()
-        tab, repo, multiplex = self.tab, self.snapshot.manager, self._multiplex
+        tab, timeout, multiplex = self._connection()
+        repo = self.snapshot.manager
 
         def read() -> tuple[CommitInfo, list[FileChange], dict[str, str]]:
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
-                reader = repo.reader(transport)
+                reader = repo.reader(transport, timeout=timeout)
                 commit = reader.get_commit(sha)
                 if any(s.sha == commit.sha for s in reader.stash_list):
                     saved = stash_files(reader, commit.sha)
@@ -354,16 +506,17 @@ class RemoteRepositoryViewModel(QObject):
         self._detail.submit(sha, read)
 
     def open_file(self, path: str, staged: bool = False, *, content: bool = False) -> None:
-        if not self.snapshot or self.pending_sha or self.writing:
+        if not self.snapshot or self.pending_sha or self.writing or self.offline:
             return
         if self.preview and (self.preview.path, self.preview.staged) != (path, staged):
             self._clear_preview()
-        tab, repo, multiplex = self.tab, self.snapshot.manager, self._multiplex
+        tab, timeout, multiplex = self._connection()
+        repo = self.snapshot.manager
         sha = self._stash_revisions.get(path, self.commit.sha) if self.commit else None
 
         def read() -> RemotePreview:
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
-                reader = repo.reader(transport)
+                reader = repo.reader(transport, timeout=timeout)
                 if content:
                     data = reader.read_file_content(path, staged=staged, sha=sha)
                     return RemotePreview(path, staged, content=data)
@@ -423,7 +576,8 @@ class RemoteRepositoryViewModel(QObject):
 
     def write_task(self, command: GitCommand, action: str):
         """Freeze the UI's exact checkout. History never reuses a closed connection."""
-        tab, snap, multiplex = self.tab, self.snapshot, self._multiplex
+        tab, timeout, multiplex = self._connection()
+        snap = self.snapshot
         if not (tab and snap and command.is_remote and command._repo.path == snap.manager.path
                 and getattr(command._repo.transport, "target", None)
                 == getattr(snap.manager.transport, "target", None)):
@@ -435,7 +589,7 @@ class RemoteRepositoryViewModel(QObject):
 
         def write() -> WriteResult:
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
-                repo = snap.manager.reader(transport)
+                repo = snap.manager.reader(transport, timeout=timeout)
                 resuming = isinstance(current, RemoteConflictCommand) and action == "execute"
                 if not resuming:
                     verify_snapshot(repo)
@@ -445,7 +599,7 @@ class RemoteRepositoryViewModel(QObject):
                                 raise GitError("A selected branch changed. Review its new tip.")
                 repo.defer_refresh = True
                 current._repo = repo
-                paused = False
+                paused = None
                 try:
                     if action == "undo":
                         current.undo()
@@ -456,19 +610,25 @@ class RemoteRepositoryViewModel(QObject):
                         raise
                     if isinstance(current, StashCommand) and isinstance(error, MergeConflictError):
                         remember_stash_conflict(repo, error)
-                    elif not isinstance(current, HistoryCommand):
+                        paused = _PausedConflict(
+                            "stash", error.source_oid, stash=repo.stash_conflict,
+                        )
+                    elif isinstance(current, HistoryCommand):
+                        paused = _PausedConflict.history(current, error)
+                    else:
                         raise
-                    paused = True
                 repo.defer_refresh = False
                 warning = getattr(current, "warning", "") or ""
                 updated = None
+                disconnected = False
                 try:
                     repo.refresh()
                     if (isinstance(current, HistoryCommand) and action == "execute"
                             and not paused and (not resuming or current.finished)):
                         current.capture_remote_result()
                     updated = _snapshot(repo, snap.limit)
-                except Exception:
+                except Exception as exc:
+                    disconnected = _lost_connection(exc)
                     warning = (
                         "Conflict on the server. Refresh to load the operation."
                         if paused else
@@ -482,17 +642,23 @@ class RemoteRepositoryViewModel(QObject):
                     not isinstance(current, HistoryCommand) or action != "execute"
                     or bool(current.remote_result)
                 )
-                return WriteResult(state, updated, warning, record)
+                return WriteResult(state, updated, warning, record, disconnected, paused)
 
         return write
 
     def write_succeeded(self, command: GitCommand, action: str, result: WriteResult) -> None:
+        self._paused = result.paused
         if result.snapshot:
             origin = (command.remote_origin if isinstance(command, HistoryCommand)
                       and not result.warning else None)
             self._apply((self.tab.key, result.snapshot.limit, False), result.snapshot, origin)
         else:
             self._stale = True
+            if result.disconnected:
+                self._after_reconnect = (
+                    "The server processed the previous command. Review the refreshed working copy."
+                )
+            self._set_connection_error(result.warning if result.disconnected else "")
             self.show_workdir()
         if result.warning:
             self.error_occurred.emit(result.warning)
@@ -506,7 +672,15 @@ class RemoteRepositoryViewModel(QObject):
         # A timed-out SSH request may already have modified Git on the server.
         self._stale = True
         message = str(error) if isinstance(error, GitError) else "Cannot update SSH repository."
-        self.error_occurred.emit(f"{message} Refresh before retrying.")
+        if _lost_connection(error):
+            self._after_reconnect = (
+                "The operation may have completed. Check the result before retrying."
+            )
+            message += f" {self._after_reconnect}"
+            self._set_connection_error(message)
+        else:
+            message += " Refresh before retrying."
+        self.error_occurred.emit(message)
 
     def _request(self, command_type, *args, **kwargs) -> bool:
         if not self.can_write:
@@ -709,12 +883,13 @@ class RemoteRepositoryViewModel(QObject):
         """Read the exact bytes before presenting an editor or destructive confirmation."""
         if not self.can_write or not paths:
             return
-        tab, snap, multiplex = self.tab, self.snapshot, self._multiplex
+        tab, timeout, multiplex = self._connection()
+        snap = self.snapshot
         backup, limit, selected = self._backup_limit, self._editor_limit, tuple(paths)
 
         def read() -> FileReview:
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
-                repo = snap.manager.reader(transport)
+                repo = snap.manager.reader(transport, timeout=timeout)
                 if action == "discard":
                     status = repo.get_raw_status()
                     scope = DiscardScope(
@@ -869,11 +1044,12 @@ class RemoteRepositoryViewModel(QObject):
             self._active_editor = self._editors[path]
             self.conflict_editor_changed.emit(self._active_editor)
             return self._active_editor
-        tab, snap, multiplex = self.tab, self.snapshot, self._multiplex
+        tab, timeout, multiplex = self._connection()
+        snap = self.snapshot
 
         def read():
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
-                repo = snap.manager.reader(transport)
+                repo = snap.manager.reader(transport, timeout=timeout)
                 current = read_conflict_state(repo)
                 if not current or current["identity"] != state["identity"]:
                     raise GitError("The operation changed. Refresh the checkout.")

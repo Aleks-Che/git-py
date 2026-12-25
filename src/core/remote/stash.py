@@ -12,7 +12,14 @@ from src.core.remote.conflicts import conflicting_paths
 from src.core.remote.file_operations import review_discard
 from src.core.remote.index_operations import Entry, IndexChange, _entry, _paths
 from src.core.remote.mutation import ensure_writable, run, verify_snapshot
-from src.core.remote.ref_operations import _default_signature, _identity, _oid, ensure_no_collisions
+from src.core.remote.ref_operations import (
+    _default_signature,
+    _identity,
+    _oid,
+    check_ref_locks,
+    check_tree_index,
+    ensure_no_collisions,
+)
 from src.core.remote.repository import _LOG_OPTIONS, RemoteRepositoryManager
 from src.core.remote.sequences import _options as _merge_options
 from src.core.remote.transport import FILE_LIMIT
@@ -293,6 +300,11 @@ def _push(
     repo.write_verified = False
     if repo.get_raw_status() != status:
         raise GitError("Files changed before stashing. Review the working tree.")
+    if not staged:
+        # Whole-tree stash cleanup resets even assume-unchanged files that
+        # were omitted from both the captured selection and the stash itself.
+        check_tree_index(repo, require_clean=False)
+        check_ref_locks(repo, repo.head_info()[0])
     before = [s.sha for s in repo.stash_list]
     try:
         result = run(repo, args, check=False)

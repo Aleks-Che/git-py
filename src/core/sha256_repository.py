@@ -14,11 +14,11 @@ from src.core.models import (
     BranchInfo,
     CommitInfo,
     FileChange,
-    FileStatus,
     RemoteInfo,
     StashInfo,
     TagInfo,
 )
+from src.core.name_status import file_pathspecs, parse_name_status, patch_pathspecs
 
 
 def _git(
@@ -153,8 +153,10 @@ class Sha256Repository:
         targets = {ref: sha for ref, sha, *_ in records}
         branches = []
         for ref, sha, head, upstream, track in records:
-            remote = ref.startswith("refs/remotes/")
             name = ref.split("/", 2)[2]
+            if ref.startswith("refs/remotes/"):
+                branches.append(BranchInfo(name, is_remote=True, upstream=name, target_sha=sha))
+                continue
             ahead = behind = None
             tip = targets.get(upstream)
             if tip:
@@ -162,7 +164,7 @@ class Sha256Repository:
                 ahead = int(counts.get("ahead", 0))
                 behind = int(counts.get("behind", 0))
             tracking = upstream.split("/", 2)[2] if upstream else None
-            branches.append(BranchInfo(name, head == "*", remote, tracking, sha, tip,
+            branches.append(BranchInfo(name, head == "*", False, tracking, sha, tip,
                                        ahead, behind))
         return branches
 
@@ -194,29 +196,43 @@ class Sha256Repository:
 
     def commit_diff(self, revision: str, options: list[str], paths: list[str]) -> bytes:
         sha = self.resolve(revision)
-        return self.git("show", "--format=", "--no-notes", "--no-show-signature", "--no-color",
-                        "--no-ext-diff", "--no-textconv", "--root", "--diff-merges=first-parent",
-                        "--no-renames", *options, sha, "--", *paths)
+        show = (
+            "-c", "core.quotePath=false", "show", "--format=", "--no-notes", "--no-show-signature",
+            "--no-color", "--no-ext-diff", "--no-textconv", "--root", "--diff-merges=first-parent",
+            "--find-renames",
+        )
+        if len(paths) == 1:
+            # A pathspec on just one end of a rename turns it into a deletion
+            # or addition. Inspect only names before requesting the selected patch.
+            path = paths[0]
+            if not isinstance(path, str) or not path or "\0" in path:
+                raise GitError("Expected a file path relative to the repository.")
+            names = self.git(*show, "--name-status", "-z", sha, "--")
+            paths = patch_pathspecs(parse_name_status(names), path)
+            if not paths:
+                return b""
+            show = ("--no-literal-pathspecs", *show)
+        return self.git(*show, *options, sha, "--", *paths)
 
     def changes(self, revision: str) -> list[FileChange]:
-        flags = {"A": FileStatus.NEW, "D": FileStatus.DELETED, "T": FileStatus.TYPE_CHANGED,
-                 "M": FileStatus.MODIFIED}
         data = self.commit_diff(revision, ["--name-status", "-z"], [])
-        return [FileChange(path, flags.get(status, FileStatus.MODIFIED))
-                for status, path in _records(data, 2)]
+        return [FileChange(c.path, c.status) for c in parse_name_status(data)]
 
     def blob(self, revision: str | None, path: str, limit: int | None = None) -> bytes:
         """Read a regular file by immutable object ID, checking size before loading it."""
         if revision is None:
-            data = self.git("ls-files", "--stage", "-z", "--", path)
+            data = self.git("--no-literal-pathspecs", "ls-files", "--stage", "-z", "--",
+                            *file_pathspecs(path))
         else:
             data = self.git("ls-tree", "-z", revision, "--", path)
         header, _, filename = data.removesuffix(b"\0").partition(b"\t")
-        if not header:
+        if not header or header.startswith(b"040000 tree "):
             raise KeyError(path)
         if os.fsdecode(filename) != path:
             raise GitError(f"Expected a single regular file at {path!r}.")
         mode, second, third = header.split()
+        if revision is None and third != b"0":
+            raise GitError(f"Resolve the index conflict for {path!r} before previewing it.")
         if mode not in (b"100644", b"100755"):
             raise GitError("Preview supports regular files, not symlinks or submodules.")
         oid = (second if revision is None else third).decode("ascii")

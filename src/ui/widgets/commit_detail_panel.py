@@ -856,8 +856,10 @@ def _format_info(
             else ""
         )
         parts.append(f"<b>Committer:</b> {committer}{cemail}")
-    if info.author_time:
-        parts.append(f"<b>Committed:</b> {_format_time(info.author_time)}")
+    if info.author_time and info.author_time != info.committer_time:
+        parts.append(f"<b>Authored:</b> {_format_time(info.author_time)}")
+    if info.committer_time:
+        parts.append(f"<b>Committed:</b> {_format_time(info.committer_time)}")
     if info.sha:
         short = info.short_sha or info.sha[:7]
         # SHA values are hex strings — ``html.escape`` is a no-op on

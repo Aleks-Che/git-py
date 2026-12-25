@@ -51,6 +51,9 @@ ignore = []
 testpaths = ["tests"]
 pythonpath = ["src"]
 qt_api = "pyside6"
+markers = [
+    "ssh_live: read an existing repository over SSH using GIT_PY_SSH_TEST_TARGET",
+]
 filterwarnings = [
     "ignore::DeprecationWarning",
 ]

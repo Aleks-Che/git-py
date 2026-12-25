@@ -112,9 +112,11 @@ def test_clone_dialog_to_server_tab_and_back(
     assert not ssh_vm.list_remotes()
     assert window._action_manage_remotes.isEnabled()
     assert host in window._action_manage_remotes.toolTip()
+    assert window._action_find_commits.isEnabled()
     assert not any(action.isEnabled() for action in [
         window._action_fetch, window._action_pull, window._action_push, window._action_undo,
-        window._action_worktrees, *window._history_actions(),
+        window._action_worktrees,
+        *(a for a in window._history_actions() if a is not window._action_find_commits),
     ])
     assert ssh_vm.repository_manager() is None
     if configured:

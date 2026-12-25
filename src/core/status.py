@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 
 import pygit2
 
@@ -89,22 +90,32 @@ def read_status_git(
         "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
     ):
         env.pop(key, None)
+    command = [
+        "git", "--no-optional-locks", f"--git-dir={git_dir}", f"--work-tree={workdir}", *args,
+    ]
+    deadline = time.monotonic() + 30
     try:
-        completed = subprocess.run(
-            [
-                "git", "--no-optional-locks", f"--git-dir={git_dir}",
-                f"--work-tree={workdir}", *args,
-            ],
-            cwd=workdir, env=env, input=stdin, capture_output=True, check=False, timeout=30,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
+        # Git for Windows can briefly fail to open a newly replaced index.
+        # Retry only this read, within the original timeout. Never replay a mutation.
+        for delay in (0, 0.025, 0.075):
+            if delay:
+                time.sleep(delay)
+            completed = subprocess.run(
+                command, cwd=workdir, env=env, input=stdin, capture_output=True, check=False,
+                timeout=max(0, deadline - time.monotonic()),
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            )
+            if completed.returncode in allowed:
+                return completed.stdout
+            if os.name != "nt" or not completed.stderr.rstrip().endswith(
+                b"index file open failed: Permission denied"
+            ):
+                break
     except FileNotFoundError as exc:
         raise GitNotInstalledError("`git` CLI is not in PATH.") from exc
     except subprocess.TimeoutExpired as exc:
         raise GitError("Reading Git status timed out after 30s.") from exc
     except OSError as exc:
         raise GitError(f"Cannot read Git status: {exc}") from exc
-    if completed.returncode not in allowed:
-        message = completed.stderr.decode("utf-8", errors="replace").strip()
-        raise GitError(f"Cannot read Git status: {message}")
-    return completed.stdout
+    message = completed.stderr.decode("utf-8", errors="replace").strip()
+    raise GitError(f"Cannot read Git status: {message}")

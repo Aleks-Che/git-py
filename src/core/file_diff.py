@@ -7,6 +7,7 @@ from pathlib import Path
 import pygit2
 
 from src.core.exceptions import GitError
+from src.core.name_status import file_pathspecs
 from src.core.repository import RepositoryManager
 
 # Full-document callers may request INT_MAX. libgit2's hunk merging uses
@@ -44,7 +45,7 @@ def workdir_file_diff(
         elif manager.get_raw_status().get(path) == pygit2.GIT_STATUS_WT_NEW:
             return manager.cli.git(*args, "--no-index", "--", os.devnull, path,
                                    allowed=(0, 1)).decode("utf-8", "replace")
-        return manager.cli.text(*args, "--", path)
+        return manager.cli.text("--no-literal-pathspecs", *args, "--", *file_pathspecs(path))
     repo = manager.repo
     full = Path(repo.workdir) / path if repo.workdir else None
     try:

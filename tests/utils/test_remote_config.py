@@ -16,11 +16,16 @@ def test_invalid_ssh_timeouts_fall_back_to_defaults(bad):
     assert config["remote_control_master"] == (os.name == "posix")
 
 
+@pytest.mark.parametrize("bad", [1, "true", None, [], {"enabled": True}])
+def test_auto_reconnect_requires_a_boolean_opt_in(bad):
+    assert normalize_config({"remote_auto_reconnect": bad})["remote_auto_reconnect"] is False
+
+
 def test_ssh_timeouts_persist_independently_of_local_push(tmp_path):
     path = tmp_path / "settings.json"
     values = {
         "remote_call_timeout_s": 9, "remote_op_timeout_s": 600, "remote_control_master": False,
-        "push_timeout_seconds": 567,
+        "remote_auto_reconnect": True, "push_timeout_seconds": 567,
     }
     save_config(path, values)
     config = load_config(path)

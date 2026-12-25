@@ -126,13 +126,17 @@ class RemoteRepositoryManager(RemoteFilesMixin):
             self._closed = True
             self.transport.close()
 
-    def reader(self, transport: CommandTransport) -> RemoteRepositoryManager:
+    def reader(
+        self, transport: CommandTransport, *, timeout: float | None = None,
+    ) -> RemoteRepositoryManager:
         if self._snapshot is None:
             raise GitError("No repository snapshot is available.")
         if (transport.path != self.path
                 or getattr(transport, "target", None) != getattr(self.transport, "target", None)):
             raise GitError("The new reader must use the same server and repository.")
-        other = RemoteRepositoryManager(transport, timeout=self.timeout)
+        other = RemoteRepositoryManager(
+            transport, timeout=self.timeout if timeout is None else timeout,
+        )
         other._snapshot = self._snapshot
         other._commits = self._commits.copy()
         other._count = self._count
@@ -297,6 +301,11 @@ class RemoteRepositoryManager(RemoteFilesMixin):
         history = parsers.parse_log(data)
         self._commits.update((commit.sha, _copy(commit)) for commit in history)
         return history
+
+    def cached_commit(self, sha: str) -> CommitInfo | None:
+        """Return a graph record without ever starting a remote command."""
+        commit = self._commits.get(sha)
+        return _copy(commit) if commit is not None else None
 
     def get_commit(self, sha: str) -> CommitInfo:
         snapshot = self._state

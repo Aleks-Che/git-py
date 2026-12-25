@@ -18,7 +18,7 @@ from pathlib import Path
 import pygit2
 from PySide6.QtCore import QObject, QThreadPool, Signal
 
-from src.core.exceptions import GitError
+from src.core.exceptions import GitError, SshConnectionError
 from src.core.graph_v2 import (
     BRANCH_PALETTE,
     _build_branch_refs_map,
@@ -332,6 +332,11 @@ class GraphViewModel(QObject):
         # thread for every chip.
         self._update_branch_priority_cache()
         self.graph_updated.emit(rows)
+
+    @property
+    def page_size(self) -> int:
+        """Number of additional commits requested when the graph is expanded."""
+        return self._page_size
 
     def load_more_commits(self) -> None:
         """Grow the visible history by one page and re-emit the layout.
@@ -708,6 +713,9 @@ class GraphViewModel(QObject):
             status = (
                 repo.get_status() if raw_status is None else repo.get_status_from_raw(raw_status)
             )
+        except SshConnectionError:
+            # The SSH session needs the exception type to decide whether to reconnect.
+            raise
         except GitError as exc:
             return [], str(exc)
 

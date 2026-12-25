@@ -4,7 +4,7 @@ import pytest
 from src.core.blame import read_blame
 from src.core.exceptions import GitError, RepositoryNotFoundError
 from src.core.file_history import read_file_history, read_file_revision
-from src.core.models import FileStatus
+from src.core.models import FileChange, FileStatus
 from src.core.operations import add_remote, fetch, list_remotes, push
 from src.core.repository import RepositoryManager
 from src.core.staged_diff import read_staged_snapshot, staged_identity
@@ -68,9 +68,59 @@ def test_sha256_remote_with_matching_format(repo256, tmp_path_factory):
     branch = next(b for b in mgr.branches if b.is_head)
     assert branch.ahead == branch.behind == 0
     assert branch.upstream_sha == git(remote, "rev-parse", "HEAD")
+    tracking = next(b for b in mgr.branches if b.is_remote)
+    assert tracking.name == tracking.upstream == "origin/main"
+    assert tracking.target_sha == branch.upstream_sha
     bare = RepositoryManager(str(remote))
     assert bare.is_bare and bare.head_commit.sha == mgr.head_commit.sha
     assert bare.get_status() == []
+
+
+def test_sha256_commit_rename_selects_either_literal_path_only(repo256):
+    source, destination = "-old [1].txt", "новый [1].txt"
+    neighbours = ("-old 1.txt", "новый 1.txt")
+    content = b"keep this long line\nand this second line\noriginal\n"
+    (repo256 / source).write_bytes(content)
+    for path in neighbours:
+        (repo256 / path).write_bytes(b"other file\n")
+    git(repo256, "add", ".")
+    git(repo256, "commit", "-m", "root")
+    git(repo256, "--literal-pathspecs", "mv", "--", source, destination)
+    (repo256 / destination).write_bytes(content.replace(b"original", b"edited"))
+    for path in neighbours:
+        (repo256 / path).write_bytes(b"unrelated edit\n")
+    git(repo256, "commit", "-am", "move and edit")
+    git(repo256, "config", "diff.renames", "false")
+    manager = RepositoryManager(str(repo256))
+    changes = manager.get_commit_changes("HEAD")
+    assert len(changes) == 3 and FileChange(destination, FileStatus.RENAMED) in changes
+    full = manager.get_commit_diff_text("HEAD", context_lines=0)
+    assert full.count("diff --git ") == 3 and "unrelated edit" in full
+    selected = manager.get_commit_file_diff_text("HEAD", destination, context_lines=0)
+    assert selected == manager.get_commit_file_diff_text("HEAD", source, context_lines=0)
+    assert selected in full and selected.count("diff --git ") == 1
+    assert f"rename from {source}\nrename to {destination}\n" in selected
+    assert "-original\n+edited\n" in selected
+    assert "unrelated edit" not in selected and "@@ -3 +3 @@" in selected
+    assert manager.get_commit_file_diff_text("HEAD", "missing") == ""
+    with pytest.raises(GitError):
+        manager.get_commit_file_diff_text("HEAD", "\0")
+
+
+def test_sha256_single_conflict_stage_never_serves_as_index_or_deletion(repo256):
+    (repo256 / "file").write_bytes(b"committed\n")
+    git(repo256, "add", "file")
+    git(repo256, "commit", "-m", "root")
+    oid = git(repo256, "rev-parse", "HEAD:file")
+    # One remaining side of an unmerged entry still has no stage zero.
+    subprocess.run(
+        ["git", "update-index", "--index-info"], cwd=repo256, check=True,
+        input=f"0 {'0' * 64}\tfile\n100644 {oid} 2\tfile\n".encode(),
+    )
+    manager = RepositoryManager(str(repo256))
+    with pytest.raises(GitError, match="conflict"):
+        manager.read_file_content("file", staged=True)
+    assert git(repo256, "ls-files", "-u") == f"100644 {oid} 2\tfile"
 
 
 def test_staged_ai_snapshot_uses_only_index_and_tracks_head(repo256):

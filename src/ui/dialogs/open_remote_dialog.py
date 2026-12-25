@@ -12,7 +12,7 @@ from src.ui.dialogs.ssh_repository_dialog import SshRepositoryDialog
 
 
 class OpenRemoteDialog(SshRepositoryDialog):
-    """Request a read-only view of a repository on an SSH server."""
+    """Request a repository session on an SSH server."""
 
     remote_open_requested = Signal(object, str)  # SshTarget, remote_path
 
@@ -23,7 +23,7 @@ class OpenRemoteDialog(SshRepositoryDialog):
         self.setWindowTitle("Open Remote Repository")
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
-        intro = QLabel("Browse an existing Git repository over SSH in read-only mode.")
+        intro = QLabel("Open an existing Git repository over SSH. Changes are made on the server.")
         intro.setWordWrap(True)
         layout.addWidget(intro)
         form = QFormLayout()

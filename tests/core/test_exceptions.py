@@ -18,6 +18,7 @@ from src.core.exceptions import (
     NetworkError,
     RebaseConflictError,
     RepositoryNotFoundError,
+    SshConnectionError,
 )
 
 
@@ -30,6 +31,7 @@ def test_git_error_is_base_for_all_domain_errors() -> None:
         RebaseConflictError,
         AuthError,
         NetworkError,
+        SshConnectionError,
         GitNotInstalledError,
     ):
         assert issubclass(cls, GitError), f"{cls.__name__} must inherit GitError"
@@ -71,6 +73,7 @@ def test_exceptions_module_does_not_pull_pyside6() -> None:
         (RebaseConflictError, "rebase conflict"),
         (AuthError, "auth"),
         (NetworkError, "dns"),
+        (SshConnectionError, "host unreachable"),
         (GitNotInstalledError, "no git"),
     ],
 )

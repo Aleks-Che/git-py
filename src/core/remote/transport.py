@@ -23,6 +23,7 @@ from src.core.exceptions import (
     RebaseConflictError,
     RemoteTransportError,
     RepositoryNotFoundError,
+    SshConnectionError,
 )
 from src.core.remote.progress import stream_network
 from src.core.remote.target import (
@@ -74,6 +75,12 @@ _FILTER_KEYS = (
 )
 _CREATE_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 _CONFLICT = re.compile(rb"^(?:(?:fatal|error): )?conflict\b", re.MULTILINE | re.IGNORECASE)
+_CONNECTION_FAILURES = (
+    b"connection reset", b"connection closed", b"closed by remote host", b"broken pipe",
+    b"connection aborted", b"connection failed", b"failed to connect", b"no route to host",
+    b"network is unreachable", b"network unreachable", b"host is down", b"host unreachable",
+    b"network is down", b"disconnected from", b"lost connection",
+)
 _ENV_KEYS = {
     "PATH", "HOME", "USER", "LOGNAME", "USERPROFILE", "SYSTEMROOT", "COMSPEC",
     "WINDIR", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP", "TMPDIR", "LOCALAPPDATA",
@@ -142,6 +149,14 @@ def raise_for_status(
         raise AuthError("SSH host key verification failed. Verify the key in known_hosts.")
     if b"bad configuration option" in error:
         raise RemoteTransportError("Check your OpenSSH version and SSH configuration.")
+    if b"fatal: cannot change to" in error or b"fatal: cannot chdir to" in error:
+        raise RepositoryNotFoundError(
+            "Cannot open the repository directory. Check the path and directory permissions."
+        )
+    if b"detected dubious ownership" in error:
+        raise RepositoryNotFoundError(
+            "Git refused to open the repository. Check its ownership on the Git host."
+        )
     if b"destination path" in error and b"already exists" in error:
         raise RemoteTransportError("The destination is not empty. Choose another directory.")
     if b"could not create work tree" in error or b"could not create leading directories" in error:
@@ -155,22 +170,33 @@ def raise_for_status(
         raise AuthError(
             "Git access denied. Check repository permissions and credentials on the Git host."
         )
-    if b"timed out" in error or b"connection timeout" in error:
-        raise NetworkError("Connection timed out. Check the host, port and network.")
-    if (code == 255 and ssh) or any(part in error for part in (
-        b"could not resolve", b"connection refused", b"connection reset",
-        b"connection closed", b"no route to host", b"network is unreachable",
-        b"failed to connect", b"connection aborted", b"ssl certificate problem",
-    )):
-        raise NetworkError("Connection failed. Check the host, port, SSH settings and network.")
+    # Git on the server can itself invoke ssh to reach an upstream. Only a
+    # connection diagnostic from the outer OpenSSH process warrants reconnect.
+    timed_out = b"timed out" in error or b"connection timeout" in error
+    unknown_host = b"could not resolve" in error or b"name resolution" in error
+    refused = b"connection refused" in error
+    disconnected = any(part in error for part in _CONNECTION_FAILURES)
+    if ssh and code == 255:
+        if timed_out:
+            raise SshConnectionError("SSH connection timed out. Check the host, port and network.")
+        if unknown_host:
+            raise SshConnectionError("Cannot resolve the SSH host. Check the host name and DNS.")
+        if refused:
+            raise SshConnectionError("SSH connection refused. Check the port and SSH service.")
+        if disconnected:
+            raise SshConnectionError("SSH server unreachable. Check the network and reconnect.")
+        raise RemoteTransportError("SSH command failed. Check your SSH settings and server access.")
+    if timed_out:
+        raise NetworkError("Git connection timed out. Check upstream availability.")
+    if unknown_host or refused or disconnected or b"ssl certificate problem" in error:
+        raise NetworkError("Git cannot reach the upstream. Check its URL and network access.")
     # A missing repository can itself be named "conflict". Match the diagnostic
     # prefix so clone failures never route the user to the merge resolver.
     if code in (1, 128) and (_CONFLICT.search(error) or _CONFLICT.search(result.stdout[-16384:])):
         if "rebase" in git_args or b"rebase" in error:
             raise RebaseConflictError("Rebase stopped due to conflicts.")
         raise MergeConflictError("Merge stopped due to conflicts.")
-    if (b"not a git repository" in error or b"repository not found" in error
-            or b"cannot change to" in error):
+    if b"not a git repository" in error or b"repository not found" in error:
         raise RepositoryNotFoundError("Cannot open the repository. Check the path and access.")
     raise RemoteTransportError(f"Git command failed with exit code {code}.")
 
@@ -486,7 +512,7 @@ unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY
 unset GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_EXTERNAL_DIFF
 case "$1" in -*) dir="./$1" ;; *) dir="$1" ;; esac
 shift
-cd -P "$dir" || { echo 'fatal: cannot change to repository' >&2; exit 128; }
+cd -P "$dir" 2>/dev/null || { echo 'fatal: cannot change to repository' >&2; exit 128; }
 """
 
 # Only key names are inspected, on the host. Map embedded newlines to '='

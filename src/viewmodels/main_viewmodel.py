@@ -4432,7 +4432,7 @@ class MainViewModel(QObject):
     @_guard_mutation
     def clone_remote(self, target: SshTarget, remote_path: str, url: str) -> None:
         """Create a checkout on the chosen host. Only the UI opens the resulting tab."""
-        config = load_config(self._config_path or default_config_path())
+        config = self.remote.remote_settings
         command = RemoteCloneCommand(
             target, remote_path, url, config["remote_call_timeout_s"],
             config["remote_op_timeout_s"], config["remote_control_master"],

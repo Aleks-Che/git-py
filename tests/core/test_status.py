@@ -168,11 +168,15 @@ def test_reader_disables_index_writes_and_console_windows(committed_repo, monkey
     (OSError("access denied"), GitError),
     (subprocess.TimeoutExpired("git", 30), GitError),
     (subprocess.CompletedProcess([], 128, b"", b"bad index"), GitError),
+    (subprocess.CompletedProcess([], 128, b"", b"fatal: config: Permission denied"), GitError),
 ])
 def test_failures_surface_without_falling_back_to_blocking_status(
     committed_repo, monkeypatch, failure, expected,
 ):
+    calls = []
+
     def run(*args, **kwargs):
+        calls.append(args)
         if isinstance(failure, Exception):
             raise failure
         return failure
@@ -180,3 +184,47 @@ def test_failures_surface_without_falling_back_to_blocking_status(
     monkeypatch.setattr("src.core.status.subprocess.run", run)
     with pytest.raises(expected):
         committed_repo.get_raw_status()
+    assert len(calls) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows index sharing")
+@pytest.mark.parametrize("release_after_first_read", [True, False])
+def test_index_read_sharing_violation_is_bounded(
+    committed_repo, monkeypatch, release_after_first_read,
+):
+    import _winapi
+
+    from src.core.status import read_status
+
+    repo = committed_repo.repo
+    (Path(repo.workdir) / "pending.txt").write_bytes(b"keep")
+    index = Path(repo.path) / "index"
+    before = index.read_bytes()
+    handle = _winapi.CreateFile(
+        str(index), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0,
+    )
+    original = subprocess.run
+    results = []
+
+    def run(args, **kwargs):
+        nonlocal handle
+        result = original(args, **kwargs)
+        results.append(result.returncode)
+        if release_after_first_read and handle is not None:
+            _winapi.CloseHandle(handle)
+            handle = None
+        return result
+
+    try:
+        monkeypatch.setattr("src.core.status.subprocess.run", run)
+        if release_after_first_read:
+            assert read_status(repo) == {"pending.txt": pygit2.GIT_STATUS_WT_NEW}
+            assert results == [128, 0]
+        else:
+            with pytest.raises(GitError, match="index file open failed"):
+                read_status(repo)
+            assert results == [128, 128, 128]
+    finally:
+        if handle is not None:
+            _winapi.CloseHandle(handle)
+    assert index.read_bytes() == before

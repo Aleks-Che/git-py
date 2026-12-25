@@ -19,7 +19,7 @@ class SearchBar(QLineEdit):
     more_requested = Signal()
     clear_requested = Signal()
 
-    def __init__(self, parent=None) -> None:
+    def __init__(self, parent=None, *, filters: bool = True) -> None:
         super().__init__(parent)
         self._filter_description = ""
         self.setToolTip("Search by SHA, message, author or email. Enter / Shift+Enter to navigate.")
@@ -33,6 +33,7 @@ class SearchBar(QLineEdit):
         self._next = self._button("↓", "Next (Enter)")
         self._more = self._button("More", "Search older commits")
         self._filters = self._button("Filters", "Search filters and presets")
+        self._filters.setVisible(filters)
         self._filters.setIconSize(QSize(14, 14))
         self._filters.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self._clear = self._button("×", "Clear (Esc)")

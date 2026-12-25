@@ -122,6 +122,11 @@ def test_switching_back_preserves_local_draft_and_local_api(qtbot, config):
         clone.click()
     assert emitted.args == [dialog.url(), str(Path("local/path/local"))]
 
+    reopened = _show(qtbot)
+    _remote(reopened)
+    assert reopened._server_combo.count() == 1
+    assert reopened._server_combo.currentData().host == "changed"
+
 
 @pytest.mark.parametrize("data", [b"", b"Include hosts\nHost *", b"Host bad\n Port -1"])
 def test_present_config_with_no_named_hosts_has_manual_fallback(qtbot, config, data):
