@@ -1,4 +1,4 @@
-"""``QRunnable`` wrapper for long-running Git operations on a thread pool.
+"""Callable for long-running Git operations on a Qt thread pool.
 
 Per ``docs/DEVELOPMENT_RULES.md`` (section 3), network or long-running
 ops (push, pull, fetch, clone, rebase, large merges) MUST run off the
@@ -10,11 +10,10 @@ work callable, so the UI can route on the actual type
 (``MergeConflictError`` vs generic ``GitError`` vs ``AuthError``)
 rather than guessing from a stringified message (R2.2 C7/M8/M25).
 
-``setAutoDelete(False)`` keeps the runnable alive while the UI holds
-a strong reference through :attr:`_active_workers` — without this,
-the runnable can be deleted before the queued result signal is
-delivered, causing Qt to fire ``RuntimeError: wrapped C/C++ object
-of type AsyncWorker has been deleted`` during teardown.
+Pass the Python callable to ``QThreadPool.start``. Qt owns a short-lived
+runnable for the call, while the ViewModel owns the worker through delivery
+of its queued signals. With a non-auto-deleting QRunnable, PySide6 keeps a
+reference in the pool for every completed job, including each idle poll.
 
 Usage::
 
@@ -29,7 +28,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
-from PySide6.QtCore import QObject, QRunnable, Signal, Slot
+from PySide6.QtCore import QCoreApplication, QMetaObject, QObject, Qt, QThread, Signal
 from shiboken6 import isValid
 
 
@@ -49,23 +48,19 @@ class _WorkerSignals(QObject):
     lifespan_finished = Signal()  # unconditional lifecycle hook (no payload)
 
 
-class AsyncWorker(QRunnable):
-    """Run ``fn(*args, **kwargs)`` on the global ``QThreadPool``."""
+class AsyncWorker:
+    """Run ``fn(*args, **kwargs)`` once in the caller's chosen thread pool."""
 
     def __init__(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
-        super().__init__()
-        # ``setAutoDelete(False)`` so the instance survives until the
-        # owning ``MainViewModel`` explicitly drops its reference in
-        # ``_on_async_finished``.  Pending signals still queued
-        # across the thread boundary will then be delivered against
-        # a live QObject, fixing the teardown crash (R2.2).
-        self.setAutoDelete(False)
         self._fn = fn
         self._args = args
         self._kwargs = kwargs
-        self.signals = _WorkerSignals()
+        # A fast UI can release the last application reference while the pool
+        # is still returning from emit(). Keep destruction on the owner thread.
+        app = QCoreApplication.instance()
+        parent = app if app is not None and app.thread() == QThread.currentThread() else None
+        self.signals = _WorkerSignals(parent)
 
-    @Slot()
     def run(self) -> None:
         """Execute ``fn`` on a worker thread, surfacing results via signals."""
         # During QApplication shutdown Qt can delete the signal source while
@@ -88,3 +83,12 @@ class AsyncWorker(QRunnable):
             # the caller's argument shape.
             if isValid(self.signals):
                 self.signals.lifespan_finished.emit()
+            # Queue disposal only after *all* callbacks have been posted. A
+            # direct deleteLater() can invalidate sender() before delivery.
+            # Deleting the source releases callbacks that capture this worker.
+            if isValid(self.signals):
+                QMetaObject.invokeMethod(
+                    self.signals, "deleteLater", Qt.ConnectionType.QueuedConnection,
+                )
+
+    __call__ = run

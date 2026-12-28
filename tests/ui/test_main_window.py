@@ -6,10 +6,12 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pygit2
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QHoverEvent
 from PySide6.QtWidgets import QApplication
 from src.core.repository import RepositoryManager
 from src.ui.main_window import MainWindow
+from src.ui.widgets.repository_page import _ToastTimer
 from src.utils.config import save_config
 
 
@@ -48,6 +50,24 @@ def test_main_window_builds(qtbot) -> None:
     assert window.windowTitle() == "git-py"
     assert window.isVisible()
     window.close()
+
+
+def test_repeated_toasts_use_one_timer_type_and_pause_on_hover(qtbot, qapp):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    for message in ("First error", "Second error"):
+        window._show_toast(message)
+        toast = window._toast_label
+        timer = toast.findChild(_ToastTimer)
+        assert timer.isActive() and timer.isSingleShot()
+        point = QPointF(1, 1)
+        qapp.sendEvent(toast, QHoverEvent(QEvent.Type.HoverEnter, point, point, point))
+        assert not timer.isActive()
+        qapp.sendEvent(toast, QHoverEvent(QEvent.Type.HoverLeave, point, point, point))
+        assert timer.isActive() and timer.interval() == 12_000
+    timer.timeout.emit()
+    assert window._toast_label is None
 
 
 def test_app_activation_refreshes_repository(qtbot) -> None:

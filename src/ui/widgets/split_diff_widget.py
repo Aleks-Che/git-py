@@ -24,8 +24,11 @@ class SplitDiffWidget(QSplitter):
             pane = QWidget()
             layout = QVBoxLayout(pane)
             layout.setContentsMargins(0, 0, 0, 0)
-            layout.setSpacing(2)
-            layout.addWidget(QLabel(label))
+            layout.setSpacing(0)
+            heading = QLabel(label)
+            heading.setObjectName("diffColumnHeader")
+            heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            layout.addWidget(heading)
             layout.addWidget(editor, 1)
             editor.setAccessibleName(label)
             # Keep both viewports the same height when only one side has long lines.

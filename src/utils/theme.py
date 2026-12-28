@@ -448,6 +448,11 @@ QToolBar#stash-toolbar QToolButton:enabled,
 QToolButton[gitAction="stash_push"]:enabled {{ color: {stash_text}; }}
 QToolBar[gitGroup="true"] QToolButton:enabled:focus {{ border-color: {border_focus}; }}
 QFrame#git-group-divider {{ background: {border}; border: none; }}
+QLabel#diffColumnHeader {{
+    background: {bg_panel};
+    border-top: 1px solid {border};
+    padding: 4px 0;
+}}
 QLabel[gitCount] {{
     font-size: 10px;
     font-weight: bold;

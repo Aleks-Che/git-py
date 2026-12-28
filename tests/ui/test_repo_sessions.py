@@ -107,6 +107,53 @@ def _commit(qtbot, window, subject):
     return repo.head_commit.sha
 
 
+def test_hidden_local_pages_poll_less_and_catch_up_on_return(qtbot, tmp_path, committed_repo):
+    config = tmp_path / "monitor.json"
+    save_config(config, {"worktree_refresh_interval_ms": 10_000, "auto_fetch_enabled": False})
+    win = _show_window(qtbot, config)
+    win.set_repository(committed_repo)
+    first = win.main_view_model()
+    qtbot.waitUntil(lambda: not first.is_busy())
+    timer = first._worktree_refresh_timer
+    win._on_app_state_changed(Qt.ApplicationState.ApplicationInactive)
+    assert timer.isActive() and timer.interval() == 10_000
+
+    other_path = tmp_path / "other"
+    _repository(other_path, "Base B")
+    win.repo_tabs_view_model().add_tab(str(other_path))
+    other = win.main_view_model()
+    qtbot.waitUntil(lambda: not other.is_busy())
+    assert timer.isActive() and timer.interval() == 15_000
+    assert other._worktree_refresh_timer.interval() == 10_000
+
+    # A save in the hidden checkout is picked up before the next regular tick.
+    (Path(committed_repo.path) / "hello.txt").write_bytes(b"edited externally\n")
+    _switch(qtbot, win, 0)
+    assert timer.interval() == 10_000 and other._worktree_refresh_timer.interval() == 15_000
+    panel = first.commit_panel_view_model()
+    qtbot.waitUntil(lambda: panel.unstaged_paths() == ["hello.txt"], timeout=5000)
+    qtbot.waitUntil(lambda: not first.session_workers_running())
+
+    win.showMinimized()
+    qtbot.waitUntil(lambda: timer.interval() == 15_000)
+    first.stop_worktree_refresh()
+    win.showNormal()
+    qtbot.waitUntil(lambda: timer.interval() == 10_000)
+    assert not timer.isActive() and first._worktree_refresh_worker is None
+    assert other._worktree_refresh_timer.interval() == 15_000
+    qtbot.waitUntil(lambda: not first.is_busy())
+    assert win.close()
+
+
+def test_hiding_a_page_preserves_a_long_configured_interval(window):
+    vm = window.main_view_model()
+    timer = vm._worktree_refresh_timer
+    window.hide()
+    assert timer.isActive() and timer.interval() == 60_000
+    window.show()
+    assert timer.interval() == 60_000 and vm._worktree_refresh_worker is None
+
+
 def test_slow_ssh_finishes_on_its_own_page_while_local_commit_succeeds(
     qtbot, window, committed_repo, tmp_path, monkeypatch,
 ):

@@ -519,7 +519,7 @@ def test_toolbar_vertical_margins_are_equal(qtbot) -> None:
     view = DiffViewWidget()
     qtbot.addWidget(view)
 
-    layout = view._toolbar.layout()
+    layout = view._controls.layout()
     margins = layout.contentsMargins()
     assert margins.top() == margins.bottom(), (
         f"top ({margins.top()}) and bottom ({margins.bottom()}) margins "

@@ -1,7 +1,21 @@
 """Reentrant busy listeners must not revive obsolete requests."""
 from threading import Event
 
+from PySide6.QtCore import QCoreApplication, QEvent, QThreadPool
 from src.utils.latest_worker import LatestWorker
+
+
+def test_result_sender_survives_early_deferred_delete_pass(qapp):
+    loader = LatestWorker()
+    done = []
+    loader.finished.connect(lambda key, value: done.append((key, value)))
+    loader.submit("file", lambda: "preview")
+    assert QThreadPool.globalInstance().waitForDone(5000)
+    # A deferred-deletion pass can run before queued results reach the UI.
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qapp.processEvents()
+    assert done == [("file", "preview")]
+    assert not loader.has_workers and not loader.busy
 
 
 def test_newer_request_wins_during_busy_notification(qtbot):

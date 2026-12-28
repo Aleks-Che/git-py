@@ -1,4 +1,5 @@
 """External saves must update WIP without staging or replacing newer UI state."""
+import weakref
 from pathlib import Path
 from threading import Event, get_ident
 
@@ -22,6 +23,22 @@ def monitored(qtbot, committed_repo, tmp_path):
         qtbot.waitUntil(lambda: vm._worktree_refresh_worker is None, timeout=6000)
         qtbot.waitUntil(lambda: not vm._active_workers, timeout=6000)
         qtbot.waitUntil(lambda: not vm.commit_panel_view_model()._diff_loader._workers)
+
+
+def test_unchanged_polls_release_jobs_while_the_session_stays_open(qtbot, monitored):
+    monitored._worktree_refresh_timer.setInterval(60_000)
+    errors = []
+    monitored.error_occurred.connect(errors.append)
+    refs = []
+    for _ in range(5):
+        monitored.refresh_worktree()
+        job = monitored._worktree_refresh_worker
+        refs.extend((weakref.ref(job), weakref.ref(job.signals)))
+        del job
+        qtbot.waitUntil(lambda: monitored._worktree_refresh_worker is None)
+    qtbot.waitUntil(lambda: all(ref() is None for ref in refs))
+    assert monitored._worktree_refresh_timer.isActive()
+    assert not errors
 
 
 def test_repeated_saves_refresh_selected_diff_without_resetting_lists(qtbot, monitored):

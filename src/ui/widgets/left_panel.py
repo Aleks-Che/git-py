@@ -67,6 +67,7 @@ from PySide6.QtWidgets import (
     QTreeWidget,
     QTreeWidgetItem,
 )
+from shiboken6 import isValid
 
 from src.core.exceptions import GitError
 from src.ui.icons import chevron_icon
@@ -672,13 +673,23 @@ class LeftPanel(QTreeWidget):
         item = self.itemAt(position)
         if item is None:
             return
+        existing = set(self.children())
         actions = self._context_menu_actions(item)
         if not actions:
             return
         menu = QMenu(self)
         for action in actions:
+            # The builders create both actions and target pickers on this panel.
+            # Adopt only unshared items for the lifetime of this popup.
+            if action.parent() is self and action not in existing:
+                action.setParent(menu)
+                submenu = action.menu()
+                if submenu is not None and submenu.parent() is self and submenu not in existing:
+                    submenu.setParent(menu, submenu.windowFlags())
             menu.addAction(action)
         menu.exec(self.viewport().mapToGlobal(position))
+        if isValid(menu):
+            menu.deleteLater()
 
     def _context_menu_actions(self, item: QTreeWidgetItem) -> list[QAction]:
         """Return the list of actions a context menu would show for ``item``.
@@ -1181,7 +1192,8 @@ class LeftPanel(QTreeWidget):
         # appears under the cursor.
         event.acceptProposedAction()
         menu.exec(self.viewport().mapToGlobal(event.position().toPoint()))
-        menu.deleteLater()
+        if isValid(menu):
+            menu.deleteLater()
 
     def _on_drop(
         self,
@@ -1241,7 +1253,8 @@ class LeftPanel(QTreeWidget):
         actions themselves only ever speak local branch names.
         """
         actions: list[QAction] = []
-        merge = QAction(f"Merge {source} into {target}", self)
+        # Both the graph and tree retain this list until their drop menu exits.
+        merge = QAction(f"Merge {source} into {target}")
         # ``QAction.triggered`` emits a single ``bool`` argument (the
         # ``checked`` flag); accepting it positionally with a default
         # of ``False`` lets the closure stay pure (no ``checked``
@@ -1252,7 +1265,7 @@ class LeftPanel(QTreeWidget):
             ),
         )
         actions.append(merge)
-        rebase = QAction(f"Rebase {source} onto {target}", self)
+        rebase = QAction(f"Rebase {source} onto {target}")
         rebase.triggered.connect(
             lambda checked=False, s=source, t=target, k=source_kind: (
                 self._rebase_drop(s, t, k)

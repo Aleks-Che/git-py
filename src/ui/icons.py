@@ -1,7 +1,7 @@
 """Themed toolbar icons drawn programmatically with ``QPainter``.
 
 No asset files: every glyph is a small vector drawing on a 16×16
-logical grid rendered into a 2× device-pixel-ratio pixmap, so the
+or 20×20 grid rendered into a 2× device-pixel-ratio pixmap, so the
 icons stay crisp on high-DPI screens and recolour themselves by
 re-rendering (no SVG engine dependency).
 
@@ -11,6 +11,8 @@ pixmaps so Qt picks the right colour automatically:
 * **Normal** — the action colour or the theme's text colour.
 * **Disabled** — the theme's disabled text colour.
 * **Active** — the action colour or the theme's hover accent.
+
+Toggle buttons may supply a separate colour for the checked state.
 """
 from __future__ import annotations
 
@@ -156,6 +158,107 @@ def _draw_sparkles(p: QPainter) -> None:
         p.drawPath(path)
 
 
+def _draw_diff_changes(p: QPainter) -> None:
+    for y in (5.5, 14.5):
+        p.drawLine(QPointF(2, y), QPointF(8, y))
+        p.drawLine(QPointF(11, y), QPointF(18, y))
+    p.drawLine(QPointF(5, 2.5), QPointF(5, 8.5))
+
+
+def _draw_diff_document(p: QPainter) -> None:
+    page = QPainterPath(QPointF(11, 2))
+    page.lineTo(5, 2)
+    page.quadTo(4, 2, 4, 3)
+    page.lineTo(4, 17)
+    page.quadTo(4, 18, 5, 18)
+    page.lineTo(15, 18)
+    page.quadTo(16, 18, 16, 17)
+    page.lineTo(16, 7)
+    page.closeSubpath()
+    page.moveTo(11, 2)
+    page.lineTo(11, 7)
+    page.lineTo(16, 7)
+    p.drawPath(page)
+    p.drawLine(QPointF(7, 10.5), QPointF(13, 10.5))
+    p.drawLine(QPointF(7, 14), QPointF(12, 14))
+
+
+def _draw_diff_unified(p: QPainter) -> None:
+    p.drawRoundedRect(QRectF(2, 3, 16, 14), 1.5, 1.5)
+    for y, width in ((7, 9), (10, 6), (13, 8)):
+        p.drawLine(QPointF(5.5, y), QPointF(5.5 + width, y))
+
+
+def _draw_diff_split(p: QPainter) -> None:
+    p.drawRoundedRect(QRectF(2, 3, 16, 14), 1.5, 1.5)
+    p.drawLine(QPointF(10, 3), QPointF(10, 17))
+    for x, y in ((5, 7), (5, 10), (13, 7), (13, 10), (13, 13)):
+        p.drawLine(QPointF(x, y), QPointF(x + 2, y))
+
+
+def _draw_diff_whitespace(p: QPainter) -> None:
+    bar = QPainterPath(QPointF(2.5, 9))
+    bar.lineTo(2.5, 13)
+    bar.lineTo(6.9, 13)
+    bar.moveTo(11.4, 13)
+    bar.lineTo(17.5, 13)
+    bar.lineTo(17.5, 9)
+    p.drawPath(bar)
+    p.drawLine(QPointF(4, 17), QPointF(16, 3))
+
+
+def _draw_edit(p: QPainter) -> None:
+    pencil = QPainterPath(QPointF(3, 13))
+    pencil.lineTo(13.1, 2.9)
+    pencil.quadTo(14.5, 1.5, 15.9, 2.9)
+    pencil.lineTo(17.1, 4.1)
+    pencil.quadTo(18.5, 5.5, 17.1, 6.9)
+    pencil.lineTo(7, 17)
+    pencil.lineTo(2, 18)
+    pencil.closeSubpath()
+    p.drawPath(pencil)
+    p.drawLine(QPointF(11.5, 4.5), QPointF(15.5, 8.5))
+    p.drawLine(QPointF(3, 13), QPointF(7, 17))
+
+
+def _draw_history(p: QPainter) -> None:
+    p.drawArc(QRectF(2.7, 2.7, 14.8, 14.8), 163 * 16, -312 * 16)
+    path = QPainterPath(QPointF(2.5, 3.5))
+    path.lineTo(2.5, 8.5)
+    path.lineTo(7.5, 8.5)
+    path.moveTo(10, 6)
+    path.lineTo(10, 10)
+    path.lineTo(13, 12)
+    p.drawPath(path)
+
+
+def _draw_previous_change(p: QPainter) -> None:
+    p.drawLine(QPointF(10, 17), QPointF(10, 3))
+    _head_up(p, QPointF(10, 3), 6)
+
+
+def _draw_next_change(p: QPainter) -> None:
+    p.drawLine(QPointF(10, 3), QPointF(10, 17))
+    _head_down(p, QPointF(10, 17), 6)
+
+
+def _draw_save(p: QPainter) -> None:
+    disk = QPainterPath(QPointF(3, 2.5))
+    disk.lineTo(13.5, 2.5)
+    disk.lineTo(17, 6)
+    disk.lineTo(17, 17.5)
+    disk.lineTo(3, 17.5)
+    disk.closeSubpath()
+    p.drawPath(disk)
+    p.drawRect(QRectF(6, 2.5, 6, 5))
+    p.drawRect(QRectF(6, 11, 8, 6.5))
+
+
+def _draw_cancel(p: QPainter) -> None:
+    p.drawLine(QPointF(4, 4), QPointF(16, 16))
+    p.drawLine(QPointF(4, 16), QPointF(16, 4))
+
+
 def spinner_icon(angle: int) -> QIcon:
     """An animated progress arc on the same high-DPI grid as toolbar icons."""
     pm = _render(lambda p: p.drawArc(QRectF(3, 3, 10, 10), angle * 16, 270 * 16),
@@ -165,7 +268,22 @@ def spinner_icon(angle: int) -> QIcon:
     return icon
 
 
+_DIFF_DRAWERS: dict[str, DrawFn] = {
+    "diff_changes": _draw_diff_changes,
+    "diff_document": _draw_diff_document,
+    "diff_unified": _draw_diff_unified,
+    "diff_split": _draw_diff_split,
+    "diff_whitespace": _draw_diff_whitespace,
+    "edit": _draw_edit,
+    "history": _draw_history,
+    "previous_change": _draw_previous_change,
+    "next_change": _draw_next_change,
+    "save": _draw_save,
+    "cancel": _draw_cancel,
+}
+
 _DRAWERS: dict[str, DrawFn] = {
+    **_DIFF_DRAWERS,
     "sparkles": _draw_sparkles,
     "undo": _draw_undo,
     "redo": _draw_redo,
@@ -180,16 +298,17 @@ _DRAWERS: dict[str, DrawFn] = {
     "copy": _draw_copy,
 }
 
-_CACHE: dict[tuple[str, ...], QIcon] = {}
+_CACHE: dict[tuple[str | None, ...], QIcon] = {}
 
 
 def _render(draw: DrawFn, color: str) -> QPixmap:
-    pm = QPixmap(_ICON_SIZE * _DPR, _ICON_SIZE * _DPR)
+    size, stroke = (20, 1.55) if draw in _DIFF_DRAWERS.values() else (_ICON_SIZE, _STROKE)
+    pm = QPixmap(size * _DPR, size * _DPR)
     pm.setDevicePixelRatio(_DPR)
     pm.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pm)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    pen = QPen(QColor(color), _STROKE)
+    pen = QPen(QColor(color), stroke)
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
     pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
     painter.setPen(pen)
@@ -199,19 +318,27 @@ def _render(draw: DrawFn, color: str) -> QPixmap:
     return pm
 
 
-def toolbar_icon(name: str, *, color: str | None = None) -> QIcon:
+def toolbar_icon(
+    name: str, *, color: str | None = None, checked_color: str | None = None,
+) -> QIcon:
     """Return the themed :class:`QIcon` for ``name`` (see ``_DRAWERS``)."""
     theme = current_theme()
     normal = color or theme.text
     active = color or theme.accent_hover
-    key = (name, normal, theme.text_disabled, active)
+    key = (name, normal, theme.text_disabled, active, checked_color)
     icon = _CACHE.get(key)
     if icon is None:
         draw = _DRAWERS[name]
         icon = QIcon()
         icon.addPixmap(_render(draw, normal), QIcon.Mode.Normal, QIcon.State.Off)
-        icon.addPixmap(_render(draw, theme.text_disabled), QIcon.Mode.Disabled, QIcon.State.Off)
+        disabled = _render(draw, theme.text_disabled)
+        icon.addPixmap(disabled, QIcon.Mode.Disabled, QIcon.State.Off)
         icon.addPixmap(_render(draw, active), QIcon.Mode.Active, QIcon.State.Off)
+        if checked_color is not None:
+            checked = _render(draw, checked_color)
+            icon.addPixmap(checked, QIcon.Mode.Normal, QIcon.State.On)
+            icon.addPixmap(checked, QIcon.Mode.Active, QIcon.State.On)
+            icon.addPixmap(disabled, QIcon.Mode.Disabled, QIcon.State.On)
         _CACHE[key] = icon
     return icon
 

@@ -131,6 +131,7 @@ _ReviewedCommand = (
     InteractiveRebaseCommand | ApplyPatchCommand | PatchSeriesCommand
     | BisectCommand | SubmoduleCommand
 )
+_HIDDEN_WORKTREE_INTERVAL_MS = 15_000
 
 
 def _require_exact_diff(method):
@@ -398,6 +399,7 @@ class MainViewModel(QObject):
         self._worktree_refresh_timer = QTimer(self)
         self._worktree_refresh_timer.setInterval(config["worktree_refresh_interval_ms"])
         self._worktree_refresh_timer.timeout.connect(self.refresh_worktree)
+        self._visible_worktree_interval_ms: int | None = None
         self._worktree_refresh_worker: AsyncWorker | None = None
         self._worktree_refresh_revision = 0
         self._worktree_selected_version = None
@@ -1441,6 +1443,21 @@ class MainViewModel(QObject):
 
     def _invalidate_worktree_refresh(self) -> None:
         self._worktree_refresh_revision += 1
+
+    def set_worktree_visible(self, visible: bool) -> None:
+        """Slow idle scans on hidden pages, keeping in-flight work and manual stops intact."""
+        if self._session_disposed:
+            return
+        timer = self._worktree_refresh_timer
+        if not visible:
+            if timer.interval() < _HIDDEN_WORKTREE_INTERVAL_MS:
+                self._visible_worktree_interval_ms = timer.interval()
+                timer.setInterval(_HIDDEN_WORKTREE_INTERVAL_MS)
+        elif self._visible_worktree_interval_ms is not None:
+            timer.setInterval(self._visible_worktree_interval_ms)
+            self._visible_worktree_interval_ms = None
+            if timer.isActive():
+                self.refresh_worktree()
 
     def stop_worktree_refresh(self) -> None:
         """Stop monitoring and discard late reads without waiting for a worker."""

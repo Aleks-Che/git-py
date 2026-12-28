@@ -181,7 +181,7 @@ def test_split_edit_state_and_compact_width(view):
     view.set_edit_available(True)
     view.set_split_enabled(True)
     assert view.minimumSizeHint().width() <= 450
-    assert view._next_button.width() == view._prev_button.width() == 28
+    assert view._next_button.width() == view._prev_button.width() == 34
     assert QFontInfo(view._split.left.font()).fixedPitch()
     view.set_edit_state(True, False, False, False)
     assert not view._split.isVisible() and not view._review_toolbar.isVisible()

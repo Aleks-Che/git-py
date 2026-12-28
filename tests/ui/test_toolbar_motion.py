@@ -5,7 +5,8 @@ import pytest
 from PySide6.QtCore import QAbstractAnimation, QPoint, Qt
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMainWindow, QStyle, QToolBar
-from src.ui.widgets.git_toolbar import GitToolbarPanel, _ButtonMotion
+from src.ui.widgets.button_motion import ButtonMotion
+from src.ui.widgets.git_toolbar import GitToolbarPanel
 from src.ui.widgets.search_bar import SearchBar
 from src.utils.theme import DARK_THEME, LIGHT_THEME, apply_theme, current_theme
 
@@ -45,7 +46,7 @@ def panel(qtbot, qapp):
 
 def test_hover_reverses_in_place_and_repaints_in_both_themes(qtbot, panel, qapp):
     button = panel.buttons["push"]
-    motion = button.findChild(_ButtonMotion)
+    motion = button.findChild(ButtonMotion)
     hover = motion._hover
     bounds = [b.geometry() for b in panel.buttons.values()]
     home = QPoint(5, 5)
@@ -73,7 +74,7 @@ def test_hover_reverses_in_place_and_repaints_in_both_themes(qtbot, panel, qapp)
 
 def test_press_can_be_cancelled_outside_without_sticking(qtbot, panel):
     button = panel.buttons["pull"]
-    motion = button.findChild(_ButtonMotion)
+    motion = button.findChild(ButtonMotion)
     calls = []
     button.defaultAction().triggered.connect(lambda: calls.append(True))
     _move_to(qtbot, button)
@@ -91,7 +92,7 @@ def test_press_can_be_cancelled_outside_without_sticking(qtbot, panel):
 
 def test_quick_click_and_space_trigger_once_with_no_action_delay(qtbot, panel):
     button = panel.buttons["stash_push"]
-    motion = button.findChild(_ButtonMotion)
+    motion = button.findChild(ButtonMotion)
     calls, frames = [], []
     button.defaultAction().triggered.connect(lambda: calls.append(True))
     motion._press.valueChanged.connect(frames.append)
@@ -108,7 +109,7 @@ def test_quick_click_and_space_trigger_once_with_no_action_delay(qtbot, panel):
 
 def test_disabling_or_hiding_clears_feedback(qtbot, panel):
     for button in panel.buttons.values():
-        motion = button.findChild(_ButtonMotion)
+        motion = button.findChild(ButtonMotion)
         _move_to(qtbot, button)
         qtbot.waitUntil(lambda m=motion: m._hover.currentValue() > 0)
         button.defaultAction().setEnabled(False)
@@ -122,7 +123,7 @@ def test_disabling_or_hiding_clears_feedback(qtbot, panel):
 
 def test_zero_duration_style_keeps_feedback_instant(qtbot, panel, monkeypatch):
     button = panel.buttons["undo"]
-    motion = button.findChild(_ButtonMotion)
+    motion = button.findChild(ButtonMotion)
     style = button.style()
     original = style.styleHint
 

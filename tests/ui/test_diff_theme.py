@@ -72,7 +72,7 @@ def test_large_patch_updates_both_columns_in_place(qapp, qtbot, initial, target,
         assert editor._line_number_area.grab().toImage().pixelColor(1, 1) == QColor(target.bg_panel)
     assert target.accent in view._split_button.styleSheet()
     assert target.danger in view._discard_selection_button.styleSheet()
-    assert view._next_button.width() == 28
+    assert view._next_button.size() == view._split_button.size()
     view._selection_button.click()
     assert stages == [selection]
     left.verticalScrollBar().setValue(0)

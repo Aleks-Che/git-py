@@ -84,6 +84,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from shiboken6 import isValid
 
 from src.core.graph_v2 import BRANCH_PALETTE, UNCOMMITTED_COLOR_INDEX, _pick_branch_color
 from src.ui.widgets.branch_drag import (
@@ -1040,7 +1041,7 @@ class GraphTableWidget(QWidget):
         if len(self._selected_shas) >= 2:
             if sha in self._selected_shas:
                 menu = self._build_multi_select_menu(self._selected_shas)
-                menu.exec(self.mapToGlobal(position))
+                self._exec_context_menu(menu, position)
                 return
             # Right-click outside the range collapses the selection to
             # the clicked row (predictable escape from multi-select).
@@ -1052,7 +1053,13 @@ class GraphTableWidget(QWidget):
         kind = _row_kind(row_data) if row_data else "commit"
 
         menu = self._build_node_menu(sha, kind)
+        self._exec_context_menu(menu, position)
+
+    def _exec_context_menu(self, menu: QMenu, position: QPoint) -> None:
         menu.exec(self.mapToGlobal(position))
+        # A triggered action can close the tab during the nested event loop.
+        if isValid(menu):
+            menu.deleteLater()
 
     def _build_multi_select_menu(self, shas: list[str]) -> QMenu:
         """Build the :class:`QMenu` for a multi-selected commit range.
@@ -1380,11 +1387,15 @@ class GraphTableWidget(QWidget):
         on the current branch are disabled (merging / rebasing a
         branch onto itself is a no-op).
         """
+        existing = set(self.children())
         actions = self._build_branch_menu_actions(chip)
         menu = QMenu(self)
         for action in actions:
+            # addAction() does not take ownership of an existing QAction.
+            if action.parent() is self and action not in existing:
+                action.setParent(menu)
             menu.addAction(action)
-        menu.exec(self.mapToGlobal(position))
+        self._exec_context_menu(menu, position)
 
     def _build_branch_menu_actions(self, chip: dict) -> list[QAction]:
         """Build the :class:`QAction` list for a branch chip's context menu.

@@ -10,7 +10,7 @@ from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QMenuBar,
     QMessageBox,
     QProgressBar,
+    QPushButton,
     QSplitter,
     QStackedWidget,
     QStatusBar,
@@ -88,6 +89,17 @@ if TYPE_CHECKING:
     from src.viewmodels.repo_session import RepoSession
 
 
+class _ToastTimer(QTimer):
+    """Pause dismissal on hover without registering a new Qt type for each message."""
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.HoverEnter:
+            self.stop()
+        elif event.type() == QEvent.Type.HoverLeave:
+            self.start()
+        return False
+
+
 class RepositoryPageWidget(QMainWindow):
     """Bind all signals exactly once, including callbacks arriving in the background."""
 
@@ -148,6 +160,15 @@ class RepositoryPageWidget(QMainWindow):
 
     def _remote_tab_active(self) -> bool:
         return self.tab is not None and self.tab.target is not None
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        # A tab switch and minimization both hide the page. Losing focus does not.
+        self._main_vm.set_worktree_visible(False)
+        super().hideEvent(event)
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._main_vm.set_worktree_visible(not self._host.isMinimized())
 
     def bind(self, tab: RepoTab, manager: RepositoryManager | None, *, deferred: bool) -> None:
         """Initial activation only. Returning to this page keeps its complete state."""
@@ -2101,12 +2122,7 @@ class RepositoryPageWidget(QMainWindow):
         user can read the message at their own pace. The toast is
         positioned above the status bar.
         """
-        from PySide6.QtCore import QEvent, QObject, QTimer
-        from PySide6.QtWidgets import QPushButton, QWidget
-
         self._dismiss_toast()
-
-        toast_timeout_ms = 12_000
 
         container = QWidget(self)
         container.setObjectName("toast_container")
@@ -2160,23 +2176,13 @@ class RepositoryPageWidget(QMainWindow):
 
         # Event filter: pause / resume auto-hide on hover over the
         # whole container (so hovering the close button keeps it open).
-        timer = QTimer(container)
+        timer = _ToastTimer(container)
         timer.setSingleShot(True)
         timer.timeout.connect(_dismiss)
-        timer.setInterval(toast_timeout_ms)
-
-        class _HoverFilter(QObject):
-            def eventFilter(self, _obj, event):  # noqa: N802, N805 - Qt override
-                if event.type() == QEvent.Type.HoverEnter:
-                    timer.stop()
-                elif event.type() == QEvent.Type.HoverLeave:
-                    timer.start(toast_timeout_ms)
-                return False
-
-        toast_filter = _HoverFilter(container)
-        container.installEventFilter(toast_filter)
-        label.installEventFilter(toast_filter)
-        close_btn.installEventFilter(toast_filter)
+        timer.setInterval(12_000)
+        container.installEventFilter(timer)
+        label.installEventFilter(timer)
+        close_btn.installEventFilter(timer)
 
         y_offset = 40  # above the status bar
         container.move(
