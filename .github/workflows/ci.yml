@@ -42,6 +42,11 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
+      - name: Set a test identity for Git CLI operations on the runner
+        run: |
+          git config --global user.name "Git test runner"
+          git config --global user.email "git-test@example.invalid"
+
       - name: Lint (ruff)
         run: python -m ruff check src/ tests/
 
@@ -103,7 +108,12 @@ jobs:
               detail = " ".join(lines[-5:])[-1400:].replace("%", "%25")
               print(f"::error::pytest startup or collection failed. {detail}")
           if Path("results.xml").exists():
-              for case in ElementTree.parse("results.xml").iter("testcase"):
+              cases = list(ElementTree.parse("results.xml").iter("testcase"))
+              failures = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+              if len(failures) > 10:
+                  names = " ".join(dict.fromkeys(c.get("classname", "") for c in failures))
+                  print(f"::error::{len(failures)} failures in {names[:2000].replace('%', '%25')}")
+              for case in failures:
                   for error in case:
                       if error.tag not in ("failure", "error"):
                           continue

@@ -401,7 +401,7 @@ python3 -m venv .venv
 | --- | --- |
 | Python 3.10+ | Запуск приложения |
 | PySide6 ≥ 6.5 | Qt-интерфейс |
-| pygit2 ≥ 1.12 | Доступ к Git через libgit2 |
+| 1.12 ≤ pygit2 < 1.20 | Доступ к Git через libgit2 |
 | Git в `PATH` | Хуки при commit и amend, rebase, подмодули, SSH-транспорт и вспомогательные Git-операции |
 | OpenSSH (`ssh`, `ssh-keygen`) | SSH-подключения и генерация ключей, если они нужны |
 | POSIX-оболочка и Git ≥ 2.11 на сервере | Клонирование через `Clone → Remote` |

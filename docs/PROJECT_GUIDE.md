@@ -31,7 +31,7 @@
 Проверка открытия по `Ctrl+O` использует временный checkout, а при заданной
 `GIT_PY_SHA256_TEST_REPO` читает указанный существующий checkout.
 
-- Python **3.10+**, PySide6 **≥ 6.5**, pygit2 **≥ 1.12**; версии и настройки
+- Python **3.10+**, PySide6 **≥ 6.5**, pygit2 **от 1.12 до 1.20 (не включая)**. Версии и настройки
   инструментов определены в [pyproject.toml](../pyproject.toml).
 - `src` — имя верхнеуровневого Python-пакета. Импортируйте, например,
   `from src.core.models import FileChange`. Не смешивайте с `from core...`:

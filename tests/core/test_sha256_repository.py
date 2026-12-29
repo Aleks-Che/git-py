@@ -101,7 +101,9 @@ def test_sha256_remote_with_matching_format(repo256, tmp_path_factory):
     assert branch.ahead == branch.behind == 0
     assert branch.upstream_sha == git(remote, "rev-parse", "HEAD")
     assert branch.upstream_ref == "refs/remotes/origin/main"
-    tracking = next(b for b in mgr.branches if b.is_remote)
+    # Recent Git versions also fetch the symbolic origin/HEAD alias.
+    git(repo256, "remote", "set-head", "origin", "main")
+    tracking = next(b for b in mgr.branches if b.is_remote and b.name == "origin/main")
     assert tracking.name == tracking.upstream == "origin/main"
     assert tracking.target_sha == branch.upstream_sha
     bare = RepositoryManager(str(remote))
