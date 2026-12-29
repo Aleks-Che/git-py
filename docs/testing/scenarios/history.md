@@ -1,6 +1,6 @@
 # История и восстановление коммитов
 
-[План тестирования](../TEST_PLAN.md) · [Правила Undo и Redo](../../specs/undo-redo.md) · [Граф](graph.md)
+[План тестирования](../TEST_PLAN.md) · [История](../../specs/history.md) · [Патчи и bisect](../../specs/git-tools.md) · [Undo и Redo](../TEST_PLAN.md#undo-и-redo) · [Граф](graph.md)
 
 ## Правая панель выбранного коммита
 
@@ -55,11 +55,24 @@
 
 ## Операции над историей из контекстного меню графа (update2)
 
-- Core (`tests/core/test_operations.py`): `cherry_pick(create_commit=True)` двигает HEAD и сохраняет автора; `drop_commit` tip (reset --hard) и середина (rebase --onto) с undo-совместимостью; запреты drop/edit для merge/root/not-ancestor; `edit_commit_message` tip (pygit2 amend без затрагивания index) и середина (interactive rebase reword); `is_commit_pushed` по refs/remotes; `squash_commits` tip-диапазона (reset --soft) и в середине (interactive rebase squash), невалидные диапазоны.
-- Команды (`tests/viewmodels/test_merge_commands.py`): `CherryPickCommand(auto_commit)`, `DropCommitCommand`, `EditCommitMessageCommand`, `SquashCommitsCommand` — execute + undo через CommandProcessor; ошибки валидации не пушатся в undo-стек.
-- UI-меню (`tests/ui/test_graph_widget.py`): меню коммита содержит «Cherry-pick commit» / «Drop commit» / «Edit commit message…»; «Drop commit» disabled на merge-коммите; trigger испускает сигнал с sha.
-- Мультивыделение (`tests/ui/test_graph_widget.py`): Shift+клик выбирает непрерывный диапазон (newest-first), обычный клик сбрасывает; меню «Squash (N) commits» с корректным N испускает `squash_commits_requested(list)`; disabled для диапазона с merge-коммитом.
-- Предохранитель «запушено»: `RepositoryPageWidget._confirm_history_rewrite` — QMessageBox (default No) перед drop/edit/squash, если коммит достижим из remote-refs.
+1. В [Core](../../../tests/core/test_operations.py) проверить, что
+   `cherry_pick(create_commit=True)` перемещает HEAD и сохраняет автора.
+   Проверить Drop и Edit на вершине и в середине истории. При Drop сверить
+   результат reset и rebase, при Edit — сохранность индекса и новое сообщение.
+   Проверить ограничения для merge, корня и коммита вне цепочки предков.
+   Для Squash сравнить диапазоны до вершины и внутри истории, отклонить
+   некорректный диапазон.
+2. Выполнить и отменить через [процессор команд](../../../tests/viewmodels/test_merge_commands.py)
+   `CherryPickCommand`, `DropCommitCommand`, `EditCommitMessageCommand` и
+   `SquashCommitsCommand`. Ошибка проверки не попадает в стек Undo.
+3. В [контекстном меню графа](../../../tests/ui/test_graph_widget.py) проверить
+   Cherry-pick, Drop и Edit. Сигнал содержит SHA выбранного коммита.
+   На merge-коммите Drop недоступен. Выбрать диапазон с Shift, проверить
+   количество в `Squash (N) commits` и порядок SHA от нового к старому.
+   Обычный щелчок сбрасывает диапазон, наличие merge запрещает Squash.
+4. Сделать коммит достижимым из remote refs. Проверить `is_commit_pushed`
+   и [подтверждение переписывания](../../../src/ui/widgets/repository_page.py)
+   перед Drop, Edit и Squash. По умолчанию выбран отказ.
 
 ## TC-REVERT-01
 
@@ -116,7 +129,7 @@
 6. После `reset --soft` показать прежний коммит при лимите истории 1.
    Линия WIP должна идти к текущему HEAD, прежний коммит должен быть виден
    в отдельной полосе. Повторить регрессии из `test_wip_graph_regression.py`.
-7. В `test_reflog_tip_does_not_hide_last_commit` после soft reset показать
+7. В [test_reflog_tip_does_not_hide_last_commit](../../../tests/viewmodels/test_reflog.py) после soft reset показать
    прежний HEAD из трёх коммитов при лимите два. После обновления осталось
    загрузить один коммит. Следующая страница содержит корень. Повторить на
    501 коммите с лимитом 500 в обоих режимах выполнения. Проверить «2 из 3»
@@ -147,14 +160,20 @@
    повреждение описания операции и невозможность обхода через обычный rebase.
    Abort восстанавливает прежнюю историю действий. Успех добавляет одну команду.
    Сверить точные SHA и содержимое файлов после Undo и Redo.
-4. `tests/ui/test_interactive_rebase.py` и
-   `tests/ui/test_interactive_rebase_workflow.py` проверяют вход из графа
-   и палитры, перенос строк, клавиатуру, предупреждения, подтверждение,
-   видимый текущий шаг, ручное решение и Continue после внешнего `git add`.
+4. В [редакторе плана](../../../tests/ui/test_interactive_rebase.py) проверить
+   перенос строк, клавиатуру, предупреждения и подтверждение. В
+   [сквозном сценарии](../../../tests/ui/test_interactive_rebase_workflow.py)
+   выполнить оба маршрута на SHA-1 и SHA-256. При входе из графа дождаться
+   остановки на шаге 2 из 3. Список конфликтов должен быть доступен.
+   Одним щелчком открыть редактор, сохранить решение и проверить переход
+   на шаг 3. Перезапустить приложение, разрешить второй конфликт внешним
+   `git add` и нажать Continue. Сверить файлы и точные OID после Undo/Redo.
+   При входе из палитры выбрать Drop, снова открыть план и проверить
+   сохранность выбора. Abort возвращает исходную ветку и чистое состояние.
    Повторить с `QT_SCALE_FACTOR=1.5` вместе с тестами панели конфликтов и графа.
 5. Вместе с F10 прогнать обычный rebase, squash, reword, drop, merge,
    работу внешнего Git, историю команд и конфликтов. Сравнить видимые шаги
-   с [примером из приложения](../../../../!researches/gitkraken/analysis/after/rebase/index.html).
+   с [примером из приложения](../TEST_PLAN.md#визуальные-примеры) (`rebase`).
 
 ## Пошаговый bisect (F12)
 
@@ -165,7 +184,10 @@
 2. Отклонить неверные границы, чужую сессию, подмену журнала, маркеров и refs,
    внешний checkout и занятую исходную ветку. Сверить файлы и индекс после
    отказа, включая игнорируемый путь, возникающий только в середине диапазона.
-3. В `tests/viewmodels/test_bisect*.py` проверить устаревшие предпросмотры,
+3. В тестах [команд](../../../tests/viewmodels/test_bisect.py),
+   [редактора](../../../tests/viewmodels/test_bisect_editor.py) и
+   [хода поиска](../../../tests/viewmodels/test_bisect_workflow.py) проверить
+   устаревшие предпросмотры,
    повторные ответы, выделенный Git-дескриптор, смену репозитория и поздний
    результат, отказ при изменении файлов, фоновый опрос, защиту редактора
    и исходные стеки Undo/Redo. Начать поиск извне до очередного опроса.
@@ -177,7 +199,7 @@
    В соседней выполнить Skip, сменить вкладку и вернуться. Проверить журнал,
    переход к пропущенному коммиту в графе без смены HEAD и обе исходные версии.
 5. Проверить узкую панель и масштаб 150%, сравнить с
-   [снимками приложения](../../../../!researches/gitkraken/analysis/after/bisect/index.html).
+   [снимками приложения](../TEST_PLAN.md#визуальные-примеры) (`bisect`).
    Прогнать регрессии F08, F10, F11, истории команд, графа и редактора файлов.
 
 ## Патчи и серии (F11)
@@ -206,7 +228,7 @@
    проверяют вход из Repository, графа и F02, смену направления, подсказки,
    целевую сторону, сохранение настроек, редактор конфликта и перезапуск.
    Повторить при масштабе 150% с тестами графа, сравнения, истории команд
-   и F10. Сверить [снимки приложения](../../../../!researches/gitkraken/analysis/after/patches/index.html).
+   и F10. Сверить [снимки приложения](../TEST_PLAN.md#визуальные-примеры) (`patches`).
 6. В регрессии команд `test_processor_pushes_merge_then_three_way_undo`
    повторить Redo со сдвигом времени создания коммита. При неизменных
    родителях, дереве и сообщении SHA слияния должен совпасть.

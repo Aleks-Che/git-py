@@ -27,7 +27,7 @@
   данные всё ещё актуальны. Если операцию нельзя отменить, выполняйте её
   через тот же процессор без добавления недействующего шага Undo.
 - Для синхронного исполнения используйте `CommandProcessor.execute`.
-  Для фонового исполнения см. §3. Успех, ошибка, конфликт, Undo и Redo
+  Для фонового исполнения см. [§3](#3-асинхронность). Успех, ошибка, конфликт, Undo и Redo
   должны сохранять согласованность стеков. См. [спецификацию Undo/Redo](../specs/undo-redo.md).
 - Действия Undo/Redo панели инструментов вызывают методы ViewModel,
   связанные с процессором сессии. Доступность обновляйте по `stack_changed`
@@ -44,21 +44,28 @@
 
 ### Команды с особыми правилами истории
 
-Операции над локальной копией проходят через процессор сессии. Для добавления
-новой команды явно выберите поведение Undo и Redo, закрепите его тестом.
+Для новой команды явно выберите поведение обоих стеков и закрепите его тестом.
+Флаг `is_noop` исключает команду из Undo, даже если Git выполнил запись.
+Для такой команды `preserve_redo=True` сохраняет Redo. Отдельные случаи,
+включая паузу многошаговой операции, обрабатывает
+[CommandProcessor.record_success](../../src/viewmodels/commands.py).
+Для локальной вкладки используйте следующие реализации.
 
 | Действие | Команда | Влияние на историю |
 |---|---|---|
-| Stage, Unstage для одного файла, выделения и All | `ChangeIndexCommand` | Без шага Undo, сохраняет Redo. Отмена коммита перемещает только проверенную ссылку. |
-| Delete File с подтверждением | `DeleteFilesCommand` | Без шага Undo. Успешное удаление очищает Redo. |
-| Выбранные файлы stash | `ApplyStashFilesCommand` | Один отменяемый шаг на группу с проверкой состояния. |
-| Abort Merge | `AbortMergeCommand` | Убирает только прерванный merge, сохраняет остальную историю. |
-| Клонирование в другой каталог | `LocalCloneCommand` | Оба стека исходной вкладки сохраняются. |
+| Stage и Unstage целых файлов, включая All | [ChangeIndexCommand](../../src/viewmodels/file_commands.py) | Без шага Undo, сохраняет Redo. |
+| Stage, Unstage и Discard выделенных строк или блоков | [StageSelectionCommand, UnstageSelectionCommand и DiscardSelectionCommand](../../src/viewmodels/selection_commands.py) | Один отменяемый шаг на выделение. |
+| Delete File с подтверждением | [DeleteFilesCommand](../../src/viewmodels/file_commands.py) | Без шага Undo. Успешное удаление очищает Redo. |
+| Выбранные файлы stash | [ApplyStashFilesCommand](../../src/viewmodels/stash_commands.py) | Один шаг при изменении группы. Если изменений нет, сохраняет Redo. |
+| Завершение или отмена слияния | [CompleteMergeCommand и AbortMergeCommand](../../src/viewmodels/merge_commands.py) | Continue заменяет запись приостановленного слияния. Abort убирает только её. |
+| Независимое клонирование | [LocalCloneCommand](../../src/viewmodels/local_clone_command.py) и [RemoteCloneCommand](../../src/viewmodels/remote_clone_command.py) | Сохраняет оба стека исходной вкладки. |
 
-В SSH-вкладке соответствующие операции проходят через `StageFilesCommand`,
-`DeleteFileCommand`, `RemoteStashCommand` и `RemoteCloneCommand`.
-Чтение через `refresh_state` и отказ в запуске занятой сессии до создания
-`FetchCommand` не изменяют Git и не требуют записи в историю.
+Для [рабочей копии по SSH](../specs/remote-repositories.md) применяются
+[StageFilesCommand](../../src/viewmodels/remote_index_commands.py) и
+[DeleteFileCommand](../../src/viewmodels/remote_file_commands.py).
+Различия между вкладками описаны в
+[UNDO-007](../specs/undo-redo.md#undo-007-редактор-и-сброс-группы-файлов).
+Чтение через `refresh_state` и отказ в запуске занятой сессии не меняют Git и историю.
 
 ## 3. Асинхронность
 
@@ -66,13 +73,13 @@
   и большие merge, выполняйте в рабочем потоке Qt. Приложение передаёт
   `AsyncWorker` в `QThreadPool`. В потоке GUI допускаются только быстрые
   локальные обращения к диску.
-- До запуска проверьте доступность команды через `check_allowed`.
-  Для фоновой записи используйте последовательную очередь сессии
-  (`_mutation_pool`, один поток). Локальный исполнитель открывает свой
-  `RepositoryManager`, удалённый — свой транспорт.
-- Обновляйте историю в потоке GUI через `record_success` и `record_failure`
-  с учётом типа операции и результата. Игнорируйте устаревшие ответы
-  и ошибки после смены репозитория или закрытия сессии.
+- Фоновую запись передавайте через `SessionExecutor.start` в очередь сессии
+  (`_mutation_pool`, один поток). В рабочем потоке открывайте отдельный
+  `RepositoryManager` или SSH-транспорт.
+- В потоке GUI передайте результат в `SessionExecutor.finish` один раз.
+  Процессор регистрирует только актуальный ответ. Устаревшие результаты
+  и ошибки после смены репозитория или закрытия вкладки отбрасывайте.
+  См. [ADR-0002](decisions/0002-session-commands.md).
 - Показывайте индикатор загрузки и блокируйте повторный запуск. Связывайте
   индикатор с той вкладкой, которая начала работу. Освобождайте ресурсы
   при любом исходе. См. [фоновые операции](background-tasks.md).
@@ -82,7 +89,7 @@
 - В `core/` преобразуйте исключения pygit2 и ошибки процессов Git
   в доменные исключения из `core/exceptions.py`, например `GitError`,
   `MergeConflictError`, `AuthError` или `NetworkError`.
-- Внутренний сигнал `AsyncWorker.failed` передаёт объект исключения,
+- Внутренний сигнал `worker.signals.failed` передаёт объект исключения,
   чтобы ViewModel могла разобрать его тип и данные конфликта.
   Ошибки пользовательских действий сообщайте UI через `error_occurred(str)`
   с понятным текстом без трассировки Python.

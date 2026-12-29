@@ -1,5 +1,11 @@
 # ADR-0001. Границы Undo при сбросе локальной ветки к удалённой
 
+## Статус
+
+Принято и реализовано. Решение действует для Reset to remote в локальной
+вкладке. [ADR-0002](0002-session-commands.md) определяет общие правила
+записи и сохраняет это исключение для явно подтверждённого сброса.
+
 ## Контекст
 
 В локальной вкладке пользователь может выбрать удалённую ветку, когда
@@ -13,11 +19,13 @@
 по умолчанию. Если локальной ветки ещё нет, выполняется обычный переход
 с созданием ветки без принудительного сброса.
 
-После подтверждения `MainViewModel.reset_local_branch_to_remote` запускает
-`FetchAndCheckoutCommand(force=True)` через процессор команд сессии.
-Команда получает выбранную удалённую ветку, запоминает исходные HEAD и OID,
-вершину и upstream целевой локальной ветки. После перехода она фиксирует
-новый HEAD для проверки при отмене.
+После подтверждения метод `MainViewModel.reset_local_branch_to_remote`
+из [SessionBranches](../../../src/viewmodels/session_branches.py) запускает
+[FetchAndCheckoutCommand](../../../src/viewmodels/commands.py) с `force=True`
+через процессор сессии. После Fetch команда запоминает исходные HEAD и OID,
+вершину и upstream целевой локальной ветки. После вызова
+[checkout_fetched_branch](../../../src/core/operations.py) она фиксирует новый HEAD
+для проверки при отмене.
 
 ## Следствия
 
@@ -31,14 +39,9 @@
   и не отменяет Fetch. При Redo команда снова получает ветку с сервера,
   поэтому результат может измениться.
 
-## Статус
+## Проверки
 
-Принято и реализовано. Решение относится к локальному Reset to remote.
-Другие виды сброса рассматриваются в [спецификации Undo/Redo](../../specs/undo-redo.md).
-
-Реализация в [MainViewModel](../../../src/viewmodels/main_viewmodel.py),
-[FetchAndCheckoutCommand](../../../src/viewmodels/commands.py) и
-[checkout_fetched_branch](../../../src/core/operations.py).
-Проверки охватывают [подтверждение](../../../tests/ui/test_left_panel.py),
-[сброс и отказы](../../../tests/viewmodels/test_main_viewmodel_remotes.py)
-и [фоновый переход с Undo](../../../tests/viewmodels/test_review_followup.py).
+[UNDO-006](../../specs/undo-redo.md#undo-006-сеть-и-локальные-ссылки) ·
+[Подтверждение](../../../tests/ui/test_left_panel.py) ·
+[Сброс и отказы](../../../tests/viewmodels/test_main_viewmodel_remotes.py) ·
+[Фоновый переход с Undo](../../../tests/viewmodels/test_review_followup.py)
