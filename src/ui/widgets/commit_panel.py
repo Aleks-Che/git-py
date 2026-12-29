@@ -327,7 +327,8 @@ class CommitPanel(QWidget):
         container = QWidget(self)
         container.setObjectName("commit-block")
         layout = QVBoxLayout(container)
-        layout.setContentsMargins(12, 12, 12, 12)
+        # Leave room for both wrapped change headers in a 650 px window.
+        layout.setContentsMargins(12, 6, 12, 6)
         layout.setSpacing(0)
         editor = QWidget()
         editor.setObjectName("commitEditor")

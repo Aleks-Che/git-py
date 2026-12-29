@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pygit2
 import pytest
-from PySide6.QtCore import QItemSelectionModel, Qt, QTimer
+from PySide6.QtCore import QEventLoop, QItemSelectionModel, Qt, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QVBoxLayout, QWidget
 from src.core.line_stats import PanelLineStats
 from src.ui.main_window import MainWindow
@@ -561,16 +561,21 @@ def test_compact_layout_preserves_preferred_widths(qtbot, dirty_window, monkeypa
     )
     window._main_vm.commit_panel_view_model().refresh_line_stats()
     labels = (panel._unstaged_line_stats, panel._staged_line_stats)
-    qtbot.waitUntil(lambda: all(displayed_label_text(label) == "+1234 −5678" for label in labels))
+
+    def assert_totals():
+        assert [displayed_label_text(label) for label in labels] == ["+1234 −5678"] * 2
+
+    qtbot.waitUntil(assert_totals)
     for width, height in ((960, 650), (1440, 840)):
-        # A smaller offscreen screen initially wraps the toolbar. Let its
-        # minimum height settle at the requested width before lowering it.
+        # Resizing the toolbar posts more LayoutRequests for both change headers.
+        # Drain nested requests before Qt clamps the target height to a stale minimum.
         window.resize(width, window.height())
-        qtbot.waitUntil(lambda h=height: window.minimumSizeHint().height() <= h)
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 100)
+        assert window.minimumSizeHint().height() <= height
+        assert window.minimumHeight() <= height
         window.resize(width, height)
-        # Let both toolbars and the stacked workspace recompute their size hints.
-        QApplication.processEvents()
-        qtbot.waitUntil(lambda h=height: window.height() == h)
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 100)
+        assert (window.width(), window.height()) == (width, height)
         assert window.minimumSizeHint().height() <= height
         assert panel._description.height() >= panel._description.fontMetrics().lineSpacing()
         for view in (panel._staged_list, panel._unstaged_list):
