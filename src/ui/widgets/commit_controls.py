@@ -4,7 +4,7 @@ from __future__ import annotations
 from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (
-    QBoxLayout,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -109,6 +109,7 @@ class ChangeHeaderWidget(QWidget):
         self.count.setMinimumWidth(19)
         self.count.setFixedHeight(19)
         self.stats = QLabel()
+        self.stats.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
         group = title.lower().removesuffix(" files")
         self.stats.setToolTip(f"Lines added and removed in {group} files")
 
@@ -116,22 +117,21 @@ class ChangeHeaderWidget(QWidget):
         title_row.setSpacing(3)
         title_row.addWidget(self.expander)
         title_row.addWidget(self.count)
-        self._info = QHBoxLayout()
-        self._info.setSpacing(8)
-        self._info.addLayout(title_row)
-        self._info.addWidget(self.stats, 0, Qt.AlignmentFlag.AlignLeft)
-        layout = QHBoxLayout(self)
+        self._wrapped = False
+        layout = QGridLayout(self)
         layout.setContentsMargins(8, 4, 9, 4)
-        layout.setSpacing(4)
-        layout.addLayout(self._info)
-        layout.addStretch()
+        layout.setHorizontalSpacing(4)
+        layout.setVerticalSpacing(1)
+        layout.addLayout(title_row, 0, 0)
+        layout.addWidget(self.stats, 0, 1, Qt.AlignmentFlag.AlignLeft)
+        layout.setColumnStretch(1, 1)
         self.action = None
         if verb:
             self.action = panel_button(verb, text=verb)
             self.action.setObjectName("stageGroup")
             self.action.setIconSize(QSize(14, 14))
             self.action.setEnabled(False)
-            layout.addWidget(self.action)
+            layout.addWidget(self.action, 0, 2)
         self._totals: tuple[int, int] | None = (0, 0)
         self.stats.hide()
 
@@ -163,37 +163,58 @@ class ChangeHeaderWidget(QWidget):
         if self.action is not None:
             self.action.setIcon(toolbar_icon(glyph, color=theme.link))
 
-    def _fit_action(self, title: int) -> int:
-        if self.action is None:
-            return 0
-        action_width = self.action.fontMetrics().horizontalAdvance(self.action.text()) + 26
-        style = Qt.ToolButtonStyle
-        compact = self.width() < title + action_width + 21
-        desired = style.ToolButtonIconOnly if compact else style.ToolButtonTextBesideIcon
-        if self.action.toolButtonStyle() != desired:
-            self.action.setToolButtonStyle(desired)
-        width = 28 if compact else action_width
-        if self.action.minimumWidth() != width:
-            self.action.setFixedWidth(width)
-        return width
+    def _fit_row(self, gap: int) -> int:
+        # Reserve the text before reducing icon sizes or hiding the action icon.
+        title = self.expander.fontMetrics().horizontalAdvance(self.expander.text()) + 25
+        count = max(19, self.count.sizeHint().width()) + 3
+        icon = 13
+        action = 0
+        if self.action is not None:
+            text = self.action.fontMetrics().horizontalAdvance(self.action.text())
+            room = self.width() - title - count - gap - 4
+            if room < text + 20:
+                icon = 8
+                title -= 5
+                room += 5
+            style = Qt.ToolButtonStyle
+            if room >= text + 26:
+                desired, width = style.ToolButtonTextBesideIcon, text + 26
+            elif room >= text + 20:
+                desired, width = style.ToolButtonTextOnly, text + 20
+            else:
+                desired, width = style.ToolButtonIconOnly, 28
+            if self.action.toolButtonStyle() != desired:
+                self.action.setToolButtonStyle(desired)
+            if self.action.minimumWidth() != width:
+                self.action.setFixedWidth(width)
+            action = width + gap
+        if self.expander.iconSize().width() != icon:
+            self.expander.setIconSize(QSize(icon, icon))
+        if self.expander.minimumWidth() != title:
+            self.expander.setFixedWidth(title)
+        return title + count + action
 
     def event(self, event: QEvent) -> bool:
         if event.type() in (QEvent.Type.Show, QEvent.Type.Resize, QEvent.Type.LayoutRequest):
-            # Qt reserves space for a menu indicator even on plain tool buttons.
-            # Measure only the text, icon and padding that are actually painted.
-            title_width = self.expander.fontMetrics().horizontalAdvance(self.expander.text()) + 25
-            if self.expander.minimumWidth() != title_width:
-                self.expander.setFixedWidth(title_width)
-            title = title_width + max(19, self.count.sizeHint().width()) + 3
-            available = self.width() - self._fit_action(title) - 21
-            needed = title + self.stats.sizeHint().width() + 8
-            wrap = not self.stats.isHidden() and needed > available
-            mode = QBoxLayout.Direction
-            direction = mode.TopToBottom if wrap else mode.LeftToRight
-            if self._info.direction() != direction:
-                self._info.setDirection(direction)
-                self._info.setSpacing(1 if wrap else 8)
-                self.layout().setContentsMargins(8, 1 if wrap else 4, 9, 1 if wrap else 4)
+            layout = self.layout()
+            gap = layout.horizontalSpacing()
+            row = self._fit_row(gap)
+            spare = max(4, self.width() - row)
+            left = min(8, spare // 2)
+            right = min(9, spare - left)
+            available = self.width() - left - right - row
+            wrap = not self.stats.isHidden() and self.stats.sizeHint().width() + gap > available
+            if self._wrapped != wrap:
+                # The second row spans the action column too. Long totals must
+                # not compete with the button or expand the splitter pane.
+                self._wrapped = wrap
+                layout.removeWidget(self.stats)
+                if wrap:
+                    layout.addWidget(self.stats, 1, 0, 1, 3, Qt.AlignmentFlag.AlignLeft)
+                else:
+                    layout.addWidget(self.stats, 0, 1, Qt.AlignmentFlag.AlignLeft)
+            vertical = 1 if wrap else 4
+            layout.setContentsMargins(left, vertical, right, vertical)
         return super().event(event)
 
     def minimumSizeHint(self) -> QSize:  # noqa: N802

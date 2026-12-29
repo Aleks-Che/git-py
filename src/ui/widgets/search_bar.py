@@ -86,7 +86,7 @@ class SearchBar(QLineEdit):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._update_placeholder()
+        self._update_margins()
 
     def _update_placeholder(self) -> None:
         hint = "Search commits (SHA, message, author)…"
@@ -101,6 +101,22 @@ class SearchBar(QLineEdit):
         self._update_margins()
 
     def _update_margins(self) -> None:
+        # Native tool button padding varies by platform. At compact widths
+        # reserve room for the query even with all five actions visible.
+        actions = (self._previous, self._next, self._more, self._filters, self._clear)
+        visible = [button for button in actions if not button.isHidden()]
+        natural = sum(button.sizeHint().width() for button in visible)
+        if not self._counter.isHidden():
+            natural += self._counter.sizeHint().width()
+        natural += len(visible) * self.layout().spacing() + 10
+        compact = self.width() - natural < 64
+        for button in visible:
+            width = button.sizeHint().width()
+            if compact and button.toolButtonStyle() != Qt.ToolButtonStyle.ToolButtonTextBesideIcon:
+                text = button.fontMetrics().horizontalAdvance(button.text())
+                width = min(width, max(22, text + 12))
+            button.setMaximumWidth(width)
+        self.layout().invalidate()
         self.setTextMargins(0, 0, self.layout().sizeHint().width() + 6, 0)
         self._update_placeholder()
 
