@@ -37,6 +37,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from subprocess import Popen
 from typing import TYPE_CHECKING
 
 import pygit2
@@ -1556,7 +1557,6 @@ class MainViewModel(
     def show_in_folder(self, path: str) -> None:
         """Open the file explorer at ``path`` (or its parent folder)."""
         import os as _os
-        import subprocess as _sp
 
         if self._repo_manager is None or not self._repo_manager.is_open:
             return
@@ -1569,7 +1569,7 @@ class MainViewModel(
         if not _os.path.exists(full_path):
             return
         try:
-            _sp.Popen(["explorer", "/select,", _os.path.normpath(full_path)])
+            Popen(["explorer", "/select,", _os.path.normpath(full_path)])
         except Exception:
             pass
 
@@ -1594,7 +1594,6 @@ class MainViewModel(
         OS error from ``explorer`` is rarely actionable anyway.
         """
         import os as _os
-        import subprocess as _sp
 
         if not path:
             return
@@ -1602,7 +1601,7 @@ class MainViewModel(
         if not _os.path.isdir(normalised):
             return
         try:
-            _sp.Popen(["explorer", normalised])
+            Popen(["explorer", normalised])
         except Exception:
             pass
 
