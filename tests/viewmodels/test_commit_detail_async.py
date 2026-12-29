@@ -224,3 +224,74 @@ def test_refresh_state_async_routes_to_worker(
     assert busy[0] is True
     assert busy[-1] is False
     assert not vm.is_busy()
+
+
+def test_parallel_detail_reads_do_not_block_stage(qtbot, committed_repo, monkeypatch):
+    from pathlib import Path
+    from threading import Event
+
+    vm = MainViewModel(async_enabled=True, auto_fetch_enabled=False)
+    vm.set_repository(committed_repo, refresh=False)
+    vm.stop_worktree_refresh()
+    first = str(committed_repo.repo.head.peel().parents[0].id)
+    second = _head_sha(committed_repo)
+    done, started, release = Event(), Event(), Event()
+    activity, ready, errors = [], [], []
+    vm.activity_changed.connect(activity.append)
+    vm.commit_detail_ready.connect(lambda sha, *_: ready.append(sha))
+    vm.error_occurred.connect(errors.append)
+
+    def read(manager, sha):
+        if sha == second:
+            started.set()
+            assert release.wait(15)
+        result = manager.get_commit(sha), [], None
+        if sha == first:
+            done.set()
+        return result
+
+    monkeypatch.setattr(MainViewModel, "_compute_commit_detail", staticmethod(read))
+    try:
+        (Path(committed_repo.path) / "hello.txt").write_bytes(b"edited\n")
+        vm.request_commit_detail(first)
+        vm.request_commit_detail(second)
+        qtbot.waitUntil(lambda: started.is_set() and done.is_set())
+        assert not vm.is_busy() and activity == [True]
+        vm.stage_file("hello.txt")
+        assert vm.is_busy() and not errors
+        vm.unstage_file("hello.txt")
+        assert len(errors) == 1 and "progress" in errors[0]
+        qtbot.waitUntil(lambda: not vm.is_busy())
+        assert vm.commit_panel_view_model().staged_files() == ["hello.txt"]
+        assert not ready and activity == [True]
+    finally:
+        release.set()
+        qtbot.waitUntil(lambda: not vm.session_workers_running())
+        vm.dispose_session()
+    assert ready == [second]
+    assert activity == [True, False]
+
+
+def test_disposed_session_ignores_late_detail(qtbot, committed_repo, monkeypatch):
+    from threading import Event
+
+    started, release = Event(), Event()
+    vm = MainViewModel(async_enabled=True, auto_fetch_enabled=False)
+    vm.set_repository(committed_repo, refresh=False)
+    ready = []
+    vm.commit_detail_ready.connect(lambda sha, *_: ready.append(sha))
+
+    def read(manager, sha):
+        started.set()
+        assert release.wait(10)
+        return manager.get_commit(sha), [], None
+
+    monkeypatch.setattr(MainViewModel, "_compute_commit_detail", staticmethod(read))
+    try:
+        vm.request_commit_detail(_head_sha(committed_repo))
+        qtbot.waitUntil(started.is_set)
+        vm.dispose_session()
+    finally:
+        release.set()
+        qtbot.waitUntil(lambda: not vm.session_workers_running())
+    assert ready == []

@@ -131,23 +131,32 @@ class Sha256Repository:
         return oid.decode(), ref.removeprefix("refs/heads/") or "HEAD"
 
     def history(self, tips: list[str], limit: int) -> list[CommitInfo]:
-        if limit <= 0:
+        if limit <= 0 or not tips:
             return []
         data = self.git("log", "--no-show-signature", "--no-notes", "--no-patch", "--date-order",
                         "--encoding=UTF-8", "-z", f"-n{limit}",
                         "--format=%H%x00%h%x00%B%x00%an%x00%ae%x00%at%x00%cn%x00%ce%x00%ct%x00%P",
-                        *tips, "--")
+                        "--stdin", "--", input_data="\n".join(tips).encode("ascii"))
         return [
             CommitInfo(sha, short, msg, author, email, int(at), committer, ce, int(ct),
                        parents.split())
             for sha, short, msg, author, email, at, committer, ce, ct, parents in _records(data, 10)
         ]
 
-    def all_tips(self) -> list[str]:
-        tips = ["--branches", "--remotes", "--tags"]
+    def count_history(self, tips: list[str]) -> int:
+        if not tips:
+            return 0
+        return int(self.git("rev-list", "--count", "--stdin", "--",
+                            input_data="\n".join(tips).encode("ascii")))
+
+    def all_tips(self, extra_tips: list[str] | None = None) -> list[str]:
+        # Freeze the OIDs for both log and rev-list. Passing them via stdin
+        # avoids exceeding the Windows command-line limit for large ref sets.
+        tips = self.text("rev-parse", "--branches", "--remotes", "--tags").splitlines()
         head, _ = self.head_info()
         if head:
             tips.append(head)
+        tips.extend(self.resolve(tip) for tip in extra_tips or ())
         return tips
 
     def branches(self) -> list[BranchInfo]:
@@ -170,7 +179,7 @@ class Sha256Repository:
                 behind = int(counts.get("behind", 0))
             tracking = upstream.split("/", 2)[2] if upstream else None
             branches.append(BranchInfo(name, head == "*", False, tracking, sha, tip,
-                                       ahead, behind))
+                                       ahead, behind, upstream_ref=upstream or None))
         return branches
 
     def tags(self) -> list[TagInfo]:

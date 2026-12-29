@@ -9,7 +9,7 @@ undo semantics — so the tests pin only the observable contract:
   on missing paths (a tab may briefly reference a stale path during
   config restore — silently no-op'ing matches the existing
   ``show_in_folder`` helper for files).
-* ``copy_repo_path`` writes *path* to the system clipboard through
+* ``copy_repo_path`` requests a clipboard write through
   :meth:`MainViewModel.copy_to_clipboard`. Empty payloads are
   ignored.
 """
@@ -25,10 +25,6 @@ from src.viewmodels.main_viewmodel import MainViewModel
 
 def _ensure_app() -> None:
     QApplication.instance() or QApplication([])
-
-
-def _clipboard_text() -> str:
-    return QApplication.clipboard().text()
 
 
 # ----- show_repo_in_folder ----------------------------------------------
@@ -108,15 +104,16 @@ def test_show_repo_in_folder_swallows_popen_failure(
 # ----- copy_repo_path ---------------------------------------------------
 
 
-def test_copy_repo_path_writes_to_clipboard(
+def test_copy_repo_path_requests_clipboard(
     qtbot, tmp_path: Path,
 ) -> None:
     _ensure_app()
     repo = tmp_path / "myrepo"
     repo.mkdir()
     vm = MainViewModel()
-    vm.copy_repo_path(str(repo))
-    assert _clipboard_text() == str(repo)
+    with qtbot.waitSignal(vm.clipboard_requested) as emitted:
+        vm.copy_repo_path(str(repo))
+    assert emitted.args == [str(repo)]
 
 
 def test_copy_repo_path_empty_string_leaves_clipboard(
@@ -124,10 +121,9 @@ def test_copy_repo_path_empty_string_leaves_clipboard(
 ) -> None:
     """An empty payload must not silently clear the clipboard."""
     _ensure_app()
-    QApplication.clipboard().setText("sentinel")
     vm = MainViewModel()
-    vm.copy_repo_path("")
-    assert _clipboard_text() == "sentinel"
+    with qtbot.assertNotEmitted(vm.clipboard_requested):
+        vm.copy_repo_path("")
 
 
 def test_copy_repo_path_routes_through_copy_to_clipboard(

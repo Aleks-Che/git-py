@@ -70,6 +70,7 @@ def test_server_denial_preserves_remote_and_local_undo(tracked, qtbot, asynchron
     assert "refs/heads/topic" in errors[0] and "mirror/team/topic" in errors[0]
     assert "Undo" in errors[0] and str(old_tip) in errors[0]
     vm.undo()
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert repo.lookup_branch("topic").target == old_tip
     assert repo.lookup_branch("topic").upstream.shorthand == "mirror/team/topic"
     assert repo.config["branch.topic.pushRemote"] == "origin"
@@ -121,14 +122,18 @@ def test_branch_settings_round_trip_and_external_edits(tracked):
     assert repo.config["branch.topic.x.description"] == "edited elsewhere"
 
 
-def test_only_selected_server_and_branch_are_changed(tracked):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_only_selected_server_and_branch_are_changed(tracked, qtbot, asynchronous):
     vm, errors, repo, origin, mirror = tracked
+    vm._async_enabled = asynchronous
     vm.delete_local_and_remote_branch("topic", "mirror/team/topic")
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert not errors
     assert not repo.lookup_branch("topic")
     assert not mirror.lookup_branch("team/topic")
     assert origin.lookup_branch("team/topic")
     vm.undo()
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert repo.lookup_branch("topic")
     assert not mirror.lookup_branch("team/topic")
     assert repo.config["branch.topic.remote"] == "mirror"

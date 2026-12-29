@@ -27,7 +27,7 @@ from src.core.graph_v2 import (
     graph_to_dicts,
 )
 from src.core.history_query import HistoryCursor, HistoryPage, HistoryQuery, search_history
-from src.core.models import CommitInfo, StashInfo
+from src.core.models import BranchInfo, CommitInfo, StashInfo
 from src.core.remote.repository import RemoteRepositoryManager
 from src.core.repository import RepositoryManager
 from src.core.worktree_status import (
@@ -145,7 +145,7 @@ class GraphViewModel(QObject):
         self._repo: RepositoryManager | None = repo_manager
         self._other_worktrees: dict[str, WorktreeChanges] = {}
         self._branch_worktrees: dict[str, str] = {}
-        self.graph_updated.connect(self._remember_worktrees)
+        self.graph_updated.connect(self._remember_graph)
         # R3.1 (P2): cap the visible history.  When ``history_limit``
         # is ``None`` we read the value from the user config; an
         # explicit argument (used by tests, and by the background
@@ -165,6 +165,8 @@ class GraphViewModel(QObject):
         # the previous session's grown window.
         self._page_size: int = self._history_limit
         self._truncated_count: int = 0
+        self._current_branch = ""
+        self._can_revert = False
         # R3.2 (P7): branch-priority cache, computed once per
         # ``refresh_graph`` instead of being recomputed for every chip
         # during paint.  ``name -> (bucket, name)``.  ``bucket`` is
@@ -229,33 +231,44 @@ class GraphViewModel(QObject):
         # the previous one.  The generation bump also invalidates any
         # async page-load result still in flight — it belongs to the
         # previous binding.
+        self._truncated_count = 0
+        self._current_branch = ""
+        self._can_revert = False
+        self._branch_priority_cache = {}
         self._load_more_generation += 1
         self._history_limit = self._page_size
         if refresh:
             self.refresh_graph()
 
+    @property
+    def binding_generation(self) -> int:
+        """Invalidate open context menus when this graph is rebound."""
+        return self._load_more_generation
+
+    def current_branch_name(self) -> str:
+        return self._current_branch
+
     def can_revert_commit(self) -> bool:
-        """Whether a checked-out local branch can accept a new revert operation."""
-        manager = self.repository()
-        if manager is None or not manager.is_open:
-            return False
-        try:
-            repo = manager.repo
-            return (
-                not repo.is_bare and not repo.head_is_unborn and not repo.head_is_detached
-                and repo.state() == pygit2.GIT_REPOSITORY_STATE_NONE
-            )
-        except (GitError, pygit2.GitError):
-            return False
+        return self._can_revert
 
     def repository(self) -> RepositoryManager | None:
         return self._repo
 
-    def _remember_worktrees(self, rows: list[dict]) -> None:
+    def _remember_graph(self, rows: list[dict]) -> None:
+        # Apply the same snapshot before widgets see graph_updated, including
+        # background loads. The SSH session supplies its own truncation count.
+        metadata = rows[0] if rows else {}
+        if not rows or "truncated_count" in metadata:
+            self._truncated_count = metadata.get("truncated_count", 0)
+        self._current_branch = metadata.get("current_branch", "")
+        self._can_revert = metadata.get("can_revert", False)
+        self._branch_priority_cache = metadata.get("branch_priorities", {})
         self._visible_shas = {row["sha"] for row in rows if row.get("sha")}
-        if self._navigation_tip and self._navigation_tip not in self._visible_shas:
+        # A newer tip can displace the preview below the limit. Keep it as
+        # a root for subsequent pages unless the worker found it was pruned.
+        if self._navigation_tip and self._navigation_tip != metadata.get("navigation_tip"):
             self._navigation_tip = None
-        self._branch_worktrees = dict(rows[0].get("branch_worktrees", {})) if rows else {}
+        self._branch_worktrees = dict(metadata.get("branch_worktrees", {}))
         self._other_worktrees = {
             row["sha"]: row["worktree"] for row in rows if row.get("worktree")
         }
@@ -318,19 +331,6 @@ class GraphViewModel(QObject):
         if err is not None:
             self.error_occurred.emit(err)
             return
-        # R3.1 (P2): update the truncation counter so the widget can
-        # render a "showing N of M" label.  We compute it here (on
-        # the main thread) because the worker path in
-        # :meth:`MainViewModel.load_repository_data` calls
-        # :meth:`_compute_graph` directly on a background thread
-        # without going through this method — see the TODO in
-        # ``main_viewmodel.py`` for the async-tracking follow-up.
-        self._update_truncated_count()
-        # R3.2 (P7): precompute the branch-priority buckets now so
-        # the chip renderer can read them in O(1) from a dict during
-        # paint instead of walking HEAD's parent chain on the UI
-        # thread for every chip.
-        self._update_branch_priority_cache()
         self.graph_updated.emit(rows)
 
     @property
@@ -398,14 +398,9 @@ class GraphViewModel(QObject):
                 )
                 if err is not None:
                     return {"error": err}
-                try:
-                    total = worker_repo.count_all_history()
-                    truncated = total - limit if total > limit else 0
-                except (GitError, pygit2.GitError, OSError):
-                    truncated = 0
             finally:
                 worker_repo.close()
-            return {"rows": rows, "truncated_count": truncated}
+            return {"rows": rows}
 
         def _on_result(result: object) -> None:
             self._load_more_in_flight = False
@@ -419,7 +414,6 @@ class GraphViewModel(QObject):
                 if err is not None:
                     self.error_occurred.emit(str(err))
                     return
-                self._truncated_count = data["truncated_count"]
                 self.graph_updated.emit(data["rows"])
             finally:
                 self.history_loading_changed.emit(False)
@@ -505,7 +499,7 @@ class GraphViewModel(QObject):
                         raise GitError("Commit could not be displayed in the graph.")
                     # Detached sibling-worktree tips may shift the target down.
                     size *= 2
-                return target, size, rows, max(0, manager.count_all_history() - size)
+                return target, size, rows
             finally:
                 manager.close()
 
@@ -520,7 +514,7 @@ class GraphViewModel(QObject):
                 self._on_commit_revealed(None, result)
 
     def _on_commit_revealed(self, _key, result):
-        target, self._history_limit, rows, self._truncated_count = result
+        target, self._history_limit, rows = result
         self._navigation_tip = target
         self._search_revealing = False
         self._navigation_loading = False
@@ -535,88 +529,28 @@ class GraphViewModel(QObject):
         self.history_loading_changed.emit(False)
         self.error_occurred.emit(str(error))
 
-    def _update_branch_priority_cache(self) -> None:
-        """Recompute :attr:`branch_priority_cache` from the current repo.
-
-        R3.2 (P7): this is the only place that walks HEAD's
-        first-parent chain.  The widget reads the result via
-        :meth:`branch_priority_for` so paint never touches pygit2.
-        """
-        if self._repo is None or not self._repo.is_open:
-            self._branch_priority_cache = {}
-            return
-        try:
-            branches = self._repo.branches
-        except (GitError, pygit2.GitError, OSError):
-            self._branch_priority_cache = {}
-            return
-        try:
-            head_target = self._head_target_sha()
-        except (GitError, pygit2.GitError, OSError):
-            head_target = None
-        head_ancestor_tips = self._head_ancestor_tips(branches) if head_target else set()
-        cache: dict[str, tuple[int, str]] = {}
+    @staticmethod
+    def _branch_priorities(
+        branches: list[BranchInfo], history: list[CommitInfo], head: str | None,
+    ) -> dict[str, tuple[int, str]]:
+        """Compute chip order from the loaded first-parent chain, without extra Git I/O."""
+        parents = {c.sha: c.parents[0] for c in history if c.parents}
+        ancestors = set()
+        for _ in range(256):
+            if not head:
+                break
+            ancestors.add(head)
+            head = parents.get(head)
+        result = {}
         for branch in branches:
-            name = branch.name
             if branch.is_head:
                 bucket = 0
-            elif (
-                head_target
-                and branch.target_sha
-                and branch.target_sha in head_ancestor_tips
-                and not branch.is_remote
-            ):
+            elif not branch.is_remote and branch.target_sha in ancestors:
                 bucket = 1
             else:
                 bucket = 3
-            cache[name] = (bucket, name)
-        self._branch_priority_cache = cache
-
-    def _head_target_sha(self) -> str | None:
-        """Return HEAD's current tip SHA, or ``None`` for an unborn HEAD."""
-        if self._repo is None or not self._repo.is_open:
-            return None
-        try:
-            return self._repo.head_info()[0]
-        except (KeyError, pygit2.GitError, ValueError, OSError):
-            return None
-
-    def _head_ancestor_tips(
-        self, branches: list,
-    ) -> set[str]:
-        """Walk HEAD's first-parent chain and collect branch tips crossed.
-
-        R3.2 (P7): bounded walk (max 256 hops) that mirrors the
-        pre-R3.2 heuristic in
-        :meth:`src.ui.widgets.graph_panel.GraphPanel._is_branch_reachable_from_head`.
-        """
-        if self._repo is None or not self._repo.is_open:
-            return set()
-        branch_tips = {b.target_sha for b in branches if b.target_sha}
-        if self._repo.cli:
-            ancestors = self._repo.cli.text("rev-list", "--first-parent", "-n256", "HEAD")
-            return branch_tips if branch_tips.intersection(ancestors.splitlines()) else set()
-        try:
-            cur_oid = str(self._repo.repo.head.target)
-        except (KeyError, pygit2.GitError, ValueError, OSError):
-            return set()
-        seen: set[str] = set()
-        hops = 0
-        max_hops = 256
-        while cur_oid and cur_oid not in seen and hops < max_hops:
-            seen.add(cur_oid)
-            if cur_oid in branch_tips:
-                # Crossed a branch tip on the way back from HEAD —
-                # any branch pointing here is a candidate "source".
-                return branch_tips
-            try:
-                commit = self._repo.repo.revparse_single(cur_oid)
-            except (KeyError, pygit2.GitError, ValueError, OSError):
-                return set()
-            parents = commit.parents
-            cur_oid = str(parents[0].id) if parents else None
-            hops += 1
-        return set()
+            result[branch.name] = (bucket, branch.name)
+        return result
 
     def branch_priority_for(self, branch_name: str) -> tuple[int, str]:
         """Return the priority bucket for *branch_name* (R3.2 P7).
@@ -632,38 +566,6 @@ class GraphViewModel(QObject):
         if cached is not None:
             return cached
         return (3, branch_name)
-
-    def _update_truncated_count(self) -> None:
-        """Refresh :attr:`truncated_count` from the bound repository.
-
-        R3.1 (P2): best-effort — a failure here (broken repo,
-        OS error) must NOT prevent the layout from being emitted,
-        so any exception is logged via :attr:`error_occurred` and
-        the counter is left at zero.  A zero counter is the right
-        fallback value: it suppresses the truncation indicator
-        rather than showing a misleading "showing 0 of 0" label.
-        """
-        if self._repo is None or not self._repo.is_open:
-            self._truncated_count = 0
-            return
-        try:
-            total = self._repo.count_all_history()
-        except (GitError, pygit2.GitError, OSError) as exc:
-            self._truncated_count = 0
-            self.error_occurred.emit(f"Failed to count history: {exc}")
-            return
-        # ``count_all_history`` walks the full DAG; the visible
-        # history is the smaller of the limit and the total.
-        # ``len(history)`` is not available here without an extra
-        # walk, so we approximate: if the cap was hit, total
-        # exceeds the cap, so the difference ``total - limit`` is
-        # the (approximate) truncated count.  When ``total <=
-        # limit`` the truncation is exactly zero and the value
-        # below is the safe lower bound.
-        if total <= self._history_limit:
-            self._truncated_count = 0
-        else:
-            self._truncated_count = total - self._history_limit
 
     @staticmethod
     def _compute_graph(
@@ -694,19 +596,26 @@ class GraphViewModel(QObject):
             if other_worktrees is None:
                 other_worktrees = read_other_worktree_changes(repo, error_callback)
             extra_tips = [w.head_sha for w in other_worktrees if w.head_sha and w.branch is None]
-            if navigation_tip:
+            if isinstance(repo, RemoteRepositoryManager):
+                history = repo.get_all_history(max_count=history_limit)
+                truncated_count = None
+            else:
+                # Read and count the same roots before adding synthetic WIP/stash rows.
+                if navigation_tip:
+                    extra_tips.append(navigation_tip)
                 try:
-                    history = repo.get_all_history(
-                        max_count=history_limit, extra_tips=[*extra_tips, navigation_tip],
+                    history, truncated_count = repo.get_history_window(
+                        history_limit, extra_tips=extra_tips,
                     )
                 except GitError:
-                    # A previously revealed commit may have been pruned. Keep
-                    # normal repository refresh working without the transient tip.
-                    history = repo.get_all_history(max_count=history_limit, extra_tips=extra_tips)
-            elif extra_tips:
-                history = repo.get_all_history(max_count=history_limit, extra_tips=extra_tips)
-            else:
-                history = repo.get_all_history(max_count=history_limit)
+                    if not navigation_tip:
+                        raise
+                    # A previously revealed commit may have been pruned.
+                    extra_tips.pop()
+                    navigation_tip = None
+                    history, truncated_count = repo.get_history_window(
+                        history_limit, extra_tips=extra_tips,
+                    )
             branches = repo.branches
             tags = repo.tags
             head_target, head_shorthand = GraphViewModel._head_info_from(repo)
@@ -785,6 +694,14 @@ class GraphViewModel(QObject):
         # Keeping off-screen branches prevents repeated refreshes with a history cap.
         if rows:
             rows[0]["branch_worktrees"] = branch_worktrees
+            rows[0]["current_branch"] = head_shorthand or ""
+            rows[0]["branch_priorities"] = GraphViewModel._branch_priorities(
+                branches, history, head_target,
+            )
+            if truncated_count is not None:
+                rows[0]["truncated_count"] = truncated_count
+                rows[0]["navigation_tip"] = navigation_tip
+                rows[0]["can_revert"] = repo.can_revert_commit()
 
         # Enrich rows with refs and branch_refs for the widget.
         refs_by_sha = _build_refs_map(tags, head_target)

@@ -768,3 +768,38 @@ def test_reset_local_branch_to_remote_when_busy_emits_error(
     vm.reset_local_branch_to_remote("origin/main")
     assert any("in progress" in e for e in errors)
     vm._is_busy = False  # noqa: SLF001
+
+
+def test_fetch_checkout_then_merge_runs_after_snapshot(qtbot, origin_and_clone):
+    from src.core.operations import checkout_branch, commit_changes, create_branch, push
+
+    _origin, clone = origin_and_clone
+    default = clone.repo.head.shorthand
+    create_branch(clone, "follow-up", target_sha=clone.head_commit.sha)
+    checkout_branch(clone, "follow-up")
+    (Path(clone.path) / "f.txt").write_bytes(b"topic\n")
+    commit_changes(clone, "topic")
+    tip = clone.repo.head.target
+    push(clone, "origin", "refs/heads/follow-up")
+    checkout_branch(clone, default)
+    previous = clone.repo.head.target
+    vm = MainViewModel(async_enabled=True, auto_fetch_enabled=False)
+    vm.set_repository(clone)
+    vm.stop_worktree_refresh()
+    called, errors = [], []
+    vm.error_occurred.connect(errors.append)
+
+    def merge():
+        called.append((vm.is_busy(), clone.repo.head.shorthand))
+        vm.merge_branch("follow-up", target=default, no_ff=True)
+
+    try:
+        vm.fetch_and_checkout_remote_branch("origin/follow-up", on_success=merge)
+        qtbot.waitUntil(
+            lambda: not vm.is_busy() and not vm.session_workers_running(), timeout=15000,
+        )
+        assert not errors and called == [(False, "follow-up")]
+        assert clone.repo.head.peel().parent_ids == [previous, tip]
+    finally:
+        qtbot.waitUntil(lambda: not vm.session_workers_running())
+        vm.dispose_session()

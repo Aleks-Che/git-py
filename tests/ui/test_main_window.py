@@ -28,6 +28,7 @@ def test_focus_refresh_shows_new_edits_to_staged_file(qtbot, committed_repo, tmp
     root = Path(committed_repo.path)
     (root / "hello.txt").write_bytes(b"staged version\n")
     vm.stage_file("hello.txt")
+    qtbot.waitUntil(lambda: not vm.is_busy())
     staged_tree = committed_repo.repo.index.write_tree()
     (root / "hello.txt").write_bytes(b"saved in editor after staging\n")
     assert panel.unstaged_paths() == []

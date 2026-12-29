@@ -80,6 +80,7 @@ def test_from_graph_through_editor_and_external_resolution_to_exact_history(
     assert dialog._review.isEnabled() and vm.steps[0].action == "drop"
     _start(dialog)
     assert main.interactive_rebase_mutating and not window.close()
+    assert not window._conflict_panel.isEnabled()
     assert not window._action_undo.isEnabled() and window._repo_bar.isEnabled()
     assert not window.active_page.session.can_close
     _idle(qtbot, window)
@@ -90,7 +91,7 @@ def test_from_graph_through_editor_and_external_resolution_to_exact_history(
     assert not window._action_undo.isEnabled() and not proc.can_undo
     assert "undo paused" in window._action_history._applied_root.text(0)
     assert not window._action_interactive_rebase.isEnabled()
-    assert panel._files.currentItem().text() == "one"
+    assert panel._files.isEnabled() and panel._files.currentItem().text() == "one"
     qtbot.mouseClick(panel._files.viewport(), Qt.MouseButton.LeftButton,
                      pos=panel._files.visualItemRect(panel._files.item(0)).center())
     editor = window._conflict_editor
@@ -99,7 +100,7 @@ def test_from_graph_through_editor_and_external_resolution_to_exact_history(
     editor._on_mark_resolved()
     _idle(qtbot, window)
     assert not errors and panel.isVisible() and "Step 3 of 3" in panel._title.text()
-    assert panel._files.currentItem().text() == "two"
+    assert panel._files.isEnabled() and panel._files.currentItem().text() == "two"
     assert window._graph_stack.currentWidget() is not editor
     assert window.close()
     saved = load_config(cfg)

@@ -227,7 +227,9 @@ class CommitDetailPanel(QWidget):
         self._files.setItemDelegate(self._delegate)
         self._files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._files.customContextMenuRequested.connect(self._on_file_context_menu)
-        self._files.itemClicked.connect(self._on_files_item_clicked)
+        self._files.itemClicked.connect(
+            lambda item: self._on_files_item_clicked(item, QApplication.keyboardModifiers()),
+        )
         layout.addWidget(self._files, 1)
         return container
 
@@ -327,8 +329,7 @@ class CommitDetailPanel(QWidget):
         self._current_sha = sha
         self.select_file(None)
 
-        repo = self._main_vm.repository_manager()
-        if repo is None or not repo.is_open:
+        if not self._main_vm.branch_panel_view_model().is_open:
             self._render_empty()
             return
         # The heavy reads (tree diff + branch attribution git calls)
@@ -567,7 +568,10 @@ class CommitDetailPanel(QWidget):
         if self._selected_file is not None and self._current_sha is not None:
             self._main_vm.request_file_history(self._selected_file, self._current_sha)
 
-    def _on_files_item_clicked(self, item: QListWidgetItem) -> None:
+    def _on_files_item_clicked(
+        self, item: QListWidgetItem,
+        modifiers: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
+    ) -> None:
         """Update the diff target on plain click; ignore Shift / Ctrl clicks.
 
         Plain click on the currently-only-selected file toggles the
@@ -585,7 +589,6 @@ class CommitDetailPanel(QWidget):
         if not path:
             return
 
-        modifiers = QApplication.keyboardModifiers()
         if modifiers & (
             Qt.KeyboardModifier.ShiftModifier
             | Qt.KeyboardModifier.ControlModifier

@@ -1,4 +1,4 @@
-"""Run a trusted checkout's commit hooks through Git, then reconcile the actual result."""
+"""Record ordinary commits, reconcile hook runs and replay guarded ref movements."""
 from __future__ import annotations
 
 import hashlib
@@ -13,7 +13,10 @@ import pygit2
 from src.core.amend import AmendPreview, _guard, _original, _run, _storage, _validate_snapshot
 from src.core.commit_process import CommitOutput, ProcessResult, run_commit_process
 from src.core.exceptions import GitError
-from src.core.operations import _now_signature
+from src.core.head_state import prepared_head_update
+from src.core.head_state import read_head as _head
+from src.core.head_state import require_idle as _require_idle
+from src.core.operations import _now_signature, commit_changes
 from src.core.repository import RepositoryManager
 
 
@@ -71,31 +74,10 @@ def _identity(role: str, signature: pygit2.Signature) -> dict[str, str]:
     }
 
 
-def _head(storage) -> tuple[str | None, str]:
-    name = _run(storage, "symbolic-ref", "-q", "--no-recurse", "HEAD", allowed=(0, 1))
-    ref = os.fsdecode(name.removesuffix(b"\n")) or "HEAD"
-    if ref != "HEAD" and not ref.startswith("refs/heads/"):
-        raise GitError("Commit requires a local branch or detached HEAD.")
-    if ref != "HEAD" and _run(storage, "symbolic-ref", "-q", ref, allowed=(0, 1)):
-        raise GitError("Cannot commit to an indirect symbolic branch.")
-    sha = _run(storage, "rev-parse", "--verify", "--quiet", "HEAD", allowed=(0, 1)).strip()
-    if not sha and ref == "HEAD":
-        raise GitError("Cannot resolve detached HEAD.")
-    return sha.decode("ascii") or None, ref
-
-
 def _index(storage) -> bytes:
     # Ignore stat/cache-tree changes made by Git itself and compare entries
     # independently of HEAD, even when the branch was unborn before commit.
     return hashlib.sha256(_run(storage, "ls-files", "--stage", "-z")).digest()
-
-
-def _require_idle(storage) -> None:
-    if any((Path(storage.path) / marker).exists() for marker in (
-        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "rebase-apply",
-        "rebase-merge", "BISECT_LOG", "BISECT_START",
-    )):
-        raise GitError("Finish the current Git operation before changing HEAD.")
 
 
 def _failure(process: ProcessResult, timeout: float) -> str:
@@ -165,6 +147,27 @@ def _reconcile(
         sha, previous, ref, str(Path(storage.workdir).resolve()),
         message.partition(b"\n")[0].decode("utf-8", "replace"), process.output, warning,
         process.timed_out, process.cancelled, changed,
+    )
+
+
+def execute_plain_commit(
+    repo: RepositoryManager, message: str, *, author: pygit2.Signature | None = None,
+    committer: pygit2.Signature | None = None,
+) -> CommitResult:
+    """Commit the selected index without granting hooks or staging more files."""
+    storage = repo.storage
+    if not storage.workdir:
+        raise GitError("Commit requires a working directory.")
+    workdir = str(Path(storage.workdir).resolve())
+    _require_idle(storage)
+    previous, ref = _head(storage)
+    commit = commit_changes(repo, message, author, committer, stage_all=False)
+    if (_head(storage) != (commit.sha, ref)
+            or commit.parents != ([previous] if previous else [])):
+        raise GitError("HEAD changed during commit. Inspect the new commit before retrying.")
+    return CommitResult(
+        commit.sha, previous, ref, workdir, commit.message.partition("\n")[0],
+        output="", warning="", timed_out=False, cancelled=False, index_changed=False,
     )
 
 
@@ -243,9 +246,10 @@ def restore_commit(repo: RepositoryManager, result: CommitResult, *, undo: bool)
     _require_idle(storage)
     if _run(storage, "ls-files", "--unmerged", "-z"):
         raise GitError("Resolve index conflicts before changing HEAD.")
-    with TemporaryDirectory() as empty:
-        _run(
-            storage, "-c", f"core.hooksPath={Path(empty).as_posix()}", "update-ref",
-            "--no-deref", "-m", "undo commit" if undo else "redo commit",
-            result.ref, target, expected,
-        )
+    with TemporaryDirectory() as empty, prepared_head_update(
+        storage, expected, target, "undo commit" if undo else "redo commit",
+        options=["-c", f"core.hooksPath={Path(empty).as_posix()}"],
+    ):
+        if _head(storage) != (expected, result.ref):
+            raise GitError("HEAD or branch changed before the commit could be restored.")
+        _require_idle(storage)

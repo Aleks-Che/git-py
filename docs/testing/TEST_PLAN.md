@@ -18,9 +18,24 @@ python -m pytest -v --tb=short
 ```
 
 [CI](../../.github/workflows/ci.yml) запускает Ruff и pytest при push и для
-pull request в `main` на Ubuntu с Python 3.10, 3.11 и 3.12. В окружении CI
-установлен `libgit2-dev`, Qt работает в режиме `offscreen`. Для сравнения
-локального и удалённого режимов см. [сценарии R9](scenarios/remote-repositories.md#r9-одинаковые-сценарии-для-локальной-и-ssh-сессии).
+pull request в `main`. Во всех заданиях Qt работает в режиме `offscreen`,
+подключения к реальному SSH-серверу исключены.
+
+| Система | Python | Набор |
+|---|---|---|
+| Ubuntu | 3.10, 3.11, 3.12 | Полная регрессия без `ssh_live`, установлен `libgit2-dev` |
+| Windows | 3.12 | Выбранные модули Core, ViewModel и UI из шага `Windows regression suite` |
+
+В Windows проверяются удаление файлов, checkout, история коммитов и stash,
+продолжение merge, блокировки файлов, отдельные индексы связанных рабочих папок,
+внешний staging, пути с Unicode и скобками, закрытие вкладок и жизненный цикл Qt.
+[Пакетная запись индекса](../../tests/viewmodels/test_r3_2.py) проверяет число
+вызовов Git и поток записи. [Чтение сведений о коммите](../../tests/viewmodels/test_commit_detail_async.py)
+не должно блокировать staging. [Загрузка после Fetch](../../tests/viewmodels/test_status_performance.py)
+читает статус каждой рабочей папки один раз вне потока GUI. Для проверки SSH
+используется локальная оболочка из Git for Windows.
+
+Для сравнения локального и удалённого режимов см. [сценарии R9](scenarios/remote-repositories.md#r9-одинаковые-сценарии-для-локальной-и-ssh-сессии).
 Чтобы исключить обращения к настоящему SSH-серверу даже при заданном
 `GIT_PY_SSH_TEST_TARGET`, добавьте `-m "not ssh_live"`.
 

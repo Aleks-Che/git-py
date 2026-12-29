@@ -14,8 +14,9 @@ def test_direct_edit_stage_and_unstage_check_an_external_start(qapp, interactive
     manager = RepositoryManager(str(root))
     main.set_repository(manager)
     panel = main.commit_panel_view_model()
-    errors = []
+    errors, forwarded = [], []
     panel.error_occurred.connect(errors.append)
+    main.error_occurred.connect(forwarded.append)
     git("bisect", "start", "HEAD", "HEAD~3", "--")
     assert not main.command_processor().bisect_active
     (root / "one").write_bytes(b"already staged\n")
@@ -29,6 +30,7 @@ def test_direct_edit_stage_and_unstage_check_an_external_start(qapp, interactive
     panel.unstage_file("one")
     assert not panel.file_editor.active
     assert len(errors) == 3 and all("bisect" in error for error in errors)
+    assert forwarded == errors
     assert git("ls-files", "--stage") == before
     assert (root / "two").read_bytes() == b"worktree only\n"
     assert (root / "one").read_bytes() == b"already staged\n"

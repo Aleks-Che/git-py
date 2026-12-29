@@ -39,7 +39,10 @@ def workdir_file_diff(
     """Compare HEAD to the index or the index to the worktree, as selected."""
     context_lines = min(context_lines, MAX_PATCH_CONTEXT)
     if manager.cli:
-        args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", f"-U{context_lines}"]
+        args = [
+            "-c", "diff.autoRefreshIndex=false", "diff", "--no-ext-diff", "--no-textconv",
+            "--no-color", f"-U{context_lines}",
+        ]
         if staged:
             args.append("--cached")
         elif manager.get_raw_status().get(path) == pygit2.GIT_STATUS_WT_NEW:

@@ -279,32 +279,34 @@ def test_ssh_dialog_respects_explicit_default_path(qtbot, tmp_path) -> None:
     assert dialog._path_edit.text() == str(custom)  # noqa: SLF001
 
 
-def test_ssh_dialog_show_event_does_not_block_tests(
-    qtbot, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """``showEvent`` calls git config user.email only when dialog is shown.
+@pytest.mark.parametrize("custom", ["", "custom"])
+def test_ssh_dialog_loads_email_after_show_and_respects_user_input(qtbot, monkeypatch, custom):
+    from threading import Event, get_ident
 
-    Without a show, the constructor must NOT invoke subprocess, so test
-    runners using monkeypatch on subprocess.run never deadlock.
-    """
-    from src.ui.dialogs import clone_dialog
+    from src.viewmodels import clone_viewmodel
 
-    calls: list[list[str]] = []
+    entered, release = Event(), Event()
+    main_thread = get_ident()
 
-    def fake_run(args, **kwargs):  # noqa: ANN001
-        calls.append(list(args))
-        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+    def read_email():
+        assert get_ident() != main_thread
+        entered.set()
+        assert release.wait(5)
+        return "author@example.org"
 
-    monkeypatch.setattr(clone_dialog, "subprocess", type("M", (), {"run": staticmethod(fake_run)}))
-
-    # Constructor only — must not call subprocess.run
+    monkeypatch.setattr(clone_viewmodel, "configured_email", read_email)
     dialog = SshKeyDialog()
     qtbot.addWidget(dialog)
-    assert calls == [], "subprocess.run was called during __init__, would deadlock tests"
-    # After show(), it must be called once for 'git config user.email'
+    assert not entered.is_set()
     dialog.show()
-    qtbot.waitExposed(dialog)
-    assert any("user.email" in a for a in calls), calls
+    try:
+        qtbot.waitUntil(entered.is_set)
+        if custom:
+            qtbot.keyClicks(dialog._comment_edit, custom)
+    finally:
+        release.set()
+    qtbot.waitUntil(lambda: not dialog._defaults._loader.has_workers)
+    assert dialog._comment_edit.text() == (custom or "author@example.org")
 
 
 # ----- auto-create ~/.ssh directory before ssh-keygen (update6) ----------

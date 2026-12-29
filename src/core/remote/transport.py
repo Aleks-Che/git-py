@@ -608,21 +608,21 @@ fi
 """
 
 
-_READ_CONTROLS = r"""
+_READ_CONTROLS = rf"""
 (
     admin=$(git "$@" rev-parse --git-dir) || exit 65
     [ ! -L "$admin/rebase-merge" ] || exit 65
-    for name in %s; do
+    for name in {shlex.join(_CONTROL_FILES)}; do
         path="$admin/$name"
         [ ! -L "$path" ] || exit 65
         [ -e "$path" ] || continue
         [ -f "$path" ] || exit 65
-        size=$(wc -c < "$path") && [ "$size" -le %d ] || exit 65
-        printf '%%s\000%%d\000' "$name" "$size"
+        size=$(wc -c < "$path") && [ "$size" -le {_CONTROL_LIMIT} ] || exit 65
+        printf '%s\000%d\000' "$name" "$size"
         head -c "$size" "$path" || exit 65
     done
 )
-""" % (shlex.join(_CONTROL_FILES), _CONTROL_LIMIT)
+"""
 
 
 def _batch_script(commands: Sequence[Sequence[str]], token: str) -> str:

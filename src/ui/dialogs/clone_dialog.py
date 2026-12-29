@@ -61,6 +61,7 @@ from PySide6.QtWidgets import (
 from src.core.exceptions import GitError
 from src.ui.dialogs.ssh_repository_dialog import SshRepositoryDialog
 from src.utils.config import default_ssh_key_path
+from src.viewmodels.clone_viewmodel import SshCommentViewModel
 
 # Provider presets. ``url_template`` uses ``{user}`` / ``{repo}``
 # placeholders; the dialog does not ask for them (it would clutter
@@ -104,6 +105,8 @@ class SshKeyDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Generate SSH Key")
+        self._defaults = SshCommentViewModel(self)
+        self._defaults.comment_ready.connect(self._apply_comment)
         self.resize(640, 360)
 
         layout = QVBoxLayout(self)
@@ -142,29 +145,13 @@ class SshKeyDialog(QDialog):
         layout.addWidget(buttons)
 
     def showEvent(self, event: QWidget.showEvent) -> None:  # noqa: N802 - Qt naming
-        """Prefill the comment field from ``git config user.email`` on show.
-
-        Done in ``showEvent`` (not ``__init__``) so tests that build the
-        dialog without showing it never trigger the subprocess call.
-        """
+        """Request the optional comment once the dialog is visible."""
         super().showEvent(event)
         if not self._comment_edit.text():
-            self._prefill_comment_from_git_config()
+            self._defaults.load_comment()
 
-    def _prefill_comment_from_git_config(self) -> None:
-        try:
-            email_proc = subprocess.run(  # noqa: S603 - intentional subprocess
-                ["git", "config", "user.email"],  # noqa: S607
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        except OSError:
-            return
-        if email_proc.returncode != 0:
-            return
-        email = email_proc.stdout.strip()
-        if email:
+    def _apply_comment(self, email: str) -> None:
+        if not self._comment_edit.isModified() and not self._comment_edit.text():
             self._comment_edit.setText(email)
 
     def _ensure_parent_dir(self, path: Path) -> bool:

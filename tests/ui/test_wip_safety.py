@@ -512,7 +512,7 @@ def test_close_or_reopen_during_async_discard_preserves_undo(
     if not reopen:
         assert "Wait for the operation" in window.statusBar().currentMessage()
     assert vm.repository_manager() is committed_repo
-    assert window._repo_manager is committed_repo
+    assert window.active_page._branches.repository_path == committed_repo.path
     qtbot.waitUntil(lambda: not vm.is_busy())
     assert (root / "hello.txt").read_text() == "hello, world\n"
     assert vm.command_processor().can_undo
@@ -535,10 +535,12 @@ def test_create_branch_from_unlabelled_commit(qtbot, dirty_window, committed_rep
     assert editor is not None
     editor.setText("review/old")
     qtbot.keyClick(editor, Qt.Key.Key_Return)
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
     assert committed_repo.repo.branches.local["review/old"].target == ancestor
     assert committed_repo.head_info() == head
     assert (root / "hello.txt").read_bytes() == b"working"
     window._main_vm.undo()
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
     assert "review/old" not in committed_repo.repo.branches.local
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QCloseEvent
@@ -18,7 +19,6 @@ from PySide6.QtWidgets import (
 
 from src.core.exceptions import GitError
 from src.core.remote.target import SshTarget
-from src.core.repository import RepositoryManager
 from src.ui.dialogs.open_or_clone_dialog import OpenOrCloneDialog
 from src.ui.dialogs.open_remote_dialog import OpenRemoteDialog
 from src.ui.icons import toolbar_icon
@@ -38,6 +38,9 @@ from src.utils.theme import apply_theme, current_theme, theme_from_config, watch
 from src.viewmodels.main_viewmodel import MainViewModel
 from src.viewmodels.repo_session import RepoSession, RepoSessionRegistry
 from src.viewmodels.repo_tabs_viewmodel import RepoTab, RepoTabViewModel
+
+if TYPE_CHECKING:
+    from src.core.repository import RepositoryManager
 
 
 class MainWindow(QMainWindow):
@@ -289,9 +292,8 @@ class MainWindow(QMainWindow):
             if self._opening:
                 manager, deferred = self._opening
             else:
-                manager = RepositoryManager()
                 try:
-                    manager.open(tab.path)
+                    manager = RepoSession.open_local(tab.path)
                 except GitError as exc:
                     self._failed_open(str(exc))
                     return

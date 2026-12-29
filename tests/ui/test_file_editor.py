@@ -89,8 +89,10 @@ def test_save_cancel_and_toolbar_history(qtbot, editing_window, staged):
     assert (root / "hello.txt").read_bytes() == b"saved text\r\n"
     assert window._action_undo.isEnabled()
     window._action_undo.trigger()
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert (root / "hello.txt").read_bytes() == b"working version\r\n"
     window._action_redo.trigger()
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert (root / "hello.txt").read_bytes() == b"saved text\r\n"
     assert index_path.read_bytes() == index_before
 

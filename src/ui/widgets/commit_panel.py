@@ -193,11 +193,11 @@ class CommitPanel(QWidget):
     def __init__(self, view_model: MainViewModel, parent=None) -> None:
         super().__init__(parent)
         self._main_vm = view_model
+        self._main_vm.deletion_requested.connect(self._confirm_deletion)
         self._vm: CommitPanelViewModel = view_model.commit_panel_view_model()
 
         self._build_ui()
         self._wire_signals()
-        self._vm.set_repository(view_model.repository_manager())
         self._refresh_all()
         watch_theme(self._apply_theme)
 
@@ -524,19 +524,17 @@ class CommitPanel(QWidget):
         confirm_discard(self, self._main_vm, selected or None)
 
     def _on_stage_all_clicked(self) -> None:
-        if len(self._unstaged_list.selected_paths()) >= 2:
-            for path in self._unstaged_list.selected_paths():
-                self._main_vm.stage_file(path)
+        paths = self._unstaged_list.selected_paths()
+        if len(paths) >= 2:
+            self._main_vm.stage_files(paths, True)
         else:
             self._main_vm.stage_all_unstaged()
 
     def _on_stage_file(self, path: str) -> None:
         self._main_vm.stage_file(path)
-        self._vm.select_file(None)
 
     def _on_unstage_file(self, path: str) -> None:
         self._main_vm.unstage_file(path)
-        self._vm.select_file(None)
 
     def _on_unstaged_index_clicked(self, index: QModelIndex) -> None:
         change = index.data(FileChangeRole) if index.isValid() else None
@@ -573,9 +571,9 @@ class CommitPanel(QWidget):
         self._highlight_selected_file()
 
     def _on_unstage_all_clicked(self) -> None:
-        if len(self._staged_list.selected_paths()) >= 2:
-            for path in self._staged_list.selected_paths():
-                self._main_vm.unstage_file(path)
+        paths = self._staged_list.selected_paths()
+        if len(paths) >= 2:
+            self._main_vm.stage_files(paths, False)
         else:
             self._main_vm.unstage_all_staged()
 
@@ -683,7 +681,27 @@ class CommitPanel(QWidget):
         elif action == "delete":
             self._main_vm.delete_file_from_disk(path)
 
+    def _confirm_deletion(self, request: tuple) -> None:
+        _, selection = request
+        names = "<br>".join(escape(entry.path) for entry in selection.files)
+        answer = QMessageBox.question(
+            self, "Delete files from disk",
+            f"<b>{escape(str(selection.root))}</b><br><br>"
+            f"Delete {_file_count(len(selection.files))} permanently?<br>{names}<br><br>"
+            "This cannot be undone. The Git index will not change.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._main_vm.delete_files_from_disk(request)
+
     def _on_unstaged_batch_context_action(self, action: str, paths: list[str]) -> None:
+        if action == "stage":
+            self._main_vm.stage_files(paths, True)
+            return
+        if action == "delete":
+            self._main_vm.request_delete_files(paths)
+            return
         if action == "discard":
             confirm_discard(self, self._main_vm, paths)
             return
@@ -700,6 +718,12 @@ class CommitPanel(QWidget):
             self._on_unstaged_context_action(action, path)
 
     def _on_staged_batch_context_action(self, action: str, paths: list[str]) -> None:
+        if action == "unstage":
+            self._main_vm.stage_files(paths, False)
+            return
+        if action == "delete":
+            self._main_vm.request_delete_files(paths)
+            return
         if action == "discard":
             confirm_discard(self, self._main_vm, paths)
             return
@@ -773,7 +797,7 @@ class CommitPanel(QWidget):
         self._unstaged_list.setDisabled(hooks.active)
         self._amend.setChecked(target is not None or self._vm.amend_loading)
         self._amend.setEnabled(
-            self._main_vm.repository_manager() is not None
+            self._main_vm.branch_panel_view_model().is_open
             and not busy and not self._vm.is_generating,
         )
         self._summary.setReadOnly(

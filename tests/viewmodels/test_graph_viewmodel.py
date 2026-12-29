@@ -120,7 +120,7 @@ def test_refresh_handles_corrupt_history_quietly(
 
     # ``monkeypatch.setattr`` rebinds the function on the instance,
     # so we no longer get the ``self`` auto-injection of a method.
-    monkeypatch.setattr(committed_repo, "get_all_history", _boom)
+    monkeypatch.setattr(committed_repo, "get_history_window", _boom)
     with qtbot.waitSignal(vm.error_occurred, timeout=1000) as blocker:
         vm.refresh_graph()
     assert "simulated failure" in blocker.args[0]

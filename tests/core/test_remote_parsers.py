@@ -48,9 +48,9 @@ def test_branches_with_upstream_and_deleted_remote():
         + _ref(ref, _B, " ", "", "")
     )
     assert parsers.parse_branches(data) == [
-        BranchInfo("ветка", True, False, "team/release", _A, _B, 4, 12),
-        BranchInfo("old", upstream="team/old", target_sha=_C),
-        BranchInfo("shared", False, False, "team/release", _B, _B, 0, 0),
+        BranchInfo("ветка", True, False, "team/release", _A, _B, 4, 12, upstream_ref=ref),
+        BranchInfo("old", upstream="team/old", target_sha=_C, upstream_ref="refs/remotes/team/old"),
+        BranchInfo("shared", False, False, "team/release", _B, _B, 0, 0, upstream_ref=ref),
         BranchInfo("team/release", is_remote=True, upstream="team/release", target_sha=_B),
     ]
 

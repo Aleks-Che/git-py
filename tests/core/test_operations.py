@@ -7,6 +7,7 @@ maps to a specific domain exception. Real network operations
 """
 from __future__ import annotations
 
+import os
 import shutil
 import time
 from pathlib import Path
@@ -375,59 +376,252 @@ def test_checkout_safe_blocks_on_modified_tracked(
     assert committed_repo.repo.head.shorthand == "main"
 
 
-def test_checkout_rolls_back_worktree_on_failure(
-    committed_repo: RepositoryManager,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A failed ``checkout_head`` restores HEAD AND the worktree.
-
-    Forces the in-process ``checkout_head`` call inside
-    :func:`checkout_branch` to fail by replacing it with a stub.  The
-    real ``r.set_head(refname)`` still runs first, so HEAD would be
-    left pointing at ``branch_b`` with the old worktree content if the
-    rollback were incomplete.  Verifies the worktree file
-    ``hello.txt`` is back to the original ``main`` content and that
-    HEAD is back on ``main``.
-    """
-    assert committed_repo.path is not None
-    create_branch(committed_repo, "branch_b")
-    main_text = (Path(committed_repo.path) / "hello.txt").read_text()
-    main_tip = committed_repo.repo.lookup_reference("refs/heads/main").target
-    # Pretend we are already on a different commit by writing a
-    # different file on branch_b first (committed so the tree differs
-    # from main's tree).  This is what makes ``checkout_head`` need to
-    # touch the worktree at all.
-    checkout_branch(committed_repo, "branch_b")
-    (Path(committed_repo.path) / "hello.txt").write_text("branch_b content\n")
-    commit_changes(committed_repo, "branch_b edit")
-    branch_tip = committed_repo.repo.lookup_reference("refs/heads/branch_b").target
-    # Now go back to main for the actual test.
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("ignored", [False, True])
+@pytest.mark.parametrize(("tracked", "local"), [
+    ("local", "local"), ("local", "local/new"), ("local/new", "local"),
+])
+def test_checkout_keeps_untracked_collision(committed_repo, detached, ignored, tracked, local):
+    root = Path(committed_repo.path)
+    before = committed_repo.head_info()
+    create_branch(committed_repo, "target")
+    checkout_branch(committed_repo, "target")
+    (root / tracked).parent.mkdir(parents=True, exist_ok=True)
+    (root / tracked).write_bytes(b"from target\n")
+    committed_repo.stage_file(tracked)
+    sha = commit_changes(committed_repo, "target", stage_all=False).sha
     checkout_branch(committed_repo, "main")
-    assert (Path(committed_repo.path) / "hello.txt").read_text() == main_text
+    if ignored:
+        (root / ".gitignore").write_bytes(b"local\n")
+    path = root / local
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"local only\n")
+    index = committed_repo.repo.index.write_tree()
+    with pytest.raises(DirtyWorkTreeError, match="local"):
+        if detached:
+            checkout_commit(committed_repo, sha)
+        else:
+            checkout_branch(committed_repo, "target")
+    assert path.read_bytes() == b"local only\n"
+    assert committed_repo.head_info() == before
+    committed_repo.repo.index.read(force=True)
+    assert committed_repo.repo.index.write_tree() == index
 
-    # Break ``checkout_head``: force a GitError on the next call.
-    from src.core import operations as ops
 
-    def _broken_checkout_head(self, strategy=0):  # noqa: ARG001
-        raise ops.pygit2.GitError("simulated checkout failure")
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("edit", [False, True])
+def test_checkout_rolls_back_worktree_on_failure(
+    committed_repo: RepositoryManager, monkeypatch: pytest.MonkeyPatch, detached: bool, edit: bool,
+) -> None:
+    """Fail after writing the target tree. Rollback must preserve a concurrent edit."""
+    repo = committed_repo.repo
+    path = Path(committed_repo.path) / "hello.txt"
+    original = path.read_bytes()
+    target = committed_repo.head_commit.parents[0]
+    create_branch(committed_repo, "branch_b", target)
+    if detached:
+        checkout_commit(committed_repo, committed_repo.head_commit.sha)
+    before = committed_repo.head_info()
+    checkout_tree = pygit2.Repository.checkout_tree
 
-    monkeypatch.setattr(
-        ops.pygit2.Repository,
-        "checkout_head",
-        _broken_checkout_head,
+    def broken_checkout(self, tree, *, strategy):
+        assert not strategy & pygit2.GIT_CHECKOUT_FORCE
+        checkout_tree(self, tree, strategy=strategy)
+        assert committed_repo.head_info() == before
+        assert path.read_bytes() != original
+        if edit:
+            path.write_bytes(b"edited during checkout\n")
+        raise pygit2.GitError("simulated checkout failure")
+
+    monkeypatch.setattr(pygit2.Repository, "checkout_tree", broken_checkout)
+    with pytest.raises(DirtyWorkTreeError, match="simulated checkout failure") as failure:
+        if detached:
+            checkout_commit(committed_repo, target)
+        else:
+            checkout_branch(committed_repo, "branch_b")
+    assert "Cannot safely restore" not in str(failure.value)
+    assert committed_repo.head_info() == before
+    assert path.read_bytes() == (b"edited during checkout\n" if edit else original)
+    assert str(repo.lookup_reference("refs/heads/main").target) == before[0]
+    assert str(repo.lookup_reference("refs/heads/branch_b").target) == target
+    assert repo.index.write_tree() == repo[before[0]].tree_id
+    if not edit:
+        assert not repo.status()
+
+
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("concurrent_edit", [False, True])
+def test_partial_checkout_before_index_write_restores_only_known_files(
+    committed_repo, monkeypatch, detached, concurrent_edit,
+):
+    repo = committed_repo.repo
+    repo.config["diff.autoRefreshIndex"] = False
+    root = Path(repo.workdir)
+    for path in ("a", "removed", "edited", "recreated", "z"):
+        (root / path).write_bytes(b"original\n")
+        committed_repo.stage_file(path)
+    source = commit_changes(committed_repo, "source", stage_all=False).sha
+    create_branch(committed_repo, "topic")
+    checkout_branch(committed_repo, "topic")
+    for path in ("a", "added", "edited", "z"):
+        (root / path).write_bytes(b"target\n")
+        committed_repo.stage_file(path)
+    for path in ("removed", "recreated"):
+        (root / path).unlink()
+        committed_repo.stage_file(path)
+    target = commit_changes(committed_repo, "target", stage_all=False).sha
+    checkout_branch(committed_repo, "main")
+    index = Path(repo.path) / "index"
+    original = index.read_bytes()
+
+    def interrupted(self, tree, *, strategy):
+        assert not strategy & pygit2.GIT_CHECKOUT_FORCE
+        for path in ("a", "added", "edited"):
+            (root / path).write_bytes(b"target\n")
+        for path in ("removed", "recreated"):
+            (root / path).unlink()
+        if concurrent_edit:
+            (root / "edited").write_bytes(b"new local content\n")
+            (root / "recreated").write_bytes(b"new local file\n")
+        raise pygit2.GitError("cannot update z")
+
+    monkeypatch.setattr(pygit2.Repository, "checkout_tree", interrupted)
+    with pytest.raises(DirtyWorkTreeError, match="cannot update z") as failure:
+        if detached:
+            checkout_commit(committed_repo, target)
+        else:
+            checkout_branch(committed_repo, "topic")
+    assert "Cannot safely restore" not in str(failure.value)
+    assert committed_repo.head_info() == (source, "main")
+    assert index.read_bytes() == original
+    for path in ("a", "removed", "z"):
+        assert (root / path).read_bytes() == b"original\n"
+    assert not (root / "added").exists()
+    assert (root / "edited").read_bytes() == (
+        b"new local content\n" if concurrent_edit else b"original\n"
+    )
+    assert (root / "recreated").read_bytes() == (
+        b"new local file\n" if concurrent_edit else b"original\n"
     )
 
-    with pytest.raises(DirtyWorkTreeError, match="branch_b"):
-        checkout_branch(committed_repo, "branch_b")
 
-    # HEAD is back on main.
-    assert committed_repo.repo.head.shorthand == "main"
-    # Worktree matches main again (not the branch_b content that was
-    # in place before the simulated failure).
-    assert (Path(committed_repo.path) / "hello.txt").read_text() == main_text
-    # Both refs survived the failed checkout.
-    assert committed_repo.repo.lookup_reference("refs/heads/main").target == main_tip
-    assert committed_repo.repo.lookup_reference("refs/heads/branch_b").target == branch_tip
+@pytest.mark.parametrize("interactive_history", ["sha1", "sha256"], indirect=True)
+def test_partial_checkout_restores_file_directory_swaps(interactive_history, monkeypatch):
+    from src.core import checkout
+
+    root, git = interactive_history
+    (root / "plain").write_bytes(b"old file\n")
+    (root / "folder").mkdir()
+    (root / "folder/child").write_bytes(b"old child\n")
+    git("add", "plain", "folder")
+    git("commit", "-qm", "source")
+    git("switch", "-qc", "topic")
+
+    def replace_paths():
+        (root / "plain").unlink()
+        (root / "plain").mkdir()
+        (root / "plain/child").write_bytes(b"new child\n")
+        (root / "folder/child").unlink()
+        (root / "folder").rmdir()
+        (root / "folder").write_bytes(b"new file\n")
+
+    replace_paths()
+    git("add", "-A")
+    git("commit", "-qm", "target")
+    git("switch", "-q", "main")
+    manager = RepositoryManager(str(root))
+
+    def interrupted(*args, **kwargs):
+        replace_paths()
+        (root / "unrelated").write_bytes(b"local\n")
+        raise GitError("interrupted checkout")
+
+    monkeypatch.setattr(pygit2.Repository, "checkout_tree", interrupted)
+    monkeypatch.setattr(checkout, "_switch", interrupted)
+    try:
+        with pytest.raises(DirtyWorkTreeError, match="interrupted checkout") as failure:
+            checkout_branch(manager, "topic")
+        assert "Cannot safely restore" not in str(failure.value)
+        assert git("branch", "--show-current") == "main"
+        assert (root / "plain").read_bytes() == b"old file\n"
+        assert (root / "folder/child").read_bytes() == b"old child\n"
+        assert (root / "unrelated").read_bytes() == b"local\n"
+        assert git("status", "--porcelain") == "?? unrelated"
+    finally:
+        manager.close()
+
+
+def test_checkout_posix_collision_distinguishes_backslash_on_any_platform(monkeypatch):
+    import posixpath
+    from types import SimpleNamespace
+
+    from src.core import operations
+
+    monkeypatch.setattr(operations, "os", SimpleNamespace(path=posixpath, sep="/"))
+    collision = operations._untracked_tree_collision
+    assert collision(None, r"dir\file", {"dir/file"}, {"dir"}) is None
+    assert collision(None, r"dir\file", {r"dir\file"}, set()) == r"dir\file"
+
+
+@pytest.mark.skipif(os.sep != "/", reason="Backslash is a separator on Windows")
+@pytest.mark.parametrize("interactive_history", ["sha1", "sha256"], indirect=True)
+def test_checkout_posix_backslash_does_not_alias_directory(interactive_history):
+    root, git = interactive_history
+    git("switch", "-qc", "topic")
+    (root / "dir").mkdir()
+    (root / "dir/file").write_bytes(b"tracked\n")
+    git("add", "dir/file")
+    git("commit", "-qm", "nested file")
+    git("switch", "-q", "main")
+    literal = root / r"dir\file"
+    literal.write_bytes(b"local\n")
+    manager = RepositoryManager(str(root))
+    try:
+        assert checkout_branch(manager, "topic") is None
+        assert literal.read_bytes() == b"local\n"
+        assert (root / "dir/file").read_bytes() == b"tracked\n"
+    finally:
+        manager.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows delete sharing")
+@pytest.mark.parametrize("detached", [False, True])
+def test_checkout_locked_file_keeps_head_and_index(committed_repo, detached):
+    """Use a real Windows handle that denies deletion of a tracked file."""
+    import ctypes
+
+    path = Path(committed_repo.path) / "hello.txt"
+    earlier = path.with_name("a.txt")
+    earlier.write_bytes(b"must survive a lock on the next file\n")
+    committed_repo.stage_file(earlier.name)
+    target = committed_repo.head_commit.parents[0]
+    commit_changes(committed_repo, "additional file", stage_all=False)
+    before = committed_repo.head_info()
+    original = path.read_bytes()
+    index = committed_repo.repo.index.write_tree()
+    create_branch(committed_repo, "branch_b", target)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel.CreateFileW(str(path), 0x80000000, 1, None, 3, 0, None)
+    assert handle != ctypes.c_void_p(-1).value, ctypes.get_last_error()
+    try:
+        with pytest.raises(DirtyWorkTreeError):
+            if detached:
+                checkout_commit(committed_repo, target)
+            else:
+                checkout_branch(committed_repo, "branch_b")
+    finally:
+        kernel.CloseHandle(handle)
+    assert committed_repo.head_info() == before
+    committed_repo.repo.index.read(force=True)
+    assert committed_repo.repo.index.write_tree() == index
+    assert path.read_bytes() == original
+    assert earlier.read_bytes() == b"must survive a lock on the next file\n"
 
 
 def test_dirty_paths_excludes_untracked_and_ignored(
@@ -1950,3 +2144,23 @@ def test_squash_commits_root_rejected(
 def test_squash_commits_single_rejected(committed_repo: RepositoryManager) -> None:
     with pytest.raises(GitError, match="at least two"):
         squash_commits(committed_repo, [committed_repo.head_commit.sha], "nope")
+
+
+def test_unstage_uses_literal_path(committed_repo, linked_worktree):
+    from src.core.operations import unstage_changes
+
+    manager = linked_worktree
+    root = Path(manager.path)
+    names = ("file[1].txt", "file1.txt", "-путь с пробелами.txt")
+    for path in names:
+        (root / path).write_bytes(b"partial version\n")
+        manager.stage_file(path)
+    (root / names[1]).write_bytes(b"later edit\n")
+    unstage_changes(manager, names[0])
+    index = manager.repo.index
+    assert {e.path for e in index} == {"hello.txt", *names[1:]}
+    assert manager.repo[index[names[1]].id].data == b"partial version\n"
+    unstage_changes(manager, names[2])
+    assert {e.path for e in manager.repo.index} == {"hello.txt", names[1]}
+    assert (root / names[1]).read_bytes() == b"later edit\n"
+    assert {e.path for e in committed_repo.repo.index} == {"hello.txt"}

@@ -6,6 +6,8 @@ from src.core import operations as ops
 from src.core.exceptions import DirtyWorkTreeError, GitError
 from src.core.repository import RepositoryManager
 from src.viewmodels.commands import (
+    CheckoutCommand,
+    CheckoutCommitCommand,
     CommandProcessor,
     DropCommitCommand,
     EditCommitMessageCommand,
@@ -45,6 +47,79 @@ def commit(m, p, changes, message="commit"):
         m.repo.index.write_tree(),
         [] if m.repo.head_is_unborn else [m.repo.head.target],
     )
+
+
+@pytest.mark.parametrize("detached", [False, True])
+@pytest.mark.parametrize("staged", [False, True])
+def test_undo_checkout_keeps_new_modification(repo, detached, staged):
+    manager, root = repo
+    original = str(commit(manager, root, {"file": b"base\n"}))
+    ops.create_branch(manager, "target")
+    ops.checkout_branch(manager, "target")
+    sha = str(commit(manager, root, {"file": b"target\n"}))
+    ops.checkout_branch(manager, "main")
+    proc = CommandProcessor()
+    cmd = CheckoutCommitCommand(manager, sha) if detached else CheckoutCommand(manager, "target")
+    proc.execute(cmd)
+    path = root / "file"
+    path.write_bytes(b"edited later\n")
+    if staged:
+        manager.stage_file("file")
+    index = manager.repo.index.write_tree()
+    assert not proc.undo() and proc.can_undo
+    assert path.read_bytes() == b"edited later\n"
+    assert manager.repo.index.write_tree() == index
+    assert manager.head_info() == (sha, "HEAD" if detached else "target")
+    path.write_bytes(b"target\n")
+    manager.stage_file("file")
+    assert proc.undo()
+    path.write_bytes(b"edited before redo\n")
+    assert not proc.redo() and proc.can_redo
+    assert manager.head_info() == (original, "main")
+    assert path.read_bytes() == b"edited before redo\n"
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_checkout_returns_to_detached_head_and_rejects_same_sha_branch(repo, detached):
+    manager, root = repo
+    start = str(commit(manager, root, {"file": b"base\n"}))
+    target = str(commit(manager, root, {"file": b"target\n"}))
+    ops.checkout_commit(manager, start)
+    proc = CommandProcessor()
+    cmd = CheckoutCommitCommand(manager, target) if detached else CheckoutCommand(manager, "main")
+    proc.execute(cmd)
+    ops.create_branch(manager, "elsewhere")
+    ops.checkout_branch(manager, "elsewhere")
+    assert not proc.undo() and proc.can_undo
+    assert manager.head_info() == (target, "elsewhere")
+    if detached:
+        ops.checkout_commit(manager, target)
+    else:
+        ops.checkout_branch(manager, "main")
+    assert proc.undo()
+    assert manager.head_info() == (start, "HEAD")
+    assert proc.redo()
+    assert manager.head_info() == (target, "HEAD" if detached else "main")
+
+
+@pytest.mark.parametrize("undo", [False, True])
+def test_checkout_history_rejects_changed_destination(repo, undo):
+    manager, root = repo
+    base = commit(manager, root, {"file": b"base\n"})
+    tip = commit(manager, root, {"file": b"target\n"})
+    ops.create_branch(manager, "target", str(base))
+    proc = CommandProcessor()
+    proc.execute(CheckoutCommand(manager, "target"))
+    if not undo:
+        assert proc.undo()
+    branch = manager.repo.lookup_branch("main" if undo else "target")
+    branch.set_target(base if undo else tip)
+    before = manager.head_info()
+    contents = (root / "file").read_bytes()
+    assert not (proc.undo() if undo else proc.redo())
+    assert proc.can_undo if undo else proc.can_redo
+    assert manager.head_info() == before
+    assert (root / "file").read_bytes() == contents
 
 
 def conflict(repo):
@@ -113,22 +188,17 @@ def test_fixed_merge_target_stays_correct(repo):
     assert m.repo[m.repo.lookup_branch("main").target].parent_ids == [main, feature]
 
 
-def test_fixed_async_merge_context(repo):
-    from PySide6.QtTest import QTest
-
+def test_fixed_async_merge_context(repo, qtbot):
     m, p = repo
     old_vm, main, feature = conflict(repo)
     vm = MainViewModel(async_enabled=True, merge_async_threshold=0)
     vm.set_repository(m)
     vm.merge_branch("feature")
-    for _ in range(1000):
-        if not vm.is_busy():
-            break
-        QTest.qWait(10)
-    assert not vm.is_busy()
+    qtbot.waitUntil(lambda: not vm.is_busy())
     state = vm.conflict_state()
     assert state["source_oid"] == str(feature)
     vm.resolve_conflict("f.txt", "resolved\n")
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert not ops.is_merge_in_progress(m)
     assert m.repo[m.repo.head.target].parent_ids == [main, feature]
 

@@ -163,7 +163,7 @@ def test_failed_git_leaves_index_and_releases_lock(
             raise failure
         return failure
 
-    monkeypatch.setattr("src.core.index_repair.subprocess.run", fail)
+    monkeypatch.setattr("src.core.index_batch.subprocess.run", fail)
     with pytest.raises(GitError):
         repair_file_status(committed_repo, paths)
     assert index_path.read_bytes() == before

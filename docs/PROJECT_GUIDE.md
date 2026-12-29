@@ -49,9 +49,9 @@
 - Git CLI необходим для чтения статуса, rebase, SSH clone/fetch/push и вспомогательных операций.
   Обёртки находятся в `core/operations.py`. GitPython сейчас не используется
   и не входит в зависимости.
-- [CI](../.github/workflows/ci.yml) работает на Ubuntu с Python 3.10/3.11/3.12,
-  устанавливает `libgit2-dev`, запускает Ruff и pytest с offscreen Qt.
-  Это не матрица проверки всех настольных ОС.
+- [CI](../.github/workflows/ci.yml) запускает Ruff и pytest с Qt offscreen.
+  Ubuntu с Python 3.10/3.11/3.12 выполняет полный набор, Windows с Python 3.12
+  выполняет выбранные проверки Git и жизненного цикла Qt. Реальный SSH исключён.
 
 ## Как проходит команда
 
@@ -73,9 +73,9 @@
 
 | Сценарий | Где искать |
 | --- | --- |
-| Открытие и обновление репозитория | `MainViewModel.open_repository`, `set_repository`, `load_repository_data`, `refresh_state` |
+| Открытие и обновление репозитория | `MainViewModel.open_repository`, `set_repository`, `SessionRefresh.load_repository_data`, `SnapshotRequest.read` |
 | Статус и коммит | `CommitPanelViewModel` → `MainViewModel.commit_changes` → `CommitCommand` |
-| Граф | `RepositoryManager.get_all_history` → `GraphViewModel` → `graph_v2.build_graph` → `graph_to_dicts` → `GraphTableWidget` |
+| Граф | `RepositoryManager.get_history_window` → `GraphViewModel` → `graph_v2.build_graph` → `graph_to_dicts` → `GraphTableWidget` |
 | Выбор коммита и diff | `selection_changed`, `request_commit_detail`, `request_commit_file_diff` → `RightPanel` / `DiffViewWidget` |
 | Ветки и tracking | `RepositoryManager.branches` → `BranchPanelViewModel` → `LeftPanel`; операции — в `MainViewModel` |
 | Конфликт | `MergeConflictError` или `read_conflict_state` → `conflict_state_changed` → `ConflictPanel` / `ConflictEditorWidget` |
@@ -89,8 +89,9 @@
   действия называются глаголами; ошибки передаются через `error_occurred(str)`.
 - Виджеты отображают состояние и передают действия. Новые изменяющие Git-операции
   оформляйте как `GitCommand` с регистрацией в `CommandProcessor`.
-  Существующие исключения описаны [в правилах](architecture/DEVELOPMENT_RULES.md); не расширяйте их
-  автоматически на новые действия.
+  Поведение команд без Undo описано [в правилах](architecture/DEVELOPMENT_RULES.md).
+  Для фоновой записи см. [SessionExecutor](../src/viewmodels/command_execution.py)
+  и [ADR-0002](architecture/decisions/0002-session-commands.md).
 - У команды должны быть определены результат и границы отмены.
   `PushCommand`, `PublishBranchCommand` и `FetchCommand` имеют `is_noop=True` для истории Undo,
   выполняют Git-операцию, но не дают пользователю фиктивный откат.

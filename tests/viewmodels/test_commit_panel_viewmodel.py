@@ -700,3 +700,22 @@ def test_unstage_all_refreshes_open_partial_diff_to_unstaged_side(
         for text in ("+one", "+two", "+three", "+four")
     )
 
+
+def test_unstage_after_external_add(qtbot, committed_repo):
+    import subprocess
+
+    vm = MainViewModel()
+    vm.set_repository(committed_repo)
+    committed_repo.repo.index.read(force=True)
+    root = Path(committed_repo.path)
+    (root / "fresh").write_bytes(b"added externally\n")
+    subprocess.run(["git", "add", "fresh"], cwd=root, check=True)
+    panel = vm.commit_panel_view_model()
+    panel.refresh_status()
+    assert panel.staged_files() == ["fresh"]
+    vm.unstage_file("fresh")
+    assert panel.staged_files() == []
+    assert panel.unstaged_paths() == ["fresh"]
+    assert subprocess.check_output(["git", "diff", "--cached", "--name-only"], cwd=root) == b""
+    vm.dispose_session()
+

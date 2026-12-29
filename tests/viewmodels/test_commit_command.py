@@ -2,10 +2,8 @@
 
 The command is the bridge between the UI (which stages files via
 :class:`CommitPanelViewModel` and types a message) and the on-disk
-repository (which the command creates the commit on). Its undo is a
-``git reset --soft HEAD~1`` so the index/worktree keep the staged
-changes — the user can simply re-type a message and click Commit
-again.
+repository. History moves only the original ref after checking the
+recorded branch and commit, preserving the index and worktree.
 """
 from __future__ import annotations
 
@@ -15,6 +13,7 @@ from pathlib import Path
 import pygit2
 import pytest
 from PySide6.QtWidgets import QApplication
+from src.core import commit_execution
 from src.core.repository import RepositoryManager
 from src.viewmodels.commands import CommandProcessor, CommitCommand
 from src.viewmodels.main_viewmodel import MainViewModel
@@ -99,11 +98,118 @@ def test_undo_redo_round_trip(committed_repo: RepositoryManager) -> None:
     head_before = str(committed_repo.repo.head.target)
 
     proc.execute(CommitCommand(committed_repo, "round-trip"))
+    created = str(committed_repo.repo.head.target)
     proc.undo()
     assert str(committed_repo.repo.head.target) == head_before
     proc.redo()
-    assert str(committed_repo.repo.head.target) != head_before
+    assert str(committed_repo.repo.head.target) == created
     assert committed_repo.repo[committed_repo.repo.head.target].message.strip() == "round-trip"
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_undo_commit_checks_ref_even_at_same_sha(interactive_history, detached):
+    root, git = interactive_history
+    if detached:
+        git("switch", "--detach")
+    manager = RepositoryManager(str(root))
+    try:
+        (root / "one").write_bytes(b"committed\n")
+        manager.stage_file("one")
+        proc = CommandProcessor()
+        errors = []
+        proc.error_occurred.connect(errors.append)
+        proc.execute(CommitCommand(manager, "local commit"))
+        tip = git("rev-parse", "HEAD")
+        main = git("rev-parse", "main")
+        git("switch", "-qc", "elsewhere")
+        assert not proc.undo() and proc.can_undo
+        assert errors and "branch" in errors[-1]
+        assert git("rev-parse", "elsewhere") == tip
+        assert git("rev-parse", "main") == main
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("interactive_history", ["sha1", "sha256"], indirect=True)
+@pytest.mark.parametrize("undo", [True, False])
+def test_switch_after_initial_head_check_aborts_commit_history(
+    interactive_history, monkeypatch, undo,
+):
+    root, git = interactive_history
+    manager = RepositoryManager(str(root))
+    try:
+        processor = CommandProcessor()
+        command = CommitCommand(manager, "recorded")
+        processor.execute(command)
+        if not undo:
+            assert processor.undo()
+        current = git("rev-parse", "HEAD")
+        run = commit_execution._run
+        switched = False
+
+        def switch_after_check(storage, *args, **kwargs):
+            nonlocal switched
+            result = run(storage, *args, **kwargs)
+            if not switched and args == ("ls-files", "--unmerged", "-z"):
+                git("switch", "-qc", "elsewhere")
+                switched = True
+            return result
+
+        monkeypatch.setattr(commit_execution, "_run", switch_after_check)
+        replay = processor.undo if undo else processor.redo
+        assert not replay() and switched
+        assert git("branch", "--show-current") == "elsewhere"
+        assert git("rev-parse", "main") == git("rev-parse", "elsewhere") == current
+        assert (processor.peek_undo_command() if undo else processor.peek_redo_command()) is command
+        git("switch", "-q", "main")
+        assert replay()
+        expected = command.result.previous_sha if undo else command.result.sha
+        assert git("rev-parse", "HEAD") == expected
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("detached", [True, False])
+def test_commit_history_rechecks_identity_under_git_locks(committed_repo, monkeypatch, detached):
+    repo = committed_repo.repo
+    if detached:
+        repo.set_head(repo.head.target)
+    command = CommitCommand(committed_repo, "recorded")
+    command.execute()
+    admin = Path(repo.path)
+    read = commit_execution._head
+    locks = []
+
+    def observe(storage):
+        locks.append(((admin / "HEAD.lock").exists(), (admin / "refs/heads/main.lock").exists()))
+        return read(storage)
+
+    monkeypatch.setattr(commit_execution, "_head", observe)
+    command.undo()
+    assert locks[-1] == (True, not detached)
+    assert repo.head_is_detached is detached
+    assert str(repo.head.target) == command.result.previous_sha
+    assert not (admin / "HEAD.lock").exists()
+
+
+def test_commit_history_rejects_external_commit_on_same_branch(committed_repo):
+    proc = CommandProcessor()
+    proc.execute(CommitCommand(committed_repo, "mine"))
+    CommitCommand(committed_repo, "somebody else").execute()
+    current = committed_repo.head_info()
+    assert not proc.undo() and proc.can_undo
+    assert committed_repo.head_info() == current
+
+
+def test_initial_commit_has_no_undo(tmp_git_repo):
+    manager = RepositoryManager(str(tmp_git_repo))
+    try:
+        proc = CommandProcessor()
+        proc.execute(CommitCommand(manager, "initial"))
+        assert manager.head_commit.parents == []
+        assert not proc.can_undo and not proc.can_redo
+    finally:
+        manager.close()
 
 
 def test_processor_state_after_commit(committed_repo: RepositoryManager) -> None:

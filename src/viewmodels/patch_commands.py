@@ -14,6 +14,8 @@ if TYPE_CHECKING:
 
 
 class _PatchCommand(GitCommand):
+    background = True
+
     def __init__(self, repo: RepositoryManager, data: bytes):
         self._repo = repo
         self._path = repo.path

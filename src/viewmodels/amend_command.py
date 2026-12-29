@@ -12,6 +12,8 @@ from src.viewmodels.git_command import GitCommand
 
 class AmendCommitCommand(GitCommand):
     """Create the replacement once, then only move the reviewed ref on Undo/Redo."""
+    background = True
+
 
     def __init__(
         self, repo: RepositoryManager, message: str, preview: AmendPreview,

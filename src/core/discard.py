@@ -1,4 +1,4 @@
-"""Reversible discard of a selection, including partially staged and deleted files."""
+"""Guarded index and worktree snapshots for discard and local stash operations."""
 from __future__ import annotations
 
 import hashlib
@@ -6,7 +6,9 @@ import os
 import shutil
 import stat
 import subprocess
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -31,11 +33,11 @@ class DiscardScope:
 class _File:
     path: str
     index: pygit2.IndexEntry | None
-    head: pygit2.IndexEntry | None
+    after_index: pygit2.IndexEntry | None
     mode: int | None
     data: bytes | None  # absence is different from an empty file
 
-    @property
+    @cached_property
     def before(self) -> _Version | None:
         if self.mode is None:
             return None
@@ -44,13 +46,39 @@ class _File:
 
 @dataclass(frozen=True)
 class DiscardSnapshot:
+    """Reversible file selection. Native Git merges use apply() only for Undo."""
+
     identity: tuple[str, str, str]
     files: tuple[_File, ...]
     after: dict[str, _Version | None]
 
-    def apply(self, repo: RepositoryManager, *, undo: bool) -> None:
+    @property
+    def changed(self) -> bool:
+        return any(
+            file.index != file.after_index or file.before != self.after[file.path]
+            for file in self.files
+        )
+
+    def apply(self, repo: RepositoryManager | pygit2.Repository, *, undo: bool) -> None:
         with unwrap(repo) as r:
             _apply(r, (), 0, self, undo=undo)
+
+    def verify(self, repo: pygit2.Repository, *, undo: bool) -> None:
+        """Validate all paths before a dependent stash operation can mutate the reflog."""
+        if self.identity != _identity(repo):
+            raise GitError("Repository, branch or HEAD changed.")
+        root = Path(repo.workdir).resolve()
+        index = repo.index
+        index.read(force=True)
+        if index.conflicts is not None:
+            raise GitError("Resolve conflicts before restoring files.")
+        for file in self.files:
+            current = index[file.path] if file.path in index else None
+            if current != (file.after_index if undo else file.index):
+                raise GitError(f"Index changed for {file.path!r}. Changes have been kept.")
+            version = _version(_target(root, file.path))
+            if version != (self.after[file.path] if undo else file.before):
+                raise GitError(f"File changed on disk: {file.path!r}. Changes have been kept.")
 
 
 def _identity(repo: pygit2.Repository) -> tuple[str, str, str]:
@@ -92,6 +120,56 @@ def _version(path: Path) -> _Version | None:
         for chunk in iter(lambda: stream.read(65536), b""):
             digest.update(chunk)
     return mode, digest.digest()
+
+
+def _capture_selection(
+    repo: pygit2.Repository, index: pygit2.Index,
+    entries: dict[str, pygit2.IndexEntry | None], *, require_clean: bool,
+) -> tuple[_File, ...]:
+    root = Path(repo.workdir).resolve()
+    status = read_status(repo) if require_clean else {}
+    files = []
+    for path, desired in entries.items():
+        target = _target(root, path)
+        original = index[path] if path in index else None
+        if any(e and e.mode not in (0o100644, 0o100755) for e in (original, desired)):
+            raise GitError(f"Only regular files can be restored: {path!r}.")
+        mode = _mode(target)
+        if require_clean and (status.get(path) or (original is None and mode is not None)):
+            raise GitError(f"Local changes to {path!r} block restoring the selection.")
+        data = target.read_bytes() if mode is not None else None
+        files.append(_File(path, original, desired, mode, data))
+    return tuple(files)
+
+
+def capture_file_change(
+    repo: pygit2.Repository, paths: tuple[str, ...], mutate: Callable[[], None],
+) -> DiscardSnapshot:
+    """Track a Git mutation whose resulting entries cannot be known until it merges."""
+    identity = _identity(repo)
+    index = repo.index
+    index.read(force=True)
+    if index.conflicts is not None:
+        raise GitError("Resolve conflicts before applying changes.")
+    files = _capture_selection(repo, index, dict.fromkeys(paths), require_clean=False)
+    _check_index_flags(repo, files, undo=False)
+    mutate()
+    if _identity(repo) != identity:
+        raise GitError("HEAD changed while applying changes. Check the working tree.")
+    index.read(force=True)
+    files = tuple(replace(f, after_index=index[f.path] if f.path in index else None) for f in files)
+    root = Path(repo.workdir).resolve()
+    after = {p: _version(_target(root, p)) for p in paths}
+    return DiscardSnapshot(identity, files, after)
+
+
+def checkout_selection(
+    repo: pygit2.Repository, entries: dict[str, pygit2.IndexEntry | None],
+) -> DiscardSnapshot:
+    """Stage selected blobs and check them out using the guarded discard transaction."""
+    if not entries:
+        raise GitError("No files selected.")
+    return _apply(repo, (), 0, selection=entries)
 
 
 def _capture(
@@ -167,7 +245,7 @@ def _check_index_flags(
 ) -> None:
     """pygit2.IndexEntry carries a blob and mode, but no special index flags."""
     entries = {
-        f.path: f.head if undo else f.index for f in files if f.index != f.head
+        f.path: f.after_index if undo else f.index for f in files if f.index != f.after_index
     }
     if not any(entries.values()):
         return
@@ -179,7 +257,7 @@ def _check_index_flags(
     # distinguish them with --ita-invisible-in-index, even after a later edit.
     empty = pygit2.hash(b"")
     candidates = {
-        f.path for f in files if f.head is None and f.path in entries
+        f.path for f in files if f.after_index is None and f.path in entries
         and entries[f.path] is not None and entries[f.path].id == empty
     }
     if candidates:
@@ -201,9 +279,9 @@ def _prepare(
     expected_count = len(index)
     for file in files:
         current = index[file.path] if file.path in index else None
-        if current != (file.head if undo else file.index):
+        if current != (file.after_index if undo else file.index):
             raise GitError(f"Index changed for {file.path!r}. Refresh and try again.")
-        desired = file.index if undo else file.head
+        desired = file.index if undo else file.after_index
         if desired != current:
             if desired is None:
                 index.remove(file.path)
@@ -222,7 +300,7 @@ def _prepare(
     # Adding a file can implicitly evict a directory (or an ancestor) from the index.
     if len(index) != expected_count:
         raise GitError("Another index entry blocks the selected path.")
-    if any(f.index != f.head for f in files):
+    if any(f.index != f.after_index for f in files):
         index.write()
     if checkout:
         _checkout(repo, index_path, output, checkout)
@@ -273,6 +351,7 @@ def _apply(
     repo: pygit2.Repository, paths: tuple[str, ...], limit: int,
     snapshot: DiscardSnapshot | None = None, *, undo: bool = False,
     expected_head: str | None = None, scope: DiscardScope | None = None,
+    selection: dict[str, pygit2.IndexEntry | None] | None = None,
 ) -> DiscardSnapshot | None:
     lock = Path(repo.path) / "index.lock"
     live = lock.with_name("index")
@@ -297,7 +376,10 @@ def _apply(
                 raise GitError("Resolve conflicts before discarding files.")
             if snapshot is None:
                 repo.index.read(force=True)
-                files = _capture(repo, index, paths, limit, scope)
+                files = (
+                    _capture_selection(repo, index, selection, require_clean=True)
+                    if selection is not None else _capture(repo, index, paths, limit, scope)
+                )
                 if not files:
                     return None
             else:
@@ -307,8 +389,8 @@ def _apply(
                 snapshot = DiscardSnapshot(identity, files, desired)
             expected = snapshot.after if undo else {f.path: f.before for f in files}
             if desired != ({f.path: f.before for f in files} if undo else snapshot.after):
-                raise GitError("Checkout result changed since discard.")
-            write_index = any(f.index != f.head for f in files)
+                raise GitError("Checkout result changed since the previous operation.")
+            write_index = any(f.index != f.after_index for f in files)
             if write_index:
                 shutil.copyfile(candidate, lock)
             # Keep rollback copies only while publishing. History stores the bounded

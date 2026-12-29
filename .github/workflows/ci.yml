@@ -7,12 +7,19 @@ on:
 
 jobs:
   test:
-    name: lint + test (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: lint + test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.11", "3.12"]
+        include:
+          - os: windows-latest
+            python-version: "3.12"
 
     steps:
       - uses: actions/checkout@v4
@@ -24,6 +31,7 @@ jobs:
           cache: pip
 
       - name: Install libgit2 (pygit2 native dep)
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libgit2-dev
@@ -31,12 +39,67 @@ jobs:
       - name: Install package
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          python -m pip install -e ".[dev]"
 
       - name: Lint (ruff)
-        run: ruff check src/ tests/
+        run: python -m ruff check src/ tests/
 
-      - name: Test (pytest, offscreen Qt)
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: pytest -v --tb=short
+      - name: Ubuntu regression suite
+        if: runner.os == 'Linux'
+        run: python -m pytest -v --tb=short -m "not ssh_live" --junitxml=results.xml
+
+      - name: Windows regression suite
+        if: runner.os == 'Windows'
+        run: >-
+          python -m pytest -v --tb=short -m "not ssh_live" --junitxml=results.xml
+          tests/core/test_file_deletion.py
+          tests/core/test_index_batch.py
+          tests/core/test_operations.py
+          tests/core/test_stash_failures.py
+          tests/core/test_sha256_repository.py
+          tests/core/test_remote_transport.py
+          tests/core/test_remote_sequences.py
+          tests/viewmodels/test_branch_commands.py
+          tests/viewmodels/test_branch_worktree_checkout.py
+          tests/viewmodels/test_command_execution.py
+          tests/viewmodels/test_commit_command.py
+          tests/viewmodels/test_commit_detail_async.py
+          tests/viewmodels/test_commit_hooks.py
+          tests/viewmodels/test_commit_panel_viewmodel.py
+          tests/viewmodels/test_main_viewmodel_merge.py
+          tests/viewmodels/test_main_viewmodel_remotes.py
+          tests/viewmodels/test_r3_2.py
+          tests/viewmodels/test_reflog.py
+          tests/viewmodels/test_review_followup.py
+          tests/viewmodels/test_safe_branch_deletion.py
+          tests/viewmodels/test_sha256_commands.py
+          tests/viewmodels/test_stash_commands.py
+          tests/viewmodels/test_status_performance.py
+          tests/ui/test_ai_workflow.py
+          tests/ui/test_branch_worktree_checkout.py
+          tests/ui/test_commit_panel.py
+          tests/ui/test_conflict_workflow.py
+          tests/ui/test_qt_lifecycle_r2_6.py
+          tests/ui/test_pull_workflow.py
+          tests/ui/test_repo_sessions.py
+          tests/ui/test_repo_tab_close.py
+          tests/ui/test_repository_actions.py
+          tests/ui/test_safe_branch_deletion.py
+          tests/ui/test_stop_tracking.py
+
+      - name: Annotate failing tests
+        if: failure()
+        shell: python
+        run: |
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          if Path("results.xml").exists():
+              for case in ElementTree.parse("results.xml").iter("testcase"):
+                  for error in case:
+                      if error.tag not in ("failure", "error"):
+                          continue
+                      module = case.get("classname", "").replace(".", "/") + ".py"
+                      detail = f"{case.get('name')}: {error.get('message', '')[:750]}"
+                      line = " ".join(detail.splitlines()).replace("%", "%25")
+                      print(f"::error file={module}::{line}")

@@ -184,10 +184,5 @@ def test_redo_of_local_command_stays_sync(
 
 def test_async_redo_candidates_cover_network_commands() -> None:
     _ensure_app()
-    assert MainViewModel._is_async_redo_candidate(
-        PullCommand(RepositoryManager(), "origin"),
-    )
-    assert MainViewModel._is_async_redo_candidate(
-        FetchCommand(RepositoryManager(), "origin"),
-    )
-    assert not MainViewModel._is_async_redo_candidate(object())
+    assert PullCommand(RepositoryManager(), "origin").background
+    assert FetchCommand(RepositoryManager(), "origin").background

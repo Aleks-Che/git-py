@@ -1007,3 +1007,63 @@ def test_leaving_the_view_cancels_the_timer(
     assert not view._tooltip_timer.isActive()
     assert not view._tooltip_index.isValid()
 
+
+def test_delete_file_refuses_directory(qtbot, committed_repo, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    root = Path(committed_repo.path)
+    path = root / "hello.txt"
+    path.rename(root / "old")
+    path.mkdir()
+    new = path / "new.txt"
+    new.write_bytes(b"precious")
+    vm = MainViewModel()
+    vm.set_repository(committed_repo)
+    panel = CommitPanel(vm)
+    qtbot.addWidget(panel)
+    errors = []
+    vm.error_occurred.connect(errors.append)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    menu = panel._unstaged_list._build_context_menu(["hello.txt"])
+    next(a for a in menu.actions() if a.text() == "Delete File").trigger()
+    assert errors and new.read_bytes() == b"precious"
+    assert not vm.command_processor().can_undo
+
+
+def test_delete_group_review_and_confirmation(qtbot, committed_repo, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    root = Path(committed_repo.path)
+    index = Path(committed_repo.repo.path) / "index"
+    before = index.read_bytes()
+    first = root / "hello.txt"
+    second = root / "extra"
+    first.write_bytes(b"a")
+    second.write_bytes(b"b")
+    vm = MainViewModel()
+    vm.set_repository(committed_repo)
+    panel = CommitPanel(vm)
+    qtbot.addWidget(panel)
+    errors = []
+    vm.error_occurred.connect(errors.append)
+    responses = iter(("cancel", "edit", "accept"))
+
+    def confirm(parent, title, text, buttons, default):
+        assert default == QMessageBox.StandardButton.No
+        assert all(path.name in text for path in (first, second))
+        response = next(responses)
+        if response == "edit":
+            second.write_bytes(b"later edit")
+        return (QMessageBox.StandardButton.No if response == "cancel"
+                else QMessageBox.StandardButton.Yes)
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    for i in range(3):
+        panel._on_unstaged_batch_context_action("delete", ["hello.txt", "extra"])
+        if i < 2:
+            assert first.read_bytes() == b"a" and second.exists()
+        if i == 1:
+            assert errors and second.read_bytes() == b"later edit"
+    assert not first.exists() and not second.exists()
+    assert index.read_bytes() == before and not vm.command_processor().can_undo
+

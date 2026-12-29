@@ -2,6 +2,21 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from src.core.remote.repository import RemoteRepositoryManager
+    from src.core.repository import RepositoryManager
+
+
+# A command may be on the history stack while its undo runs. Its GUI binding
+# must never point to a worker's libgit2 handle, even temporarily.
+_binding: ContextVar[
+    tuple[GitCommand, RepositoryManager | RemoteRepositoryManager] | None
+] = ContextVar("git_binding", default=None)
 
 
 class GitCommand(ABC):
@@ -23,6 +38,27 @@ class GitCommand(ABC):
     # ``execute`` when the outcome is known (for example, an up-to-date
     # merge).
     is_noop = False
+    preserve_redo = False
+    background = False
+
+    @property
+    def _repo(self) -> RepositoryManager | RemoteRepositoryManager:
+        binding = _binding.get()
+        if binding is not None and binding[0] is self:
+            return binding[1]
+        return self._bound_repo
+
+    @_repo.setter
+    def _repo(self, repo: RepositoryManager | RemoteRepositoryManager) -> None:
+        self._bound_repo = repo
+
+    @contextmanager
+    def using_repository(self, repo: RepositoryManager | RemoteRepositoryManager) -> Iterator[None]:
+        token = _binding.set((self, repo))
+        try:
+            yield
+        finally:
+            _binding.reset(token)
 
     @property
     def is_remote(self) -> bool:

@@ -37,6 +37,8 @@ _CHECKOUTS = weakref.WeakValueDictionary()
 
 
 class WorktreeCommand(GitCommand):
+    background = True
+
     _action: str
 
     def __init__(self, repo: RepositoryManager, path: str) -> None:

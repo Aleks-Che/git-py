@@ -15,7 +15,14 @@ git-py/
 │   ├── core/
 │   │   ├── repository.py           # RepositoryManager: репозиторий и чтение состояния
 │   │   ├── sha256_repository.py     # системный Git для репозиториев SHA-256
-│   │   ├── operations.py           # Git-операции, CLI, staging, конфликты
+│   │   ├── operations.py           # публичные обёртки Git и операции над историей
+│   │   ├── git_config.py           # адрес из конфигурации Git
+│   │   ├── head_state.py           # полный ref, OID, тип HEAD, проверка незавершённых операций
+│   │   ├── checkout.py             # проверка обеих вершин и обновление рабочего дерева
+│   │   ├── file_deletion.py        # проверка типа и версии, удаление группы с откатом
+│   │   ├── index_batch.py          # буквальные пути, временный индекс, публикация под блокировкой
+│   │   ├── merge_context.py        # рабочая копия, цель и родители активного слияния
+│   │   ├── stash_changes.py        # сверка и восстановление содержимого и записей stash
 │   │   ├── models.py               # CommitInfo, BranchInfo, FileChange и другие данные
 │   │   ├── exceptions.py           # GitError и специализированные ошибки
 │   │   ├── diff_parser.py          # разбор diff на файлы, блоки и строки
@@ -50,7 +57,7 @@ git-py/
 │   │   ├── diff_alignment.py       # пары строк патча и диапазоны изменённых символов
 │   │   ├── partial_patch.py        # сверка патча, выбранные строки и атомарная запись
 │   │   ├── amend.py                # предпросмотр, новый коммит и перемещение ссылки
-│   │   ├── commit_execution.py     # Git commit с хуками, проверка результата и Undo
+│   │   ├── commit_execution.py     # результат коммита с хуками и без них, Undo и Redo
 │   │   ├── commit_process.py       # stdin, вывод, таймаут и отмена дерева процессов
 │   │   ├── image_diff.py           # байты двух версий изображения, пути и лимиты
 │   │   ├── history_query.py        # фильтры, закреплённые вершины и страницы поиска
@@ -66,7 +73,18 @@ git-py/
 │   │   ├── index_repair.py         # исправление ложного статуса без изменения staging
 │   │   └── graph_v2.py             # раскладка графа по ячейкам, линии и цвета
 │   ├── viewmodels/
-│   │   ├── main_viewmodel.py       # Git, панели, конфликты и фоновые задачи
+│   │   ├── main_viewmodel.py       # состояние сессии, сигналы и координация панелей
+│   │   ├── session_refresh.py      # снимок панелей, мониторинг и продолжения
+│   │   ├── session_conflicts.py    # редакторы, Resolve, Continue, Abort
+│   │   ├── session_branches.py     # ветки, переключение, слияние, rebase
+│   │   ├── session_sync.py         # Fetch, Pull, Push, публикация и клонирование
+│   │   ├── command_execution.py    # CommandRequest, CommandResult, SessionExecutor
+│   │   ├── mutation_guard.py       # проверка доступности записи
+│   │   ├── file_commands.py        # удаление файлов и изменение индекса
+│   │   ├── merge_commands.py       # завершение и прерывание конкретного merge
+│   │   ├── stash_commands.py       # Apply, Pop, Drop и выбор отдельных файлов
+│   │   ├── local_clone_command.py  # независимый локальный клон
+│   │   ├── clone_viewmodel.py      # фоновое чтение комментария SSH-ключа
 │   │   ├── git_command.py          # базовый GitCommand
 │   │   ├── remote_clone_command.py # проверка Git и клонирование на SSH-сервере
 │   │   ├── remote_repository_viewmodel.py # фоновые запросы одной SSH-вкладки
@@ -112,6 +130,7 @@ git-py/
 │   │   │   ├── git_toolbar.py      # команды по центру окна, счётчики Pull/Push, поиск справа
 │   │   │   ├── button_motion.py    # наведение и нажатие кнопок Git, diff и WIP
 │   │   │   ├── graph_panel.py      # активный GraphTableWidget и BranchStackPopup
+│   │   │   ├── graph_actions.py    # действия меню и жесты графа
 │   │   │   ├── graph_widget.py     # прежний GraphWidget для совместимости
 │   │   │   ├── left_panel.py       # дерево веток, тегов, stash и контекстные действия
 │   │   │   ├── branches_bar.py     # заголовок Branches и ввод имени новой ветки
@@ -121,6 +140,7 @@ git-py/
 │   │   │   ├── bisect_panel.py     # шаг, журнал и подтверждения запуска и возврата
 │   │   │   ├── submodule_panel.py  # диспетчер подмодулей и подтверждения
 │   │   │   ├── repository_page.py   # панели, меню и сигналы одной сессии
+│   │   │   ├── repository_actions.py # привязки действий страницы
 │   │   │   ├── remote_repository_panel.py # ссылки, граф, изменения и diff по SSH
 │   │   │   ├── remote_files_widget.py # файлы и блоки изменений SSH-вкладки
 │   │   │   ├── commit_panel.py     # интерфейс подготовки коммита
@@ -187,6 +207,7 @@ git-py/
 │   ├── ui/                        # интеграция виджетов через pytest-qt
 │   └── utils/                     # конфигурация
 ├── tools/
+│   ├── profile_review.py            # пять замеров для ревью, явный запуск через pytest
 │   ├── dump_graph_cells.py         # дамп ячеек возле указанных коммитов
 │   ├── profile_worktree_status.py   # замеры статуса и задержек в рабочих папках
 │   └── reproduce_31b22352_bug.py    # воспроизведение конкретной регрессии цвета

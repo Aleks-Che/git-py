@@ -36,10 +36,24 @@ def test_current_and_occupied_branch_actions_disabled(panel_setup, linked_worktr
     name = linked_worktree.head_info()[1]
     repo.branches.local[name].upstream = repo.branches.remote["mirror/topic"]
     vm.graph_view_model().refresh_graph()
+    vm.branch_panel_view_model().refresh()
     for local, remote in (("main", "main"), (name, "topic")):
         actions = _actions(panel, local)
         assert not actions[f"Delete {local}"].isEnabled()
         assert not actions[f"Delete {local} and mirror/{remote}"].isEnabled()
+
+
+def test_delete_menu_uses_full_upstream_ref_from_branch_snapshot(panel_setup):
+    panel, vm, repo, _ = panel_setup
+    branches = vm.branch_panel_view_model()
+    branch = repo.branches.local["local-topic"]
+    assert branches.upstream_remote_name(branch.branch_name) == "mirror/topic"
+    # A local branch can have the same shorthand as a remote-tracking ref.
+    branch.upstream = repo.create_branch("mirror/topic", repo.head.peel())
+    assert "Delete local-topic and mirror/topic" in _actions(panel)
+    branches.refresh()
+    assert branches.upstream_remote_name(branch.branch_name) is None
+    assert "Delete local-topic and mirror/topic" not in _actions(panel)
 
 
 def test_every_delete_action_defaults_to_no(panel_setup, monkeypatch):

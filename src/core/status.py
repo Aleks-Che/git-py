@@ -90,8 +90,11 @@ def read_status_git(
         "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
     ):
         env.pop(key, None)
+    # Git 2.39 can refresh stat metadata during an unstaged diff even with
+    # --no-optional-locks, racing a subsequent mutation for index.lock.
     command = [
-        "git", "--no-optional-locks", f"--git-dir={git_dir}", f"--work-tree={workdir}", *args,
+        "git", "--no-optional-locks", "-c", "diff.autoRefreshIndex=false",
+        f"--git-dir={git_dir}", f"--work-tree={workdir}", *args,
     ]
     deadline = time.monotonic() + 30
     try:

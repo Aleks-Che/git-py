@@ -344,8 +344,7 @@ class LeftPanel(QTreeWidget):
         self._group_tags = self._group_stash = None
         self._group_worktrees = self._group_submodules = None
         self.clear()
-        repo = self._vm.repository_manager()
-        if repo is None:
+        if not self._vm.is_open:
             self._show_placeholder()
             self._folder_expansion.clear()
             self._selected_kind = self._selected_name = None
@@ -379,7 +378,7 @@ class LeftPanel(QTreeWidget):
             group.setData(0, _ROLE_COUNT, group.childCount())
             group.setDisabled(not group.childCount())
 
-        if not repo.is_bare:
+        if not self._vm.is_bare:
             self._group_worktrees = self._group(self, _GROUP_WORKTREES)
             self._rebuild_worktrees()
             self._group_submodules = self._group(self, _GROUP_SUBMODULES)
@@ -631,10 +630,7 @@ class LeftPanel(QTreeWidget):
         name is what the user would reset regardless of where its
         upstream points.
         """
-        mgr = self._main_vm.repository_manager()
-        if mgr is None:
-            return False
-        return any(b.name == name and not b.is_remote for b in mgr.branches)
+        return any(branch.name == name for branch in self._vm.local_branches())
 
     def _on_item_clicked(self, item: QTreeWidgetItem, _column: int) -> None:
         """Single-click on a group header toggles its expanded state.
@@ -759,11 +755,11 @@ class LeftPanel(QTreeWidget):
         name = item.data(0, _ROLE_NAME)
         if item is self._group_submodules or kind in (_KIND_SUBMODULE, "manage_submodules"):
             manage = QAction("Manage submodules…", self)
-            repository = self._vm.repository_manager()
+            generation = self._vm.binding_generation
             manage.setEnabled(not self._main_vm.is_busy())
 
             def show_submodule() -> None:
-                if self._vm.repository_manager() is repository and not self._main_vm.is_busy():
+                if self._vm.binding_generation == generation and not self._main_vm.is_busy():
                     self.manage_submodules_requested.emit(name or "")
 
             manage.triggered.connect(show_submodule)
@@ -806,13 +802,13 @@ class LeftPanel(QTreeWidget):
         if self._comparison is None:
             return []
         tips = self._vm.branch_tips()
-        manager = self._vm.repository_manager()
-        if ref not in tips or manager is None:
+        generation = self._vm.binding_generation
+        if ref not in tips or not self._vm.is_open:
             return []
         sha = tips[ref]
 
         def select():
-            if manager is self._vm.repository_manager():
+            if generation == self._vm.binding_generation:
                 self.comparison_start_requested.emit(sha, ref)
 
         start = QAction("Select for comparison", self)
@@ -831,7 +827,7 @@ class LeftPanel(QTreeWidget):
             return actions
 
         def compare():
-            if manager is self._vm.repository_manager():
+            if generation == self._vm.binding_generation:
                 self.compare_branches_requested.emit(first, sha, first_ref, ref)
 
         pair = QAction(label, self)
@@ -841,11 +837,11 @@ class LeftPanel(QTreeWidget):
 
     def _reflog_action(self, ref: str) -> QAction:
         action = QAction("View reflog…", self)
-        manager = self._main_vm.repository_manager()
-        action.setEnabled(manager is not None and not self._main_vm.is_busy())
+        generation = self._vm.binding_generation
+        action.setEnabled(self._vm.is_open and not self._main_vm.is_busy())
 
         def show_log():
-            if manager is self._main_vm.repository_manager():
+            if generation == self._vm.binding_generation:
                 self.reflog_requested.emit(ref)
 
         action.triggered.connect(show_log)
@@ -854,12 +850,8 @@ class LeftPanel(QTreeWidget):
     def _local_branch_actions(self, name: str) -> list[QAction]:
         """Build the context-menu actions for a local branch leaf."""
         actions: list[QAction] = []
-        mgr = self._main_vm.repository_manager()
-        is_current = (
-            mgr is not None
-            and mgr.head_info()[1] == name
-        )
-        upstream_name = self._get_upstream_remote_name(name)
+        is_current = self._vm.current_branch_name() == name
+        upstream_name = self._vm.upstream_remote_name(name)
         target_sha = self._resolve_local_branch_sha(name)
 
         # ----- push / pull (current branch only) ------------------------
@@ -868,7 +860,7 @@ class LeftPanel(QTreeWidget):
         labels = self._main_vm.remote_action_labels(targets)
         pull = QAction(labels["pull"].replace("&", "&&") if is_current else "Pull", self)
         pull.triggered.connect(lambda: self._main_vm.run_remote_action("pull", targets))
-        pull.setEnabled(is_current and mgr.cli is None)
+        pull.setEnabled(is_current and not self._vm.uses_system_git)
         actions.append(pull)
 
         push = QAction(labels["push"].replace("&", "&&") if is_current else "Push", self)
@@ -1057,11 +1049,7 @@ class LeftPanel(QTreeWidget):
         silently moving the ref.
         """
         actions: list[QAction] = []
-        mgr = self._main_vm.repository_manager()
-        is_current = (
-            mgr is not None
-            and mgr.head_info()[1] == name
-        )
+        is_current = self._vm.current_branch_name() == name
         merge = QAction(f"Merge {name} into current…", self)
         merge.triggered.connect(
             lambda: self._main_vm.merge_branch(
@@ -1106,12 +1094,7 @@ class LeftPanel(QTreeWidget):
         deferred to the click handler so the menu still builds even
         when the network is offline.
         """
-        mgr = self._main_vm.repository_manager()
-        if mgr is None:
-            return None
-        local_names = sorted(
-            b.name for b in mgr.branches if not b.is_remote
-        )
+        local_names = sorted(b.name for b in self._vm.local_branches())
         candidates = [n for n in local_names if n != source_name]
         if not candidates:
             return None
@@ -1152,10 +1135,7 @@ class LeftPanel(QTreeWidget):
             self._rebase_drop(source, target, source_kind)
 
     def _current_branch_name(self) -> str:
-        mgr = self._main_vm.repository_manager()
-        if mgr is None:
-            return ""
-        return mgr.head_info()[1] or ""
+        return self._vm.current_branch_name() or ""
 
     def _prompt_cherry_pick(self, label: str) -> None:
         """Ask for a SHA and dispatch :meth:`MainViewModel.cherry_pick`."""
@@ -1383,11 +1363,7 @@ class LeftPanel(QTreeWidget):
         calls into the processor, which is fine). If checkout fails
         (e.g. dirty worktree), rebase is skipped.
         """
-        mgr = self._main_vm.repository_manager()
-        current = None
-        if mgr is not None:
-            current = mgr.head_info()[1]
-        if current != source:
+        if self._main_vm.checked_out_branch_name() != source:
             ok = self._main_vm.checkout_branch(source)
             if not ok:
                 return
@@ -1434,18 +1410,18 @@ class LeftPanel(QTreeWidget):
     ) -> QAction:
         label = " and ".join(name for name in (local, remote) if name)
         action = QAction(f"Delete {label}", self)
-        manager = self._main_vm.repository_manager()
+        generation = self._vm.binding_generation
         action.setEnabled(enabled and not (remote and remote.endswith("/HEAD")))
 
         def prompt() -> None:
-            if manager is self._main_vm.repository_manager():
+            if generation == self._vm.binding_generation:
                 self._prompt_delete(local, remote)
 
         action.triggered.connect(prompt)
         return action
 
     def _prompt_delete(self, name: str | None, remote: str | None = None) -> None:
-        manager = self._main_vm.repository_manager()
+        generation = self._vm.binding_generation
         plan = self._main_vm.preview_branch_deletion(name, remote)
         if plan is None:
             return
@@ -1481,38 +1457,10 @@ class LeftPanel(QTreeWidget):
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        if manager is self._main_vm.repository_manager():
+        if generation == self._vm.binding_generation:
             self._main_vm.confirm_branch_deletion(plan)
 
     # ----- helpers: branch metadata -----------------------------------
-
-    def _get_upstream_remote_name(self, local_name: str) -> str | None:
-        """Return the remote-tracking name for *local_name*, e.g. ``origin/main``.
-
-        Returns ``None`` when the branch has no upstream configured or
-        the upstream is not a remote-tracking reference (e.g. another
-        local branch).
-        """
-        mgr = self._main_vm.repository_manager()
-        if mgr is None:
-            return None
-        try:
-            if mgr.cli:
-                ref = mgr.cli.text(
-                    "for-each-ref", "--format=%(upstream)", f"refs/heads/{local_name}",
-                ).strip()
-                if ref.startswith("refs/remotes/"):
-                    return ref.removeprefix("refs/remotes/")
-                return None
-            branch = mgr.repo.lookup_branch(local_name)
-            if branch is None:
-                return None
-            upstream = branch.upstream_name
-            if upstream and upstream.startswith("refs/remotes/"):
-                return upstream[len("refs/remotes/"):]
-        except Exception:
-            pass
-        return None
 
     def _resolve_local_branch_sha(self, name: str) -> str | None:
         """Look up the commit SHA a local branch points at."""
@@ -1574,6 +1522,8 @@ class LeftPanel(QTreeWidget):
         """Drop the stash at *index* after a confirm dialog."""
         if not self._has_stash(index):
             return
+        generation = self._vm.binding_generation
+        sha = self._vm.stash_list()[index].sha
         confirm = QMessageBox.question(
             self,
             "Drop Stash",
@@ -1583,7 +1533,8 @@ class LeftPanel(QTreeWidget):
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        self._main_vm.stash_drop(index)
+        if generation == self._vm.binding_generation and self._vm.resolve_stash_index(sha) == index:
+            self._main_vm.stash_drop(index)
 
     def _has_stash(self, index: int) -> bool:
         """Return ``True`` if a stash entry at *index* still exists.
@@ -1595,13 +1546,11 @@ class LeftPanel(QTreeWidget):
         entries. We re-read the live list instead of trusting the
         index captured when the menu was built.
         """
-        if self._main_vm.repository_manager() is None:
-            return False
-        try:
-            stash_list = self._main_vm.repository_manager().stash_list
-        except GitError:
-            return False
-        return 0 <= index < len(stash_list)
+        entries = self._vm.stash_list()
+        return (
+            0 <= index < len(entries)
+            and self._vm.resolve_stash_index(entries[index].sha) == index
+        )
 
 
 __all__ = ["LeftPanel"]

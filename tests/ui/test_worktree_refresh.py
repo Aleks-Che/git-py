@@ -42,6 +42,9 @@ def test_saved_staged_file_appears_on_both_sides_without_focus_or_manual_refresh
     (root / "hello.txt").write_bytes(b"staged version\n")
     qtbot.waitUntil(lambda: widget._unstaged_list.model().rowCount() == 1)
     widget._stage_all_button.click()
+    qtbot.waitUntil(lambda: not vm.is_busy())
+    assert busy == [True, False]
+    busy.clear()
     assert widget._unstaged_list.model().rowCount() == 0
     staged_tree = manager.repo.index.write_tree()
     panel.set_commit_summary("Keep my message")
@@ -67,6 +70,7 @@ def test_saved_staged_file_appears_on_both_sides_without_focus_or_manual_refresh
 
     # Commit still records the explicitly staged version, leaving the later save.
     vm.commit_changes("Only staged content")
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert fresh.head.peel().tree_id == staged_tree
     assert "hello.txt" in panel.unstaged_paths()
     assert panel.staged_files() == []

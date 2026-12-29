@@ -52,8 +52,8 @@ def test_menu_stop_tracking_updates_lists_and_undo_redo(qtbot, tracking_panel, s
     errors = []
     vm.error_occurred.connect(errors.append)
     if staged:
-        for path in selected:
-            vm.stage_file(path)
+        vm.stage_files(selected, True)
+        qtbot.waitUntil(lambda: not vm.is_busy())
     view = panel._staged_list if staged else panel._unstaged_list
     before = (_changes(panel._unstaged_list), _changes(panel._staged_list))
     ignore_before = (root / ".gitignore").read_bytes()

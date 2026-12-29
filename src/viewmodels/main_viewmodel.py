@@ -35,7 +35,6 @@ from __future__ import annotations
 import functools
 from collections import OrderedDict
 from collections.abc import Callable
-from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -44,9 +43,6 @@ import pygit2
 from PySide6.QtCore import QAbstractEventDispatcher, QObject, QThreadPool, QTimer, Signal, Slot
 from shiboken6 import isValid
 
-from src.core.bisect import BisectState, has_bisect, read_bisect_state
-from src.core.branch_deletion import BranchDeletion, inspect_branch_deletion
-from src.core.branch_publication import PublicationSource, publication_source, validate_publication
 from src.core.diff_parser import ParsedDiffLine
 from src.core.discard import DiscardScope
 from src.core.exceptions import (
@@ -56,42 +52,35 @@ from src.core.exceptions import (
     RepositoryNotFoundError,
     StashSaveError,
 )
-from src.core.models import BranchAttribution, FileStatus, RemoteInfo
+from src.core.file_deletion import Deletion, review_deletion
+from src.core.models import BranchAttribution, FileStatus
 from src.core.partial_patch import SelectionSnapshot
 from src.core.patch_apply import PatchCheck
 from src.core.patch_series import SeriesPlan
 from src.core.rebase_plan import RebasePlan
-from src.core.remote.target import SshTarget
-from src.core.remote_targets import RemoteTargets, remote_targets
 from src.core.repository import RepositoryManager
 from src.core.reviewed_stash import StashReview, review_stash
-from src.core.worktree_operations import common_worktree_lock
-from src.core.worktree_status import (
-    read_branch_worktrees,
-    read_conflict_state,
-    read_other_worktree_changes,
-    read_worktree_status,
-)
 from src.utils.async_worker import AsyncWorker
 from src.utils.config import (
     default_config_path,
     load_author_signature,
     load_config,
-    load_push_timeout,
     save_ssh_key_paths,
 )
-from src.utils.debug_mode import debug_print
 from src.utils.image_preview import ImageDiff, ImagePreview, decode_image
 from src.utils.latest_worker import LatestWorker
 from src.viewmodels.bisect_commands import BisectCommand
 from src.viewmodels.bisect_viewmodel import BisectViewModel
 from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
+from src.viewmodels.command_execution import Action, CommandResult, SessionExecutor
 from src.viewmodels.commands import (
+    AbortMergeCommand,
     AbortRebaseCommand,
     AmendCommitCommand,
     ApplyPatchCommand,
     CommandProcessor,
     CommitCommand,
+    CompleteMergeCommand,
     ContinueRebaseCommand,
     DiscardSelectionCommand,
     FetchCommand,
@@ -104,21 +93,33 @@ from src.viewmodels.commands import (
     PushCommand,
     StageSelectionCommand,
     StashAllCommand,
+    StashApplyCommand,
+    StashDropCommand,
+    StashPopCommand,
     UnstageSelectionCommand,
 )
 from src.viewmodels.commit_hooks_viewmodel import CommitHooksViewModel
 from src.viewmodels.commit_panel_viewmodel import AmendRequest, CommitPanelViewModel
 from src.viewmodels.conflict_editor_viewmodel import ConflictEditorViewModel
 from src.viewmodels.diff_preferences_viewmodel import DiffPreferencesViewModel
+from src.viewmodels.file_commands import ChangeIndexCommand, DeleteFilesCommand
 from src.viewmodels.file_history_viewmodel import FileHistoryViewModel
 from src.viewmodels.graph_viewmodel import GraphViewModel
 from src.viewmodels.image_diff_viewmodel import load_file_image_diff
 from src.viewmodels.interactive_rebase_viewmodel import InteractiveRebaseViewModel
+from src.viewmodels.local_clone_command import LocalCloneCommand
+from src.viewmodels.mutation_guard import _guard_mutation
 from src.viewmodels.patch_viewmodel import PatchViewModel
 from src.viewmodels.reflog_commands import RecoverBranchCommand
 from src.viewmodels.reflog_viewmodel import ReflogViewModel
 from src.viewmodels.remote_clone_command import RemoteCloneCommand
 from src.viewmodels.remote_repository_viewmodel import RemoteRepositoryViewModel
+from src.viewmodels.session_branches import SessionBranches
+from src.viewmodels.session_conflicts import SessionConflicts
+from src.viewmodels.session_refresh import SessionRefresh
+from src.viewmodels.session_sync import PublicationRequest as PublicationRequest
+from src.viewmodels.session_sync import SessionSync
+from src.viewmodels.stash_commands import ApplyStashFilesCommand, SelectedStashCommand
 from src.viewmodels.submodule_commands import SubmoduleCommand
 from src.viewmodels.submodule_viewmodel import SubmoduleViewModel
 from src.viewmodels.worktree_commands import WorktreeCommand
@@ -131,7 +132,6 @@ _ReviewedCommand = (
     InteractiveRebaseCommand | ApplyPatchCommand | PatchSeriesCommand
     | BisectCommand | SubmoduleCommand
 )
-_HIDDEN_WORKTREE_INTERVAL_MS = 15_000
 
 
 def _require_exact_diff(method):
@@ -148,53 +148,6 @@ def _require_exact_diff(method):
             return None
         if self.diff_preferences.wip_filtered:
             self.error_occurred.emit("Show whitespace changes before staging or discarding.")
-            return None
-        return method(self, *args, **kwargs)
-
-    return wrapper
-
-
-def _read_bisect_session(
-    manager: RepositoryManager, previous: BisectState | None = None,
-) -> tuple[BisectState | None, str]:
-    """Keep the rest of the repository usable even for an unfamiliar Git session."""
-    try:
-        if not manager.is_bare and has_bisect(manager):
-            return read_bisect_state(manager, previous), ""
-    except GitError as exc:
-        return None, str(exc)
-    return None, ""
-
-
-def _guard_mutation(method):
-    """Reject the verb with an ``error_occurred`` emission while async busy.
-
-    R2.3 (H7/H8) — every mutating verb must refuse to run while a
-    long-running async worker is in flight on the same VM.  Wrapping
-    the verb with this decorator keeps the busy-guard check in one
-    place instead of being copy-pasted at the top of each call site
-    (and silently missed by new verbs).
-
-    The decorator short-circuits the call by emitting
-    :attr:`MainViewModel.error_occurred` and returning early; the
-    wrapped method is **not** invoked at all.  ``undo`` / ``redo``
-    historically had their own inline checks; both are also routed
-    through this decorator now (R2.3 refactor).
-    """
-    @functools.wraps(method)
-    def wrapper(self, *args, **kwargs):
-        if self._session_disposed:
-            return None
-        if self._is_busy:
-            self.error_occurred.emit(
-                "Another operation is in progress — wait until it completes.",
-            )
-            self._log("busy", f"{method.__name__} rejected: another op in progress", level="warn")
-            return None
-        if self._command_processor.bisect_in_progress(self._repo_manager):
-            self.error_occurred.emit("Finish or reset the active bisect first.")
-            return None
-        if not self._commit_panel_view_model.file_editor.finish_editing():
             return None
         return method(self, *args, **kwargs)
 
@@ -219,20 +172,9 @@ class DiscardRequest:
     stash_error: str = field(default="", compare=False)
 
 
-@dataclass(frozen=True)
-class PublicationRequest:
-    generation: int
-    source: PublicationSource
-
-    def validation_error(self, remote: str, branch: str) -> str:
-        try:
-            validate_publication(self.source, remote, branch)
-        except GitError as exc:
-            return str(exc)
-        return ""
-
-
-class MainViewModel(QObject):
+class MainViewModel(
+    QObject, SessionRefresh, SessionConflicts, SessionBranches, SessionSync,
+):
     """Top-level ViewModel: owns the repository, processor, and child VMs."""
 
     repository_changed = Signal(object)  # str | None
@@ -266,6 +208,8 @@ class MainViewModel(QObject):
     # it only drives the status-bar spinner so the user sees that a
     # load is in flight while the UI stays responsive.
     activity_changed = Signal(bool)
+    deletion_requested = Signal(object)
+    clipboard_requested = Signal(str)
     file_history_requested = Signal()
 
     def __init__(
@@ -300,6 +244,7 @@ class MainViewModel(QObject):
         self._command_processor = CommandProcessor(
             self, max_undo=config["command_processor_history_size"],
         )
+        self._executor = SessionExecutor(self._command_processor)
         # Forward command failures (undo/redo/execute-after-failure
         # retries) to the user-visible error channel.  Without this the
         # processor's ``error_occurred`` went nowhere and a failed undo
@@ -312,7 +257,7 @@ class MainViewModel(QObject):
         self._graph_view_model.commit_revealed.connect(self.set_selected_commit)
         self._commit_panel_view_model = CommitPanelViewModel(
             self, config_path=self._config_path, async_enabled=async_enabled,
-            command_processor=self._command_processor,
+            command_processor=self._command_processor, submit_index=self.stage_files,
         )
         self.busy_changed.connect(self._commit_panel_view_model.set_editor_busy)
         self.busy_changed.connect(self._commit_panel_view_model.invalidate_generation)
@@ -338,6 +283,7 @@ class MainViewModel(QObject):
         self._history_busy = False
         self._repo_load_worker: AsyncWorker | None = None
         self._continue_after_repo_load: Callable[[], None] | None = None
+        self._after_snapshot: Callable[[], None] | None = None
         # Sequential mutation queue (review finding 10): every
         # *mutating* background operation (push / pull / fetch / merge /
         # rebase / clone / async redo) is started on this pool, which
@@ -449,6 +395,14 @@ class MainViewModel(QObject):
             str, tuple[object, list, BranchAttribution | None]
         ] = OrderedDict()
         self._commit_diff_cache: OrderedDict[tuple[str, str, int], str] = OrderedDict()
+        self._deletion_loader = LatestWorker(self)
+        self._deletion_loader.busy_changed.connect(self._update_worker_busy)
+        self._deletion_loader.finished.connect(self._on_deletion_reviewed)
+        self._deletion_loader.failed.connect(self._on_deletion_review_failed)
+        self._detail_loader = LatestWorker(self)
+        self._detail_loader.busy_changed.connect(self._on_commit_diff_busy)
+        self._detail_loader.finished.connect(self._on_detail_loaded)
+        self._detail_loader.failed.connect(self._on_detail_failed)
         self._commit_diff_loader = LatestWorker(self)
         self._commit_diff_loader.finished.connect(self._on_commit_diff_loaded)
         self._commit_diff_loader.failed.connect(self._on_commit_diff_failed)
@@ -529,36 +483,6 @@ class MainViewModel(QObject):
             except GitError as exc:
                 self.error_occurred.emit(str(exc))
 
-    # ----- destructive-action confirmation ------------------------------
-
-    def _confirm_destructive(
-        self,
-        title: str,
-        message: str,
-        *,
-        default_no: bool = True,
-        parent: object | None = None,
-    ) -> bool:
-        """Show a Yes/No confirmation dialog for a destructive action.
-
-        ``default_no=True`` (the default) makes the *No* button the
-        default so an accidental Enter / Return does not destroy data.
-        Returns ``True`` iff the user explicitly clicked Yes.
-
-        ``parent`` is forwarded to ``QMessageBox.question``; it may be
-        ``None`` in tests where no widget is available.
-        """
-        # Local import keeps the module importable in environments where
-        # QtWidgets is not (yet) loaded — see core/commands doctests.
-        from PySide6.QtWidgets import QMessageBox
-
-        flags = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        default = (
-            QMessageBox.StandardButton.No if default_no else QMessageBox.StandardButton.Yes
-        )
-        button = QMessageBox.question(parent, title, message, flags, default)
-        return button == QMessageBox.StandardButton.Yes
-
     # ----- child ViewModels / processor (read-only accessors) ---------
 
     def command_processor(self) -> CommandProcessor:
@@ -577,23 +501,6 @@ class MainViewModel(QObject):
     def repository_manager(self) -> RepositoryManager | None:
         """Return the currently bound :class:`RepositoryManager`, or ``None``."""
         return self._repo_manager
-
-    def local_branch_exists(self, name: str) -> bool:
-        """Return ``True`` if a local branch named ``name`` exists in the open repo."""
-        mgr = self._repo_manager
-        if mgr is None or not mgr.is_open:
-            return False
-        return any(b.name == name and not b.is_remote for b in mgr.branches)
-
-    def recently_created_branches(self) -> set[str]:
-        """Snapshot of branches created in this session (since last repo change).
-
-        The graph widget uses this set to rank branches that share a
-        commit: a branch in this set is treated as "newly created"
-        and gets a lower priority for the prominent chip — matching
-        the source-branch-first UX requirement.
-        """
-        return set(self._recently_created_branches)
 
     # ----- repository binding -----------------------------------------
 
@@ -695,6 +602,7 @@ class MainViewModel(QObject):
         self._pending_pull = None
         self.diff_preferences.set_wip_filtered(False)
         self._continue_after_repo_load = None
+        self._after_snapshot = None
         self.stop_worktree_refresh()
         self._worktree_selected_version = None
         self._worktree_line_stats_version = None
@@ -719,6 +627,8 @@ class MainViewModel(QObject):
         self.recently_created_changed.emit(set(self._recently_created_branches))
         self._branch_of_commit_cache.clear()
         self._commit_detail_cache.clear()
+        self._deletion_loader.invalidate()
+        self._detail_loader.invalidate()
         self._commit_diff_loader.invalidate()
         self._commit_diff_cache.clear()
         self.cancel_file_image()
@@ -750,245 +660,6 @@ class MainViewModel(QObject):
         self._restore_in_progress_operation(read_bisect=refresh or not self._async_enabled)
         if self._async_enabled and manager.is_open and not manager.is_bare:
             self._worktree_refresh_timer.start()
-
-    def _apply_bisect_session(self, state: BisectState | None, error: str = "") -> None:
-        vm = self.bisect
-        previous = bool(vm.state or vm.session_error)
-        current = bool(state or error)
-        self._command_processor.set_bisect_active(current)
-        vm.set_session(state, error)
-        if current and not previous and not self._commit_panel_view_model.file_editor.active:
-            vm.open()
-        elif previous and not current:
-            vm.close()
-
-    def _restore_in_progress_operation(self, *, read_bisect: bool = True) -> None:
-        """Re-enter the conflict state when Git reports an unfinished op.
-
-        Covers an app restart (or an external merge, rebase or revert)
-        while an operation was unresolved: the conflict
-        UI comes back with the real conflicting paths and the merge
-        context recovered from ``MERGE_HEAD`` / the current branch, so
-        the user can finish or abort the operation they started.
-        """
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return
-        if read_bisect:
-            self._apply_bisect_session(*_read_bisect_session(self._repo_manager))
-        try:
-            self._apply_conflict_state(read_conflict_state(self._repo_manager))
-        except GitError:
-            # Best-effort recovery — a corrupt state file must not
-            # block opening the repository.
-            pass
-
-    def load_repository_data(self) -> None:
-        """Run heavy graph / status / branch enumeration on a background thread.
-
-        Call this after :meth:`set_repository` with ``refresh=False``
-        to populate the panels without freezing the UI. ``busy_changed``
-        is set to ``True`` while the worker runs so the status bar
-        shows a spinner and mutating toolbar actions are disabled.
-
-        The worker opens a **separate** :class:`RepositoryManager` on
-        the same path so it never shares the ``pygit2.Repository``
-        object with the main thread — libgit2 repositories are not
-        thread-safe and sharing them can deadlock.
-
-        The returned data (pure dataclasses / dicts / sets) is then
-        applied on the main thread through the ``result`` signal.
-        """
-        import time as _time
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return
-        if not self._async_enabled:
-            debug_print("[worker] async disabled, running sync...")
-            _t0 = _time.monotonic()
-            self._graph_view_model.refresh_graph()
-            debug_print(f"[worker] sync refresh_graph took {_time.monotonic() - _t0:.2f}s")
-            self._commit_panel_view_model.refresh_status()
-            debug_print(f"[worker] sync refresh_status took {_time.monotonic() - _t0:.2f}s")
-            self._branch_panel_view_model.refresh()
-            self._restore_in_progress_operation()
-            debug_print(f"[worker] sync refresh took {_time.monotonic() - _t0:.2f}s")
-            return
-        if self._is_busy:
-            return
-
-        repo_path = self._repo_manager.path
-        if repo_path is None:
-            return
-
-        # Capture on the main thread: the worker must not touch the
-        # GraphViewModel, and the infinite-scroll window the user grew
-        # via ``load_more_commits`` must survive background reloads
-        # (otherwise every async refresh silently reverts the graph
-        # to the default 500-row page).
-        history_limit = self._graph_view_model.history_limit
-        navigation_tip = self._graph_view_model.navigation_tip
-
-        # Capture the generation token at dispatch time — if the user
-        # swaps repositories while the worker runs, the result will be
-        # stale and dropped in :meth:`_on_result` (R2.2 C7).
-        generation = self._async_generation
-
-        debug_print(f"[worker] load_repository_data: starting worker for {repo_path}")
-        load_succeeded = False
-
-        def _work(
-            repo_path: str = repo_path,
-            history_limit: int = history_limit,
-        ) -> dict | None:
-            """Open a worker-owned RepositoryManager, read all data,
-            and return a result dict.  The worker's pygit2.Repository is
-            never accessed from the main thread, avoiding libgit2's
-            thread-safety issues."""
-            import time as _wt
-            debug_print(f"[worker::bg] _work started, opening repo: {repo_path}")
-            _t0 = _wt.monotonic()
-            worker_repo = RepositoryManager()
-            worker_repo.open(repo_path)
-            debug_print(f"[worker::bg] open took {_wt.monotonic() - _t0:.2f}s")
-            try:
-                file_changes, staged, raw_status = (
-                    CommitPanelViewModel._compute_status_data(worker_repo)
-                )
-                debug_print("[worker::bg] _compute_graph...")
-                _t1 = _wt.monotonic()
-                rows, err = GraphViewModel._compute_graph(
-                    worker_repo, history_limit=history_limit, raw_status=raw_status,
-                    navigation_tip=navigation_tip,
-                )
-                _elapsed = _wt.monotonic() - _t1
-                _nrows = len(rows) if rows else 0
-                debug_print(f"[worker::bg] _compute_graph took {_elapsed:.2f}s, rows={_nrows}")
-                if err is not None:
-                    return {"error": err}
-                # The infinite scroll and the "showing N of M" label
-                # read ``truncated_count``; the sync path computes it
-                # in ``refresh_graph`` but this worker bypasses that
-                # method, so do it here (a full-DAG walk is cheap next
-                # to ``_compute_graph`` and happens off the UI thread).
-                try:
-                    total = worker_repo.count_all_history()
-                    truncated_count = (
-                        total - history_limit if total > history_limit else 0
-                    )
-                except (GitError, pygit2.GitError, OSError):
-                    truncated_count = 0
-                debug_print("[worker::bg] _compute_branch_data...")
-                _t3 = _wt.monotonic()
-                branch_data = (
-                    BranchPanelViewModel._compute_branch_data(worker_repo)
-                )
-                conflict_state = read_conflict_state(worker_repo)
-                bisect_session = _read_bisect_session(worker_repo)
-                _elapsed3 = _wt.monotonic() - _t3
-                _nbranches = len(branch_data.get("local_branches", []))
-                debug_print(
-                    f"[worker::bg] _compute_branch_data took {_elapsed3:.2f}s, "
-                    f"branches={_nbranches}"
-                )
-                debug_print(f"[worker::bg] total work time: {_wt.monotonic() - _t0:.2f}s")
-            finally:
-                worker_repo.close()
-                debug_print(f"[worker::bg] worker_repo closed, total: {_wt.monotonic() - _t0:.2f}s")
-            return {
-                "rows": rows,
-                "truncated_count": truncated_count,
-                "file_changes": file_changes,
-                "staged": staged,
-                "raw_status": raw_status,
-                "branch_data": branch_data,
-                "conflict_state": conflict_state,
-                "bisect_session": bisect_session,
-            }
-
-        def _on_result(result: object) -> None:
-            nonlocal load_succeeded
-            if not isValid(self) or generation != self._async_generation:
-                # Stale result — the user opened a different repo
-                # while the worker was in flight.  Drop silently (R2.2
-                # C7/M8).  The lifespan_finished handler still runs
-                # below to release the strong reference.
-                return
-            debug_print("[worker::ui] _on_result called")
-            data: dict = result  # type: ignore[assignment]
-            error = data.get("error")
-            if error is not None:
-                self._on_repo_load_failed(str(error))
-                return
-            # Apply the pre-computed data on the main thread — signal
-            # emissions happen here, not in the worker.
-            debug_print("[worker::ui] applying data to VMs...")
-            rows: list = data["rows"]
-            file_changes: list = data["file_changes"]
-            staged: set = data["staged"]
-            raw_status: dict = data["raw_status"]
-            branch_data: dict = data["branch_data"]
-
-            self._graph_view_model._truncated_count = data.get("truncated_count", 0)
-            self._graph_view_model.graph_updated.emit(rows)
-            self._commit_panel_view_model.apply_status_data(
-                file_changes, staged, raw_status,
-            )
-            self._commit_panel_view_model.recompute_selected_diff()
-            self._branch_panel_view_model._apply_branch_data(branch_data)
-            self._apply_conflict_state(data["conflict_state"])
-            self._apply_bisect_session(*data["bisect_session"])
-            load_succeeded = True
-            debug_print("[worker::ui] data applied, calling _on_repo_load_finished")
-            self._on_repo_load_finished()
-
-        def _on_failure(exc: object) -> None:
-            if not isValid(self) or generation != self._async_generation:
-                # Stale failure — same logic as ``_on_result``.
-                return
-            self._on_repo_load_failed(str(exc))
-
-        worker = AsyncWorker(_work)
-        worker.signals.finished.connect(_on_result)
-        worker.signals.failed.connect(_on_failure)
-        self._active_workers.add(worker)
-        self._repo_load_worker = worker
-
-        def _on_load_stopped() -> None:
-            if not isValid(self):
-                self._active_workers.discard(worker)
-                return
-            pending_continue = None
-            if self._repo_load_worker is worker:
-                self._repo_load_worker = None
-                pending_continue = self._continue_after_repo_load
-                self._continue_after_repo_load = None
-            self._on_async_finished(worker)
-            if load_succeeded and generation == self._async_generation and pending_continue:
-                pending_continue()
-
-        worker.signals.lifespan_finished.connect(_on_load_stopped)
-        self._is_busy = True
-        self.busy_changed.emit(True)
-        debug_print("[worker] dispatching to thread pool...")
-        QThreadPool.globalInstance().start(worker)
-        debug_print("[worker] dispatched")
-
-    # ----- verb commands ----------------------------------------------
-
-    def _on_history_loading_changed(self, busy: bool) -> None:
-        """Forward the graph's infinite-scroll loading bursts to the UI.
-
-        Drives the same status-bar spinner as repository switches so
-        the user gets visible feedback while the next history page is
-        being built.
-        """
-        self._history_busy = busy
-        self._update_worker_busy()
-
-    def _update_worker_busy(self) -> None:
-        if self._session_disposed:
-            return
-        self._is_busy = self._history_busy or self.worktrees.opening or bool(self._active_workers)
-        self.busy_changed.emit(self._is_busy)
 
     @_guard_mutation
     def commit_changes(self, message: str) -> None:
@@ -1030,8 +701,7 @@ class MainViewModel(QObject):
                 self.commit_hooks.complete(command.hook_result)
             self._commit_panel_view_model.clear_commit_input()
             self._refresh_all_views()
-            result = command.hook_result
-            self.set_selected_commit(result.sha if result else self._repo_manager.head_info()[0])
+            self.set_selected_commit(command.result.sha)
             self._log("commit", "Commit succeeded")
 
         if hooks or self._repo_manager.cli:
@@ -1113,21 +783,35 @@ class MainViewModel(QObject):
             return
         self._commit_panel_view_model.generate_commit_message()
 
-    @_require_exact_diff
     def stage_file(self, path: str) -> None:
-        """Delegate to :meth:`CommitPanelViewModel.stage_file`."""
-        if self.remote.tab:
-            self.remote.stage_file(path)
-            return
-        self._commit_panel_view_model.stage_file(path)
+        self.stage_files([path], True)
 
-    @_require_exact_diff
     def unstage_file(self, path: str) -> None:
-        """Delegate to :meth:`CommitPanelViewModel.unstage_file`."""
-        if self.remote.tab:
-            self.remote.unstage_file(path)
+        self.stage_files([path], False)
+
+    def stage_files(self, paths: list[str], stage: bool) -> None:
+        """Submit one immutable selection to the session's mutation queue."""
+        if self._session_disposed or not paths:
             return
-        self._commit_panel_view_model.unstage_file(path)
+        if self._is_busy:
+            self.error_occurred.emit("Another operation is in progress.")
+            return
+        if self.diff_preferences.wip_filtered:
+            self.error_occurred.emit("Show whitespace changes before staging or discarding.")
+            return
+        if self.remote.tab:
+            self.remote.stage_files(paths, staged=stage)
+            return
+        panel = self._commit_panel_view_model
+        if self._repo_manager is None or not self._repo_manager.is_open:
+            return
+        if panel.file_editor.active:
+            self.error_occurred.emit("Finish editing before changing the index.")
+            return
+        command = ChangeIndexCommand(self._repo_manager, paths, stage)
+        self._execute_wip_command(
+            command, lambda: panel.apply_index_result(command), "stage" if stage else "unstage",
+        )
 
     @_require_exact_diff
     def stage_diff_line(self, path: str, line: ParsedDiffLine) -> None:
@@ -1225,63 +909,15 @@ class MainViewModel(QObject):
 
         self._execute_wip_command(command, refresh, "selection")
 
-    @_require_exact_diff
     def stage_all_unstaged(self) -> None:
-        """Stage every currently-unstaged file in one call.
+        paths = ([c.path for c in self.remote.groups.get("Unstaged", ())]
+                 if self.remote.tab else self._commit_panel_view_model.unstaged_paths())
+        self.stage_files(list(paths), True)
 
-        Used by the right panel's *Stage All Changes* button. Errors
-        from individual ``stage_file`` calls are routed through
-        :attr:`error_occurred` (the VM's normal error path) so a
-        single bad file does not abort the rest of the batch.
-
-        R3.2 (P5): the inner ``stage_file`` calls now share a
-        single trailing :meth:`refresh_status`, which keeps a 1000-
-        file batch O(n) pygit2 ops instead of O(n²) (each per-file
-        ``stage_file`` used to refresh the full status independently).
-        """
-        if self.remote.tab:
-            self.remote.stage_all_unstaged()
-            return
-        unstaged = self._commit_panel_view_model.unstaged_paths()
-        try:
-            self._commit_panel_view_model.set_batch_refresh(True)
-            for path in unstaged:
-                self._commit_panel_view_model.stage_file(path)
-        finally:
-            self._commit_panel_view_model.set_batch_refresh(False)
-        # Single trailing refresh — replaces the N refreshes that
-        # ``stage_file`` used to emit (R3.2 P5).
-        self._commit_panel_view_model.refresh_status()
-        # Re-emit the selected file's diff so the preview pane tracks
-        # the new staged/unstaged side once.  Without this the side
-        # would remain stale until the user re-selects the file.
-        self._commit_panel_view_model.recompute_selected_diff()
-
-    @_require_exact_diff
     def unstage_all_staged(self) -> None:
-        """Unstage every currently-staged file in one call.
-
-        Used by the right panel's red *Unstage All Changes* button.
-        Each file is reset via :meth:`CommitPanelViewModel.unstage_file`;
-        individual errors are surfaced through :attr:`error_occurred`
-        but do not abort the batch.
-
-        R3.2 (P5): trailing refresh is hoisted out of the loop (see
-        :meth:`stage_all_unstaged` for the same change).
-        """
-        if self.remote.tab:
-            self.remote.unstage_all_staged()
-            return
-        staged = self._commit_panel_view_model.staged_files()
-        try:
-            self._commit_panel_view_model.set_batch_refresh(True)
-            for path in staged:
-                self._commit_panel_view_model.unstage_file(path)
-        finally:
-            self._commit_panel_view_model.set_batch_refresh(False)
-        # Single trailing refresh — replaces the N refreshes.
-        self._commit_panel_view_model.refresh_status()
-        self._commit_panel_view_model.recompute_selected_diff()
+        paths = ([c.path for c in self.remote.groups.get("Staged", ())]
+                 if self.remote.tab else self._commit_panel_view_model.staged_files())
+        self.stage_files(list(paths), False)
 
     # ----- commit-graph selection (drives the right panel) ------------
 
@@ -1389,194 +1025,9 @@ class MainViewModel(QObject):
         self.worktrees.command_finished(command)
         self._invalidate_worktree_refresh()
         if self._async_enabled:
-            self.refresh_worktree()
+            self._refresh_all_views()
         else:
             self._graph_view_model.refresh_graph()
-
-    def refresh_state(self) -> None:
-        """Re-read the repository state from disk and refresh every panel.
-
-        Used by the main window when the application becomes active
-        so changes made in another Git client (CLI, IDE, GitKraken…)
-        show up in this UI without the user having to switch tabs.
-        Also a useful escape hatch for manual refresh — the toolbar
-        or a keyboard shortcut can be wired to it later.
-
-        No-op when no repository is open. While a long-running async
-        operation is in flight, preserve the panel state and defer the
-        refresh until that operation completes.
-
-        When ``async_enabled`` is on (production) the refresh is routed
-        through :meth:`load_repository_data`, which does the heavy
-        graph / status / branch reads on a worker thread. The previous
-        synchronous refresh froze the UI for seconds on large repos
-        every time the application regained focus — any click (e.g. a
-        right-click on the repo tab) queued behind it felt broken.
-        Tests construct the VM with ``async_enabled=False`` and keep
-        the synchronous behaviour.
-
-        Child ViewModels route expected :class:`GitError` instances through
-        :attr:`error_occurred`; this method catches those errors and emits a
-        user-facing refresh failure while leaving existing state intact.
-        """
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return
-        # A modal Pull review can regain focus after a pending activation
-        # refresh. Do not start a competing worker just before confirmation.
-        if self._is_busy or self._pending_pull is not None:
-            self._refresh_pending = True
-            return
-        self._log("refresh", "Refreshing repository state from disk")
-        if self._async_enabled:
-            self.load_repository_data()
-            return
-        try:
-            self._refresh_all_views()
-            self._restore_in_progress_operation()
-        except GitError as exc:
-            self.error_occurred.emit(f"Failed to refresh: {exc}")
-            self._log("refresh", f"Refresh failed: {exc}", level="error")
-        finally:
-            # A synchronous refresh can finish while the event loop still has
-            # queued work. Do not retain shared pack mappings until aboutToBlock.
-            self.release_repository_handles()
-
-    def _invalidate_worktree_refresh(self) -> None:
-        self._worktree_refresh_revision += 1
-
-    def set_worktree_visible(self, visible: bool) -> None:
-        """Slow idle scans on hidden pages, keeping in-flight work and manual stops intact."""
-        if self._session_disposed:
-            return
-        timer = self._worktree_refresh_timer
-        if not visible:
-            if timer.interval() < _HIDDEN_WORKTREE_INTERVAL_MS:
-                self._visible_worktree_interval_ms = timer.interval()
-                timer.setInterval(_HIDDEN_WORKTREE_INTERVAL_MS)
-        elif self._visible_worktree_interval_ms is not None:
-            timer.setInterval(self._visible_worktree_interval_ms)
-            self._visible_worktree_interval_ms = None
-            if timer.isActive():
-                self.refresh_worktree()
-
-    def stop_worktree_refresh(self) -> None:
-        """Stop monitoring and discard late reads without waiting for a worker."""
-        self._worktree_refresh_timer.stop()
-        self._invalidate_worktree_refresh()
-        self._refresh_pending = False
-
-    def _on_refresh_busy_changed(self, busy: bool) -> None:
-        self._invalidate_worktree_refresh()
-        if not busy and self._refresh_pending:
-            QTimer.singleShot(0, self._retry_pending_refresh)
-
-    def _retry_pending_refresh(self) -> None:
-        if self._refresh_pending:
-            self._refresh_pending = False
-            self.refresh_state()
-
-    def refresh_worktree(self) -> None:
-        """Poll local changes off the GUI thread; never stage files or block commands."""
-        manager = self._repo_manager
-        if (
-            self._is_busy or self._worktree_refresh_worker is not None
-            or not self._worktree_refresh_timer.isActive()
-            or manager is None or not manager.is_open
-        ):
-            return
-        panel = self._commit_panel_view_model
-        path = manager.path
-        revision = self._worktree_refresh_revision
-        selected = panel.selected_file()
-        staged_side = panel.selected_file_is_staged()
-        previous_count = len(panel.file_changes())
-        previous_worktrees = self._graph_view_model.other_worktrees()
-        previous_branch_worktrees = self._graph_view_model.branch_worktrees()
-        previous_bisect = self.bisect.state
-        history_limit = self._graph_view_model.history_limit
-        navigation_tip = self._graph_view_model.navigation_tip
-
-        def read():
-            worker_manager = RepositoryManager(path)
-            try:
-                snapshot = read_worktree_status(worker_manager, selected, staged_side)
-                changes = worker_manager.get_status_from_raw(snapshot.raw_status)
-                staged = CommitPanelViewModel._compute_staged_files_from_raw(snapshot.raw_status)
-                # Sibling reads open their own handles. Finish them before
-                # another worker starts validating/removing a checkout.
-                with common_worktree_lock(worker_manager):
-                    other_worktrees = read_other_worktree_changes(worker_manager)
-                    branch_worktrees = read_branch_worktrees(worker_manager)
-                rows = None
-                error = None
-                # Rebuild only when a WIP count, checkout, branch or HEAD changes.
-                # Ordinary saves and idle ticks must not walk the entire history.
-                if (
-                    len(changes) != previous_count or other_worktrees != previous_worktrees
-                    or branch_worktrees != previous_branch_worktrees
-                ):
-                    rows, error = GraphViewModel._compute_graph(
-                        worker_manager, history_limit=history_limit,
-                        other_worktrees=other_worktrees,
-                        raw_status=snapshot.raw_status,
-                        branch_worktrees=branch_worktrees,
-                        navigation_tip=navigation_tip,
-                    )
-                return (
-                    snapshot, changes, staged, rows, error,
-                    read_conflict_state(worker_manager),
-                    _read_bisect_session(worker_manager, previous_bisect),
-                )
-            finally:
-                worker_manager.close()
-
-        def apply(result):
-            if not isValid(self) or revision != self._worktree_refresh_revision:
-                return
-            self._worktree_refresh_error = ""
-            snapshot, changes, staged, rows, graph_error, conflict_state, bisect_session = result
-            changed = snapshot.raw_status != panel._raw_status
-            if changed:
-                panel.apply_status_data(changes, staged, snapshot.raw_status)
-            elif snapshot.line_stats_version != self._worktree_line_stats_version:
-                panel.refresh_line_stats()
-            self._worktree_line_stats_version = snapshot.line_stats_version
-            if rows is not None:
-                self._graph_view_model.graph_updated.emit(rows)
-            if graph_error is not None:
-                self._log("refresh", f"WIP graph refresh failed: {graph_error}", level="error")
-            self._apply_conflict_state(conflict_state)
-            self._apply_bisect_session(*bisect_session)
-            if (selected, staged_side) == (
-                panel.selected_file(), panel.selected_file_is_staged(),
-            ) and selected is not None:
-                if changed or snapshot.selected_version != self._worktree_selected_version:
-                    self._worktree_selected_version = snapshot.selected_version
-                    panel.recompute_selected_diff()
-
-        def fail(error):
-            if not isValid(self) or revision != self._worktree_refresh_revision:
-                return
-            message = f"Working-tree refresh failed: {error}"
-            if message != self._worktree_refresh_error:
-                self._worktree_refresh_error = message
-                self.error_occurred.emit(message)
-
-        def finish():
-            if not isValid(self):
-                return
-            self._worktree_refresh_worker = None
-            # Leave a full idle interval after a slow scan instead of polling
-            # continuously whenever its duration exceeds the timer interval.
-            if self._worktree_refresh_timer.isActive():
-                self._worktree_refresh_timer.start()
-
-        worker = AsyncWorker(read)
-        self._worktree_refresh_worker = worker
-        worker.signals.finished.connect(apply)
-        worker.signals.failed.connect(fail)
-        worker.signals.lifespan_finished.connect(finish)
-        QThreadPool.globalInstance().start(worker)
 
     @_guard_mutation
     def undo(self) -> None:
@@ -1604,7 +1055,7 @@ class MainViewModel(QObject):
             command, "undo",
         ):
             return
-        if self._async_enabled and self._is_async_redo_candidate(command):
+        if self._async_enabled and command is not None and command.background:
             self._run_async(
                 command, lambda: self._after_history_change(command, undone=True),
                 history_action="undo", log_tag="undo",
@@ -1661,11 +1112,7 @@ class MainViewModel(QObject):
         # Network / long-running commands are redone on the sequential
         # mutation queue (review finding 10): re-running a pull or a
         # rebase must not block the UI thread.
-        if (
-            cmd is not None
-            and self._async_enabled
-            and self._is_async_redo_candidate(cmd)
-        ):
+        if self._async_enabled and cmd is not None and cmd.background:
             self._run_async_redo(cmd)
             return
         try:
@@ -1685,47 +1132,6 @@ class MainViewModel(QObject):
         self._log("redo", "Redo succeeded")
 
     # ----- commit checkout (detached HEAD) ----------------------------
-
-    def checkout_commit(self, sha: str) -> bool:
-        """Switch ``HEAD`` to a specific commit (detached HEAD) via :class:`CheckoutCommitCommand`.
-
-        Refreshes every view on success. :class:`DirtyWorkTreeError` is
-        surfaced through :attr:`error_occurred`.
-
-        Returns ``True`` on success, ``False`` on failure.
-        """
-        if self.remote.tab:
-            self.remote.checkout_commit(sha)
-            return self.remote.writing
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("checkout", f"Checkout commit {sha[:7]!r} failed: no repo", level="error")
-            return False
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is already in progress.")
-            return False
-        if sha == "WIP":
-            self.error_occurred.emit("Cannot checkout the WIP node.")
-            self._log("checkout", "Checkout WIP node rejected", level="warn")
-            return False
-        from src.viewmodels.commands import CheckoutCommitCommand  # local import: avoids cycle
-
-        self._log("checkout", f"Checkout commit {sha[:7]!r} — detached HEAD")
-        self._is_busy = True
-        self.busy_changed.emit(True)
-        command = CheckoutCommitCommand(self._repo_manager, sha)
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("checkout", f"Checkout commit {sha[:7]!r} failed: {exc}", level="error")
-            return False
-        finally:
-            self._is_busy = False
-            self.busy_changed.emit(False)
-        self._refresh_all_views()
-        self._log("checkout", f"Checkout commit {sha[:7]!r} succeeded — detached HEAD")
-        return True
 
     def get_commit_diff_text(self, sha: str) -> str:
         """Return the full unified diff for ``sha`` vs its first parent.
@@ -2099,22 +1505,53 @@ class MainViewModel(QObject):
         self._commit_panel_view_model.refresh_status()
         self._log("gitignore", f"Pattern {pattern!r} added to .gitignore")
 
-    @_guard_mutation
     def delete_file_from_disk(self, path: str) -> None:
-        """Delete a file from disk; refreshes the commit panel after."""
-        if self._repo_manager is None or not self._repo_manager.is_open:
+        self.request_delete_files([path])
+
+    @_guard_mutation
+    def request_delete_files(self, paths: list[str]) -> None:
+        if not self._repo_manager or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
-        self._log("file", f"Deleting {path!r} from disk")
+        generation = self._async_generation
+        if self._async_enabled:
+            root = self._repo_manager.path
+            chosen = tuple(paths)
+
+            def read() -> Deletion:
+                manager = RepositoryManager(root)
+                try:
+                    return review_deletion(manager, list(chosen))
+                finally:
+                    manager.close()
+
+            self._deletion_loader.submit(generation, read)
+            return
         try:
-            from src.core.operations import delete_file_from_disk as _delete
-            _delete(self._repo_manager, path)
+            selection = review_deletion(self._repo_manager, paths)
         except GitError as exc:
             self.error_occurred.emit(str(exc))
-            self._log("file", f"Delete {path!r} failed: {exc}", level="error")
             return
-        self._commit_panel_view_model.refresh_status()
-        self._log("file", f"Deleted {path!r}")
+        self._on_deletion_reviewed(generation, selection)
+
+    @Slot(object, object)
+    def _on_deletion_reviewed(self, generation: int, selection: Deletion) -> None:
+        if generation == self._async_generation and not self._session_disposed:
+            self.deletion_requested.emit((generation, selection))
+
+    @Slot(object, object)
+    def _on_deletion_review_failed(self, generation: int, error: Exception) -> None:
+        if generation == self._async_generation and not self._session_disposed:
+            self.error_occurred.emit(str(error))
+
+    @_guard_mutation
+    def delete_files_from_disk(self, request: tuple[int, Deletion]) -> None:
+        generation, selection = request
+        if generation != self._async_generation or not self._repo_manager:
+            self.error_occurred.emit("The repository changed. Review the files again.")
+            return
+        command = DeleteFilesCommand(self._repo_manager, selection)
+        self._execute_wip_command(command, self._refresh_all_views, "file")
 
     def show_in_folder(self, path: str) -> None:
         """Open the file explorer at ``path`` (or its parent folder)."""
@@ -2138,11 +1575,7 @@ class MainViewModel(QObject):
 
     def copy_file_path(self, path: str) -> None:
         """Copy ``path`` to the system clipboard."""
-        from PySide6.QtWidgets import QApplication
-
-        clipboard = QApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(path)
+        self.copy_to_clipboard(path)
 
     def show_repo_in_folder(self, path: str) -> None:
         """Open the OS file explorer at the repository root *path*.
@@ -2231,520 +1664,9 @@ class MainViewModel(QObject):
 
     def copy_to_clipboard(self, text: str) -> None:
         """Copy arbitrary *text* to the system clipboard."""
-        from PySide6.QtWidgets import QApplication
-
-        clipboard = QApplication.clipboard()
-        if clipboard is not None:
-            clipboard.setText(text)
-
-    # ----- branch commands ---------------------------------------------
-
-    @_guard_mutation
-    def request_checkout_branch(self, name: str) -> None:
-        """Navigate to a branch's worktree, or check it out in the active one.
-
-        User checkout gestures use this entry point. Multi-command workflows
-        keep using checkout_branch so their repository cannot change mid-operation.
-        """
-        from src.core.worktree_status import find_branch_worktree
-
-        manager = self._repo_manager
-        if manager is None or not manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        try:
-            path = find_branch_worktree(manager, name)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("checkout", f"Cannot locate worktree for {name!r}: {exc}", level="error")
-            return
-        if path is not None:
-            self._log("checkout", f"Opening worktree for {name!r}: {path}")
-            self.open_worktree_requested.emit(path)
-            return
-        self.checkout_branch(name)
-
-    def checkout_branch(self, name: str) -> bool:
-        """Switch ``HEAD`` to ``name`` via :class:`CheckoutCommand`.
-
-        Refreshes every view (graph + commit panel + branch panel)
-        on success because a checkout changes the working tree, the
-        status, and the current branch marker in the left panel all
-        at once. :class:`DirtyWorkTreeError` is surfaced through
-        :attr:`error_occurred` so the panel can decide whether to
-        offer a forced checkout (Stage 5+).
-
-        Returns ``True`` on success, ``False`` on failure.
-        """
-        if self.remote.tab:
-            self.remote.checkout_branch(name)
-            return self.remote.writing
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("checkout", f"Checkout {name!r} failed: no repository open", level="error")
-            return False
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is already in progress.")
-            return False
-        from src.viewmodels.commands import CheckoutCommand  # local import: avoids cycle
-
-        self._log("checkout", f"Checkout {name!r} — switching HEAD to refs/heads/{name}")
-        # Log pre-checkout working-tree state for diagnostics.
-        try:
-            status = self._repo_manager.get_raw_status()
-            dirty_pre = [p for p, _ in status.items()]
-            if dirty_pre:
-                self._log(
-                    "checkout",
-                    f"Working tree has {len(dirty_pre)} uncommitted change(s) "
-                    f"before checkout: {', '.join(dirty_pre[:10])}",
-                    level="warn",
-                )
-            else:
-                self._log("checkout", "Working tree clean before checkout")
-        except Exception:
-            pass  # diagnostic only — never block the actual operation
-        self._is_busy = True
-        self.busy_changed.emit(True)
-        command = CheckoutCommand(self._repo_manager, name)
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("checkout", f"Checkout {name!r} failed: {exc}", level="error")
-            return False
-        finally:
-            self._is_busy = False
-            self.busy_changed.emit(False)
-        self._refresh_all_views()
-        self._log("checkout", f"Checkout {name!r} succeeded — HEAD is now {name}")
-        return True
-
-    @_guard_mutation
-    def checkout_remote_branch(self, remote_name: str) -> bool:
-        """Create a local tracking branch from ``remote_name`` and switch to it.
-
-        ``remote_name`` is in the form ``origin/feature``. The remote prefix
-        (e.g. ``origin``) is stripped so the local branch is just ``feature``.
-        If a local branch with that name already exists the checkout proceeds
-        directly; otherwise a branch is created at the remote-tracking tip
-        first.
-
-        Returns ``True`` on success, ``False`` on failure.
-        """
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("checkout",
-                      f"Checkout remote {remote_name!r} failed: no repo", level="error")
-            return False
-        if "/" not in remote_name:
-            self.error_occurred.emit(f"Not a remote branch: {remote_name!r}")
-            return False
-        local_name = remote_name.split("/", 1)[1]
-        self._log("checkout", f"Checkout remote {remote_name!r} -> local {local_name!r}")
-
-        remote_branches = {
-            b.name: b for b in self._repo_manager.branches if b.is_remote
-        }
-        remote_info = remote_branches.get(remote_name)
-        if remote_info is None:
-            self.error_occurred.emit(f"Unknown remote branch: {remote_name!r}")
-            self._log("checkout",
-                      f"Unknown remote branch: {remote_name!r}", level="error")
-            return False
-
-        target_sha = remote_info.target_sha
-
-        existing = {b.name for b in self._repo_manager.branches if not b.is_remote}
-        if local_name not in existing:
-            self._log("checkout",
-                      f"Creating local branch {local_name!r} at {target_sha[:7]}")
-            if not self._create_branch_internal(local_name, target_sha):
-                return False
-
-        return self.checkout_branch(local_name)
-
-    def fetch_and_checkout_remote_branch(
-        self, remote_branch_name: str, *, on_success: Callable[[], None] | None = None,
-    ) -> None:
-        """Fetch, update and check out a tracking branch on the mutation worker.
-
-        ``on_success`` runs on the GUI thread after checkout finishes. Remote
-        drag/drop uses this continuation to start a merge/rebase only on success.
-        """
-        self._run_remote_checkout(remote_branch_name, force=False, on_success=on_success)
-
-    def reset_local_branch_to_remote(self, remote_branch_name: str) -> None:
-        """Fetch and reset the requested local branch after the UI confirmation.
-
-        The command records the old branch tips for Undo. Uncommitted changes
-        discarded by an explicitly requested hard reset cannot be restored.
-        """
-        self._run_remote_checkout(remote_branch_name, force=True)
-
-    def _run_remote_checkout(
-        self, remote_branch_name: str, *, force: bool,
-        on_success: Callable[[], None] | None = None,
-    ) -> None:
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is already in progress.")
-            return
-        if "/" not in remote_branch_name:
-            self.error_occurred.emit(f"Not a remote branch: {remote_branch_name!r}")
-            return
-        from src.viewmodels.commands import FetchAndCheckoutCommand
-
-        command = FetchAndCheckoutCommand(
-            self._repo_manager, remote_branch_name, force=force,
-            ssh_key_path=self._ssh_key_path(),
-        )
-        tag = "reset" if force else "checkout"
-
-        def finished() -> None:
-            self._refresh_all_views()
-            if command.diverged:
-                self._log(tag, f"Local branch diverged from {remote_branch_name}; kept its tip",
-                          level="warn")
-            if on_success is not None:
-                on_success()
-
-        if self._async_enabled:
-            self._run_async(command, finished, log_tag=tag)
-            return
-        self._is_busy = True
-        self.busy_changed.emit(True)
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log(tag, f"Operation failed: {exc}", level="error")
-            return
-        finally:
-            self._is_busy = False
-            self.busy_changed.emit(False)
-        finished()
-
-    def _is_fast_forward(self, old_sha: str, new_sha: str) -> bool:
-        """Return ``True`` if ``new_sha`` is a descendant of ``old_sha``.
-
-        Used to decide whether a remote tracking tip can be applied to
-        a local branch as a fast-forward. ``False`` on any error
-        (missing commit, repo closed, …) so the caller falls back to
-        the safe "leave the local ref alone" path.
-        """
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return False
-        try:
-            return bool(
-                self._repo_manager.repo.descendant_of(new_sha, old_sha),
-            )
-        except (KeyError, ValueError, GitError):
-            return False
-
-    def _move_branch_ref(self, name: str, target_sha: str) -> bool:
-        """Move ``refs/heads/<name>`` to ``target_sha``.
-
-        Pure ref rewrite — no working-tree update. The subsequent
-        :meth:`checkout_branch` call updates the worktree. On failure
-        the error is surfaced via :attr:`error_occurred`.
-        """
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return False
-        try:
-            ref = self._repo_manager.repo.lookup_reference(f"refs/heads/{name}")
-        except KeyError as exc:
-            self.error_occurred.emit(f"Unknown local branch: {name!r}")
-            self._log("branch", f"Cannot fast-forward {name!r}: {exc}", level="error")
-            return False
-        try:
-            ref.set_target(target_sha)
-        except GitError as exc:
-            self.error_occurred.emit(f"Cannot fast-forward {name!r}: {exc}")
-            self._log(
-                "branch",
-                f"Fast-forward of {name!r} to {target_sha[:7]} failed: {exc}",
-                level="error",
-            )
-            return False
-        return True
-
-    @_guard_mutation
-    def create_branch(self, name: str, target_sha: str | None = None) -> None:
-        """Create a local branch via :class:`CreateBranchCommand`."""
-        if self.remote.tab:
-            self.remote.create_branch(name, target_sha)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("branch", f"Create branch {name!r} failed: no repo", level="error")
-            return
-        from src.viewmodels.commands import CreateBranchCommand
-
-        self._log(
-            "branch",
-            f"Creating branch {name!r}"
-            + (f" at {target_sha!r}" if target_sha else " at HEAD"),
-        )
-        command = CreateBranchCommand(self._repo_manager, name, target_sha)
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("branch", f"Create branch {name!r} failed: {exc}", level="error")
-            return
-        # Mark the new branch as a session creation so the graph
-        # widget can keep it visually secondary when several
-        # branches share a commit (the source branch keeps the
-        # prominent chip until a later operation re-orders them).
-        self._recently_created_branches.add(name)
-        self.recently_created_changed.emit(set(self._recently_created_branches))
-        # The GraphViewModel forwards the same payload to the graph
-        # widget. We emit on both so direct subscribers of either
-        # signal observe the update without depending on the chain.
-        self._graph_view_model.update_recently_created(
-            self._recently_created_branches,
-        )
-        self._refresh_all_views()
-        self._log("branch", f"Branch {name!r} created")
-
-    @_guard_mutation
-    def create_worktree_branch(self, name: str, target_sha: str) -> bool:
-        """Create just the ref. A subsequent Add has its own confirmation and Undo."""
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return False
-        if not self._create_branch_internal(name, target_sha):
-            return False
-        self.refresh_state()
-        return True
-
-    def _create_branch_internal(self, name: str, target_sha: str) -> bool:
-        """Create a local branch without refreshing views; returns success flag."""
-        from src.viewmodels.commands import CreateBranchCommand
-
-        command = CreateBranchCommand(self._repo_manager, name, target_sha)
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("branch", f"Create branch {name!r} failed: {exc}", level="error")
-            return False
-        # Mirror the bookkeeping done by :meth:`create_branch`: internal
-        # callers (e.g. fetch→create) should also mark the new branch
-        # as a session creation so the chip-priority logic stays
-        # consistent regardless of which entry point built the branch.
-        self._recently_created_branches.add(name)
-        self.recently_created_changed.emit(set(self._recently_created_branches))
-        self._graph_view_model.update_recently_created(
-            self._recently_created_branches,
-        )
-        self._log("branch", f"Branch {name!r} created at {target_sha[:7]}")
-        return True
-
-    def preview_branch_deletion(
-        self, local: str | None, remote: str | None,
-    ) -> BranchDeletion | None:
-        """Resolve the exact refs, including the remote before any local change."""
-        manager = self._repo_manager
-        if manager is None or not manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return None
-        try:
-            return inspect_branch_deletion(manager, local, remote)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            return None
-
-    @_guard_mutation
-    def delete_branch(
-        self, name: str, force: bool = False, *, expected_sha: str | None = None,
-    ) -> bool:
-        """Delete a local branch via :class:`DeleteBranchCommand`."""
-        if self.remote.tab:
-            self.remote.delete_branch(name, force=force, expected_sha=expected_sha)
-            return self.remote.writing
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return False
-        from src.viewmodels.commands import DeleteBranchCommand
-
-        command = DeleteBranchCommand(
-            self._repo_manager, name, force=force, expected_sha=expected_sha,
-        )
-        self._log("branch", f"Deleting branch {name!r}" + (" (force)" if force else ""))
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("branch", f"Delete branch {name!r} failed: {exc}", level="error")
-            return False
-        self._refresh_all_views()
-        self._log("branch", f"Branch {name!r} deleted")
-        return True
-
-    def delete_remote_branch(self, remote_branch_name: str) -> None:
-        self._delete_branches(None, remote_branch_name)
-
-    def delete_local_and_remote_branch(self, local_name: str, remote_branch_name: str) -> None:
-        self._delete_branches(local_name, remote_branch_name)
-
-    def confirm_branch_deletion(self, plan: BranchDeletion) -> None:
-        """Execute only the targets and commit counts shown in the confirmation."""
-        self._delete_branches(
-            plan.local.name if plan.local else None,
-            plan.remote.tracking.name if plan.remote else None,
-            confirmed=plan,
-        )
-
-    @_guard_mutation
-    def _delete_branches(
-        self, local: str | None, remote: str | None, *, confirmed: BranchDeletion | None = None,
-    ) -> None:
-        from src.viewmodels.commands import DeleteRemoteBranchCommand
-
-        plan = self.preview_branch_deletion(local, remote)
-        if plan is None:
-            return
-        if confirmed is not None and plan != confirmed:
-            self.error_occurred.emit("The repository or branch changed. Review deletion again.")
-            return
-        manager = self._repo_manager
-        generation = self._async_generation
-        if plan.local and not self.delete_branch(
-            plan.local.name, force=bool(confirmed and plan.local.unmerged),
-            expected_sha=plan.local.sha,
-        ):
-            return
-        if plan.remote is None:
-            return
-        command = DeleteRemoteBranchCommand(
-            manager, plan, ssh_key_path=self._ssh_key_path(),
-            timeout=load_push_timeout(load_config(self._config_path or default_config_path())),
-        )
-        # Refresh after the local step emits signals and can change the active tab.
-        if (
-            self._async_generation != generation or self._repo_manager is not manager
-            or manager is None or manager.path != plan.path or self._is_busy
-        ):
-            self.error_occurred.emit(command.failure_message(
-                f"Repository {plan.path} changed or busy. No deletion request was sent.",
-                can_undo=False,
-            ))
-            return
-        if self._async_enabled:
-            self._run_async(command, on_success=self._refresh_all_views, log_tag="branch")
-        else:
-            self._execute_push_sync(command)
-
-    @_guard_mutation
-    def create_tag(
-        self,
-        name: str,
-        target_sha: str,
-        message: str | None = None,
-    ) -> None:
-        """Create a tag (lightweight or annotated) via :class:`CreateTagCommand`."""
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("tag", f"Create tag {name!r} failed: no repo", level="error")
-            return
-        from src.viewmodels.commands import CreateTagCommand
-
-        kind = "annotated tag" if message is not None else "lightweight tag"
-        self._log("tag", f"Creating {kind} {name!r} at {target_sha[:7]}")
-        command = CreateTagCommand(self._repo_manager, name, target_sha, message)
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("tag", f"Create tag {name!r} failed: {exc}", level="error")
-            return
-        self._refresh_all_views()
-        self._log("tag", f"Tag {name!r} created")
-
-    @_guard_mutation
-    def rename_branch(self, old_name: str, new_name: str, force: bool = False) -> None:
-        """Rename a local branch via :class:`RenameBranchCommand`."""
-        if self.remote.tab:
-            self.remote.rename_branch(old_name, new_name, force=force)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        from src.viewmodels.commands import RenameBranchCommand
-
-        self._log("branch", f"Renaming branch {old_name!r} → {new_name!r}")
-        command = RenameBranchCommand(
-            self._repo_manager,
-            old_name,
-            new_name,
-            force=force,
-        )
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log(
-                "branch",
-                f"Rename branch {old_name!r} -> {new_name!r} failed: {exc}",
-                level="error",
-            )
-            return
-        self._refresh_all_views()
-        self._log("branch", f"Branch renamed {old_name!r} → {new_name!r}")
+        self.clipboard_requested.emit(text)
 
     # ----- merge / rebase / cherry-pick / revert -----------------------
-
-    def merge_branch(
-        self, source: str, target: str | None = None, *, no_ff: bool = False,
-    ) -> None:
-        """Merge ``source`` into HEAD (or ``target``) via :class:`MergeCommand`.
-
-        On a conflict the command is **not** pushed onto the undo
-        stack and the VM transitions into the conflict state — the
-        UI can then drive the user through conflict resolution.
-
-        ``no_ff=True`` forces a merge commit even when the source
-        is a fast-forward of HEAD.  The UI uses this for drag-and-
-        drop and context-menu merges so the merge is visible in
-        the graph (a fast-forward would silently move the ref and
-        leave the user with "no commit" on the target branch).
-
-        Large merges (more than ``merge_async_threshold`` files
-        between HEAD and ``source``) are routed through
-        :class:`AsyncWorker` so the UI stays responsive.
-        """
-        if self.remote.tab:
-            self.remote.merge_branch(source, target, no_ff=no_ff)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("merge", f"Merge {source!r} failed: no repository", level="error")
-            return
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is already in progress.")
-            return
-        from src.viewmodels.commands import MergeCommand
-
-        self._log(
-            "merge",
-            f"Merge {source!r}"
-            + (f" into {target!r}" if target else " into current")
-            + (" (no-ff)" if no_ff else ""),
-        )
-        command = MergeCommand(
-            self._repo_manager, source, target=target, no_ff=no_ff,
-        )
-        if self._async_enabled and self._estimate_merge_size(source) > self._merge_async_threshold:
-            self._run_async(
-                command,
-                on_success=lambda: self._refresh_all_views(),
-                log_tag="merge",
-            )
-            return
-        self._execute_merge_sync(command, source, target)
 
     def run_submodule_command(self, command: SubmoduleCommand) -> bool:
         vm = self.submodules
@@ -2900,166 +1822,6 @@ class MainViewModel(QObject):
             self._log(tag, f"Paused at step {command.state.step} of {len(items)}")
         self.refresh_state()
 
-    def rebase_branch(self, upstream: str) -> None:
-        """Rebase the current branch onto ``upstream`` via :class:`RebaseCommand`.
-
-        Rebase is always routed through :class:`AsyncWorker` when
-        ``async_enabled`` is true — it shells out to the ``git`` CLI
-        and can be slow on a long history.
-        """
-        if self.remote.tab:
-            self.remote.rebase_branch(upstream)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("rebase", f"Rebase onto {upstream!r} failed: no repository", level="error")
-            return
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is already in progress.")
-            return
-        from src.viewmodels.commands import RebaseCommand
-
-        self._log("rebase", f"Rebase current branch onto {upstream!r}")
-        command = RebaseCommand(self._repo_manager, upstream)
-        if self._async_enabled:
-            self._run_async(
-                command,
-                on_success=lambda: self._refresh_all_views(),
-                log_tag="rebase",
-            )
-            return
-        self._execute_rebase_sync(command, upstream)
-
-    def _execute_merge_sync(
-        self,
-        command: object,
-        source: str,
-        target: str | None,
-    ) -> None:
-        try:
-            self._command_processor.execute(command)  # type: ignore[arg-type]
-        except MergeConflictError as exc:
-            n = len(exc.conflicting_paths)
-            self._log("merge", f"Merge {source!r} produced conflicts in {n} file(s)", level="warn")
-            self._set_conflict_state(
-                "merge",
-                conflicting_paths=exc.conflicting_paths,
-                source=source,
-                target=exc.target_branch or target,
-                source_oid=exc.source_oid,
-                target_oid=exc.target_oid,
-            )
-            return
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("merge", f"Merge {source!r} failed: {exc}", level="error")
-            return
-        self._refresh_all_views()
-        self._log("merge", f"Merge {source!r} succeeded")
-
-    def _execute_rebase_sync(
-        self,
-        command: object,
-        upstream: str,
-    ) -> None:
-        try:
-            self._command_processor.execute(command)  # type: ignore[arg-type]
-        except RebaseConflictError as exc:
-            self._log("rebase", f"Rebase onto {upstream!r} produced conflicts", level="warn")
-            from src.core.operations import conflicting_paths
-
-            self._set_conflict_state(
-                "rebase",
-                conflicting_paths=conflicting_paths(self._repo_manager),
-                upstream=upstream,
-            )
-            self.error_occurred.emit(str(exc))
-            return
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("rebase", f"Rebase onto {upstream!r} failed: {exc}", level="error")
-            return
-        self._refresh_all_views()
-        self._log("rebase", f"Rebase onto {upstream!r} succeeded")
-
-    def _execute_push_sync(self, command: object) -> None:
-        try:
-            self._command_processor.execute(command)  # type: ignore[arg-type]
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("push", f"Push failed: {exc}", level="error")
-            return
-        self._refresh_all_views()
-        self._log("push", "Push succeeded")
-
-    def _execute_pull_sync(
-        self,
-        command: PullCommand,
-        remote_name: str,
-        refspec: str | None,
-    ) -> None:
-        try:
-            self._command_processor.execute(command)
-        except RebaseConflictError as exc:
-            self._on_async_failed(command, exc, log_tag="pull")
-            return
-        except MergeConflictError as exc:
-            self._log("pull", "Pull produced merge conflicts", level="warn")
-            self._set_conflict_state(
-                "merge",
-                conflicting_paths=exc.conflicting_paths,
-                source=(
-                    f"{remote_name}/{refspec.removeprefix('refs/heads/')}"
-                    if refspec
-                    else f"{remote_name}/{self._current_branch_shorthand()}"
-                ),
-                target=exc.target_branch,
-                source_oid=exc.source_oid,
-                target_oid=exc.target_oid,
-            )
-            return
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("pull", f"Pull failed: {exc}", level="error")
-            return
-        self._after_pull(command)
-        self._log("pull", "Pull succeeded")
-
-    def _after_pull(self, command: PullCommand) -> None:
-        self._invalidate_worktree_refresh()
-        self._refresh_all_views()
-        before, after = command.tips
-        if before and after and self._selected_commit_sha == before:
-            self.set_selected_commit(after)
-
-    def _execute_fetch_sync(self, command: object, silent: bool) -> None:
-        try:
-            self._command_processor.execute(command)  # type: ignore[arg-type]
-        except GitError as exc:
-            if not silent:
-                self.error_occurred.emit(str(exc))
-                self._log("fetch", f"Fetch failed: {exc}", level="error")
-            return
-        self._refresh_all_views()
-        if not silent:
-            self._log("fetch", "Fetch succeeded")
-
-    def _execute_clone_sync(self, url: str, path: str) -> None:
-        try:
-            manager = RepositoryManager()
-            ssh_key = self._ssh_key_path()
-            manager.clone(url, path, ssh_key_path=ssh_key)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("clone", f"Clone failed: {exc}", level="error")
-            return
-        if self._session_bound:
-            manager.close()
-            self.local_cloned.emit(path)
-        else:
-            self.set_repository(manager)
-        self._log("clone", f"Clone finished: {url} → {path}")
-
     def configure_ssh_key(self, private_key: str, public_key: str) -> None:
         """Persist a generated key so the next network operation uses it."""
         try:
@@ -3082,12 +1844,6 @@ class MainViewModel(QObject):
             return None
         key = str(config.get("ssh_private_key", "") or "").strip()
         return key or None
-
-    def _current_branch_shorthand(self) -> str:
-        """Return the current branch shorthand, or ``""`` if unborn / no repo."""
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return ""
-        return self._repo_manager.head_info()[1] or ""
 
     @_guard_mutation
     def cherry_pick(self, sha: str) -> None:
@@ -3346,6 +2102,7 @@ class MainViewModel(QObject):
             return
         cached = self._commit_detail_cache.get(sha)
         if cached is not None:
+            self._detail_loader.invalidate()
             self._commit_detail_cache.move_to_end(sha)
             info, changes, _attr = cached
             self.commit_detail_ready.emit(sha, info, changes)
@@ -3357,46 +2114,25 @@ class MainViewModel(QObject):
             return
 
         repo_path = self._repo_manager.path
-        generation = self._async_generation
-        self._activity_begin()
 
-        def _work(
-            repo_path: str = repo_path,
-            sha: str = sha,
-        ) -> tuple[object, list, BranchAttribution | None]:
-            worker_repo = RepositoryManager()
-            worker_repo.open(repo_path)
+        def _work() -> tuple[object, list, BranchAttribution | None]:
+            worker_repo = RepositoryManager(repo_path)
             try:
                 return MainViewModel._compute_commit_detail(worker_repo, sha)
             finally:
                 worker_repo.close()
 
-        def _on_result(result: object) -> None:
-            if not isValid(self):
-                return
-            self._activity_end()
-            if generation != self._async_generation:
-                return
-            info, changes, attr = result  # type: ignore[misc]
-            self._store_commit_detail(sha, info, changes, attr)
-            self.commit_detail_ready.emit(sha, info, changes)
+        self._detail_loader.submit(sha, _work)
 
-        def _on_failure(exc: object) -> None:
-            if not isValid(self):
-                return
-            self._activity_end()
-            if generation != self._async_generation:
-                return
-            self.error_occurred.emit(str(exc))
+    @Slot(object, object)
+    def _on_detail_loaded(self, sha: str, result: tuple) -> None:
+        info, changes, attr = result
+        self._store_commit_detail(sha, info, changes, attr)
+        self.commit_detail_ready.emit(sha, info, changes)
 
-        worker = AsyncWorker(_work)
-        worker.signals.finished.connect(_on_result)
-        worker.signals.failed.connect(_on_failure)
-        self._active_workers.add(worker)
-        worker.signals.lifespan_finished.connect(
-            lambda w=worker: self._on_async_finished(w),
-        )
-        QThreadPool.globalInstance().start(worker)
+    @Slot(object, object)
+    def _on_detail_failed(self, sha: str, error: object) -> None:
+        self.error_occurred.emit(str(error))
 
     def set_image_diff_enabled(self, enabled: bool) -> None:
         """Route existing WIP and commit gestures to a two-sided viewer when available."""
@@ -3720,67 +2456,6 @@ class MainViewModel(QObject):
             return
         succeeded()
 
-    @_guard_mutation
-    def abort_revert(self) -> None:
-        """Cancel the pending revert through the mutation command processor."""
-        if self.remote.tab:
-            self.remote.abort_operation("revert")
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        from src.viewmodels.commands import AbortRevertCommand
-
-        self._execute_revert_command(AbortRevertCommand(self._repo_manager))
-
-    def abort_merge(self) -> None:
-        """Abort the in-progress merge (``git merge --abort``).
-
-        Not a :class:`GitCommand` — this is a runtime escape hatch, not
-        a step in the undo history. Clears the conflict state on
-        success.
-        """
-        if self.remote.tab:
-            self.remote.abort_operation("merge")
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        from src.core.operations import abort_merge as core_abort_merge
-
-        self._log("merge", "Aborting in-progress merge")
-        try:
-            core_abort_merge(self._repo_manager)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("merge", f"Abort merge failed: {exc}", level="error")
-            return
-        self._clear_conflict_state()
-        self._refresh_all_views()
-        self._log("merge", "Merge aborted")
-
-    def abort_rebase(self) -> None:
-        """Abort the in-progress rebase (``git rebase --abort``)."""
-        if self.remote.tab:
-            self.remote.abort_operation("rebase")
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is in progress.")
-            return
-        if self._resume_interactive_rebase(abort=True):
-            return
-        self._log("rebase", "Aborting in-progress rebase")
-
-        def aborted() -> None:
-            self._clear_conflict_state()
-            self._refresh_all_views()
-            self._log("rebase", "Rebase aborted")
-
-        self._execute_wip_command(AbortRebaseCommand(self._repo_manager), aborted, "rebase")
-
     # ----- stash: push / pop / apply / drop -----------------------------
 
     def _report_stash_save_error(
@@ -3831,89 +2506,40 @@ class MainViewModel(QObject):
         return True
 
     def stash_pop(self, index: int = 0) -> bool:
-        """Apply and drop the stash at ``index`` via :class:`StashPopCommand`."""
         if self.remote.tab:
             return self.remote.stash_pop(index)
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("stash", f"Stash pop @{index} failed: no repository", level="error")
-            return False
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is already in progress.")
-            return False
-        from src.viewmodels.commands import StashPopCommand
-
-        self._log("stash", f"Stash pop @{{{index}}}")
-        command = StashPopCommand(self._repo_manager, index)
-        try:
-            self._command_processor.execute(command)
-        except MergeConflictError as exc:
-            # Pop left conflicts — surface them to the user.
-            self.error_occurred.emit(str(exc))
-            self._log("stash", "Stash pop produced conflicts", level="warn")
-            self._refresh_all_views()
-            return False
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("stash", f"Stash pop failed: {exc}", level="error")
-            return False
-        self._refresh_all_views()
-        self._log("stash", f"Stash pop @{{{index}}} succeeded")
-        return True
+        return self._run_stash_action(StashPopCommand, index)
 
     def stash_apply(self, index: int = 0) -> bool:
-        """Apply the stash at ``index`` without dropping it via :class:`StashApplyCommand`."""
         if self.remote.tab:
             return self.remote.stash_apply(index)
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("stash", f"Stash apply @{index} failed: no repository", level="error")
-            return False
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is already in progress.")
-            return False
-        from src.viewmodels.commands import StashApplyCommand
-
-        self._log("stash", f"Stash apply @{{{index}}}")
-        command = StashApplyCommand(self._repo_manager, index)
-        try:
-            self._command_processor.execute(command)
-        except MergeConflictError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("stash", "Stash apply produced conflicts", level="warn")
-            self._refresh_all_views()
-            return False
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("stash", f"Stash apply failed: {exc}", level="error")
-            return False
-        self._refresh_all_views()
-        self._log("stash", f"Stash apply @{{{index}}} succeeded")
-        return True
+        return self._run_stash_action(StashApplyCommand, index)
 
     def stash_drop(self, index: int = 0) -> bool:
-        """Drop the stash at ``index`` via :class:`StashDropCommand`."""
         if self.remote.tab:
             return self.remote.stash_drop(index)
+        return self._run_stash_action(StashDropCommand, index)
+
+    def _run_stash_action(self, action: type[SelectedStashCommand], index: int) -> bool:
+        """Pin the selected stash now. The worker rechecks its OID before writing."""
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
-            self._log("stash", f"Stash drop @{index} failed: no repository", level="error")
             return False
         if self._is_busy:
             self.error_occurred.emit("Another operation is already in progress.")
             return False
-        from src.viewmodels.commands import StashDropCommand
-
-        self._log("stash", f"Stash drop @{{{index}}}")
-        command = StashDropCommand(self._repo_manager, index)
+        command = action(self._repo_manager, index)
         try:
+            if self._async_enabled:
+                command.pin_local_entry()
+                self._run_async(command, self._refresh_all_views, log_tag="stash")
+                return self._is_busy
             self._command_processor.execute(command)
         except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("stash", f"Stash drop failed: {exc}", level="error")
+            self._on_async_failed(command, exc, log_tag="stash")
             return False
         self._refresh_all_views()
-        self._log("stash", f"Stash drop @{{{index}}} succeeded")
+        self._log("stash", f"{command.name} succeeded")
         return True
 
     def stash_push_staged(self, message: str = "WIP staged") -> bool:
@@ -3957,1001 +2583,28 @@ class MainViewModel(QObject):
 
     @_guard_mutation
     def apply_stash_file(self, stash_sha: str, path: str) -> None:
-        """Apply a single file from the stash identified by ``stash_sha``.
-
-        Reads the file's content from the stash commit and writes it to
-        the working tree. The file is also staged so the user can review
-        and commit it.
-        """
+        """Apply and stage a single reviewed stash file."""
         if self.remote.tab:
             self.remote.apply_stash_file(stash_sha, path)
             return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        from src.core.operations import apply_file_from_stash
-
-        self._log("stash", f"Apply file {path!r} from stash {stash_sha[:8]!r}")
-        try:
-            apply_file_from_stash(self._repo_manager, stash_sha, path)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("stash", f"Apply stash file {path!r} failed: {exc}", level="error")
-            return
-        self._commit_panel_view_model.refresh_status()
-        self._log("stash", f"Applied {path!r} from stash {stash_sha[:8]!r}")
+        self._apply_local_stash_files(stash_sha, [path])
 
     @_guard_mutation
     def apply_stash_files(self, stash_sha: str, paths: list[str]) -> None:
-        """Apply several files from the stash in one batch.
-
-        Multi-file counterpart of :meth:`apply_stash_file`. Each path is
-        applied in turn; the first failure surfaces through
-        :attr:`error_occurred` and the loop stops so the user can react
-        before the working tree is half-overwritten. The status is
-        refreshed once at the end (instead of once per file) so a
-        large batch does not stall the UI.
-
-        The right-click *Apply N stashed files* action in the
-        commit-detail panel routes through this verb.
-        """
+        """Apply and stage the entire selection as a single undoable command."""
         if self.remote.tab:
             self.remote.apply_stash_files(stash_sha, paths)
             return
+        self._apply_local_stash_files(stash_sha, paths)
+
+    def _apply_local_stash_files(self, stash_sha: str, paths: list[str]) -> None:
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
             return
         if not paths:
             return
-        from src.core.operations import apply_file_from_stash
-
-        self._log(
-            "stash",
-            f"Apply {len(paths)} file(s) from stash {stash_sha[:8]!r}: "
-            f"{', '.join(paths[:6])}"
-            + ("…" if len(paths) > 6 else ""),
-        )
-        applied: list[str] = []
-        for path in paths:
-            try:
-                apply_file_from_stash(self._repo_manager, stash_sha, path)
-            except GitError as exc:
-                self.error_occurred.emit(str(exc))
-                self._log(
-                    "stash",
-                    f"Apply stash file {path!r} failed after "
-                    f"{len(applied)} successful apply(ies): {exc}",
-                    level="error",
-                )
-                return
-            applied.append(path)
-        self._commit_panel_view_model.refresh_status()
-        self._log(
-            "stash",
-            f"Applied {len(applied)} file(s) from stash {stash_sha[:8]!r}",
-        )
-
-    # ----- remotes: push / pull / fetch / add / remove / clone ---------
-
-    def remote_targets(self) -> RemoteTargets:
-        """One source of truth for menu labels, toolbar actions and the timer."""
-        if self.remote.tab:
-            return self.remote.remote_targets()
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return RemoteTargets()
-        try:
-            return remote_targets(self._repo_manager)
-        except GitError as exc:
-            self._log("remote", str(exc), level="error")
-            return RemoteTargets(push_error=str(exc))
-
-    def remote_commit_counts(self, targets: RemoteTargets) -> tuple[int | None, int | None]:
-        """Return incoming and outgoing counts only for a matching tracking ref."""
-        if not targets.branch or not targets.fetch or not targets.upstream:
-            return None, None
-        upstream = f"{targets.fetch}/{targets.upstream}"
-        panel = self.remote.branches if self.remote.tab else self._branch_panel_view_model
-        head = panel.current_branch()
-        if not head or head.name != targets.branch or head.upstream != upstream:
-            return None, None
-        # A fork can pull from upstream/main but push to origin/topic.
-        same_target = (targets.push_remote == targets.fetch
-                       and targets.push_branch == targets.upstream)
-        return head.behind, head.ahead if same_target else None
-
-    @staticmethod
-    def remote_action_labels(targets: RemoteTargets) -> dict[str, str]:
-        push_label = "Push"
-        if targets.push_branch:
-            push_label = f"Push to {targets.push_remote}/{targets.push_branch}"
-        elif targets.branch and not targets.upstream:
-            push_label = "Publish Branch…"
-        return {
-            "fetch": f"Fetch from {targets.fetch}" if targets.fetch else "Fetch",
-            "pull": f"Pull from {targets.fetch}/{targets.upstream}" if targets.upstream else "Pull",
-            "push": push_label,
-        }
-
-    def run_remote_action(self, action: str, shown: RemoteTargets) -> None:
-        """Never silently substitute a different destination after opening a menu."""
-        if shown != self.remote_targets():
-            self.error_occurred.emit("Remote settings or branch changed. Review the target again.")
-            if not self.remote.tab:
-                self._branch_panel_view_model.refresh()
-            return
-        if action == "fetch":
-            if not shown.fetch:
-                self.error_occurred.emit("Choose a remote or set an upstream before fetching.")
-                return
-            self.fetch_changes(shown.fetch)
-        elif action == "pull":
-            if not shown.upstream:
-                self.error_occurred.emit("Check out a branch with a configured upstream to pull.")
-                return
-            self.request_pull(shown)
-        elif action == "push":
-            if shown.branch and not shown.upstream:
-                self.request_branch_publication()
-                return
-            if not shown.push_remote:
-                self.error_occurred.emit(
-                    shown.push_error or "Check out a local branch before pushing.",
-                )
-                return
-            self.push_changes(shown.push_remote, shown.push_refspec)
-
-    def request_branch_publication(self) -> None:
-        """Ask the UI for an explicit new destination, without making a network request."""
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is in progress.")
-            return
-        manager = self._repo_manager
-        if self.remote.tab:
-            if not self.remote.can_write:
-                self.error_occurred.emit("Wait for the current operation or refresh first.")
-                return
-            manager = self.remote.snapshot.manager
-        if manager is None:
-            self.error_occurred.emit("No repository open.")
-            return
-        try:
-            source = publication_source(manager)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            return
-        self.publication_requested.emit(PublicationRequest(self._async_generation, source))
-
-    @_guard_mutation
-    def publish_branch(
-        self, request: PublicationRequest, remote: str, branch: str, *, set_upstream: bool = False,
-    ) -> None:
-        manager = self._repo_manager
-        if self.remote.tab and self.remote.snapshot:
-            manager = self.remote.snapshot.manager
-        if (
-            manager is None or not manager.is_open or request.generation != self._async_generation
-            or request.source.path != manager.path
-        ):
-            self.error_occurred.emit("Repository changed. Review publication again.")
-            return
-        error = request.validation_error(remote, branch)
-        if error:
-            self.error_occurred.emit(error)
-            return
-        if self.remote.tab:
-            self.remote.publish_branch(request.source, remote, branch, set_upstream=set_upstream)
-            return
-        command = PublishBranchCommand(
-            manager, request.source, remote, branch, set_upstream=set_upstream,
-            ssh_key_path=self._ssh_key_path(),
-            timeout=load_push_timeout(load_config(self._config_path or default_config_path())),
-        )
-        self._log("push", f"{command.name} at {request.source.sha[:12]}")
-
-        def published() -> None:
-            self._refresh_all_views()
-            if command.warning:
-                self.error_occurred.emit(command.warning)
-                self._log("push", command.warning, level="warn")
-                return
-            result = f"Published {request.source.branch} to {remote}/{branch}."
-            if set_upstream:
-                result += " Upstream set."
-            self._log("push", result)
-            self.branch_published.emit(result)
-
-        if self._async_enabled:
-            self._run_async(command, published, log_tag="push")
-            return
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("push", str(exc), level="error")
-            return
-        published()
-
-    def push_changes(
-        self,
-        remote_name: str | None = None,
-        refspec: str | None = None,
-    ) -> None:
-        """Push ``refspec`` to ``remote_name`` via :class:`PushCommand`.
-
-        Always routed through :class:`AsyncWorker` when
-        ``async_enabled`` is true (per DEVELOPMENT_RULES.md §3 — push
-        is a network op and must not block the UI thread). On success
-        the views are refreshed; on failure the error is surfaced via
-        :attr:`error_occurred` and the command is not pushed.
-        """
-        if self.remote.tab:
-            self.remote.push_changes(remote_name, refspec)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("push", f"Push to {remote_name!r} failed: no repository", level="error")
-            return
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is already in progress.")
-            return
-
-        if remote_name is None:
-            target = self.remote_targets()
-            if not target.push_remote:
-                self.error_occurred.emit(
-                    target.push_error or "Check out a local branch before pushing.",
-                )
-                return
-            remote_name = target.push_remote
-            refspec = refspec or target.push_refspec
-        spec = refspec or "HEAD"
-        destination = spec.rsplit(":", 1)[-1].removeprefix("refs/heads/")
-        self._log("push", f"Push to {remote_name}/{destination} ({spec})")
-        command = PushCommand(
-            self._repo_manager, remote_name, refspec, ssh_key_path=self._ssh_key_path(),
-            timeout=load_push_timeout(load_config(self._config_path or default_config_path())),
-        )
-        if self._async_enabled:
-            self._run_async(
-                command,
-                on_success=lambda: self._refresh_all_views(),
-                log_tag="push",
-            )
-            return
-        self._execute_push_sync(command)
-
-    @_guard_mutation
-    def request_pull(self, shown: RemoteTargets) -> None:
-        """Fetch the displayed source once before asking how to integrate it."""
-        if self.remote.tab:
-            if self._pending_pull is not None:
-                self.error_occurred.emit("Finish reviewing the current pull first.")
-                return
-            self.remote.request_pull(shown)
-            return
-        manager = self._repo_manager
-        if not manager or not manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        if manager.cli:
-            self.error_occurred.emit("Pull is unavailable for SHA-256 repositories.")
-            return
-        if self._pending_pull is not None:
-            self.error_occurred.emit("Finish reviewing the current pull first.")
-            return
-        if not shown.fetch or not shown.upstream:
-            self.error_occurred.emit("Check out a branch with a configured upstream to pull.")
-            return
-        command = PreparePullCommand(manager, shown, self._ssh_key_path())
-        self._log("pull", f"Fetching {shown.fetch}/{shown.upstream} for review")
-
-        def fetched() -> None:
-            # Fetch changes the graph and tracking refs even on Cancel.
-            self._refresh_all_views()
-            if manager is self._repo_manager and command.preview is not None:
-                self._pending_pull = command.preview
-                self.pull_preview_ready.emit(command.preview)
-
-        if self._async_enabled:
-            self._run_async(command, fetched, log_tag="pull")
-            return
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("pull", str(exc), level="error")
-            return
-        fetched()
-
-    def cancel_pull(self, preview: PullPreview) -> None:
-        if self._pending_pull is preview:
-            self._pending_pull = None
-            if self._refresh_pending:
-                QTimer.singleShot(0, self._retry_pending_refresh)
-
-    @_guard_mutation
-    def apply_pull(self, preview: PullPreview, strategy: str) -> None:
-        """Consume this review once. The worker verifies both tips and the checkout again."""
-        if (preview is not self._pending_pull or preview is None
-                or not (self._repo_manager or self.remote.tab)):
-            self.error_occurred.emit("Pull review expired. Review the current branch again.")
-            return
-        self._pending_pull = None
-        if self.remote.tab:
-            self.remote.apply_pull(preview, strategy)
-            return
-        self._start_pull(
-            preview.remote, f"refs/heads/{preview.upstream}", strategy, preview=preview,
-        )
-        if not self._is_busy and self._refresh_pending:
-            QTimer.singleShot(0, self._retry_pending_refresh)
-
-    def pull_changes(
-        self,
-        remote_name: str | None = None,
-        refspec: str | None = None,
-        *,
-        strategy: str = "merge",
-    ) -> None:
-        """Programmatic Pull. Interactive callers use request_pull and apply_pull."""
-        if self.remote.tab:
-            if self._pending_pull is not None:
-                self.error_occurred.emit("Finish reviewing the current pull first.")
-                return
-            self.remote.pull_changes(remote_name, refspec, strategy=strategy)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("pull", f"Pull from {remote_name!r} failed: no repository", level="error")
-            return
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is already in progress.")
-            return
-        if self._pending_pull is not None:
-            self.error_occurred.emit("Finish reviewing the current pull first.")
-            return
-        if self._repo_manager.cli:
-            self.error_occurred.emit("Pull is unavailable for SHA-256 repositories.")
-            return
-        if remote_name is None:
-            target = self.remote_targets()
-            if not target.fetch or not target.upstream:
-                self.error_occurred.emit("Check out a branch with a configured upstream to pull.")
-                return
-            remote_name = target.fetch
-            refspec = refspec or f"refs/heads/{target.upstream}"
-        self._start_pull(remote_name, refspec, strategy)
-
-    def _start_pull(
-        self, remote_name: str, refspec: str | None, strategy: str,
-        *, preview: PullPreview | None = None,
-    ) -> None:
-        spec = refspec or "HEAD"
-        source = f"{remote_name}/{spec.removeprefix('refs/heads/')}"
-        self._log("pull", f"Pull from {source} ({strategy})")
-        command = PullCommand(
-            self._repo_manager, remote_name, refspec, strategy=strategy, preview=preview,
-            ssh_key_path=None if preview else self._ssh_key_path(),
-        )
-        if self._async_enabled:
-            self._run_async(
-                command,
-                on_success=lambda: self._after_pull(command),
-                log_tag="pull",
-            )
-            return
-        self._execute_pull_sync(command, remote_name, refspec)
-
-    def fetch_changes(
-        self,
-        remote_name: str | None = None,
-        refspec: str | None = None,
-        *,
-        silent: bool = False,
-    ) -> None:
-        """Fetch ``refspec`` from ``remote_name`` via :class:`FetchCommand`.
-
-        Always routed through :class:`AsyncWorker` when
-        ``async_enabled`` is true. ``silent=True`` (used by the auto-
-        fetch timer) suppresses the error signal — a background fetch
-        failure is logged, not flashed in front of the user.
-        """
-        if self.remote.tab:
-            self.remote.fetch_changes(remote_name, refspec)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            if not silent:
-                self.error_occurred.emit("No repository open.")
-            return
-        if self._is_busy:
-            if not silent:
-                self.error_occurred.emit("Another operation is in progress.")
-            return
-
-        if remote_name is None:
-            remote_name = self.remote_targets().fetch
-            if remote_name is None:
-                if not silent:
-                    self.error_occurred.emit("Choose a remote or set an upstream before fetching.")
-                return
-        spec = refspec or "all"
-        if not silent:
-            self._log("fetch", f"Fetch from {remote_name} ({spec})")
-        command = FetchCommand(
-            self._repo_manager, remote_name, refspec, ssh_key_path=self._ssh_key_path(),
-        )
-        if self._async_enabled:
-            self._run_async(
-                command,
-                on_success=lambda: self._refresh_all_views(),
-                silent_on_failure=silent,
-                log_tag="fetch" if not silent else "",
-            )
-            return
-        self._execute_fetch_sync(command, silent)
-
-    def add_remote(self, name: str, url: str) -> None:
-        """Add a remote in the current repository's session."""
-        if self.remote.tab:
-            self.remote.add_remote(name, url)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        from src.viewmodels.commands import AddRemoteCommand
-
-        self._log("remote", f"Add remote {name!r} → {url}")
-        command = AddRemoteCommand(self._repo_manager, name, url)
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("remote", f"Add remote {name!r} failed: {exc}", level="error")
-            return
-        self._branch_panel_view_model.refresh()
-        self._log("remote", f"Remote {name!r} added")
-
-    def remove_remote(self, name: str) -> None:
-        """Remove a remote in the current repository's session."""
-        if self.remote.tab:
-            self.remote.remove_remote(name)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        from src.viewmodels.commands import RemoveRemoteCommand
-
-        self._log("remote", f"Remove remote {name!r}")
-        command = RemoveRemoteCommand(self._repo_manager, name)
-        try:
-            self._command_processor.execute(command)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("remote", f"Remove remote {name!r} failed: {exc}", level="error")
-            return
-        self._branch_panel_view_model.refresh()
-        self._log("remote", f"Remote {name!r} removed")
-
-    def list_remotes(self) -> list[RemoteInfo]:
-        """Return a snapshot of the configured remotes, or ``[]`` if none."""
-        if self.remote.tab:
-            return self.remote.list_remotes()
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return []
-        from src.core.operations import list_remotes
-
-        try:
-            return list_remotes(self._repo_manager)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            return []
-
-    @_guard_mutation
-    def clone_remote(self, target: SshTarget, remote_path: str, url: str) -> None:
-        """Create a checkout on the chosen host. Only the UI opens the resulting tab."""
-        config = self.remote.remote_settings
-        command = RemoteCloneCommand(
-            target, remote_path, url, config["remote_call_timeout_s"],
-            config["remote_op_timeout_s"], config["remote_control_master"],
-        )
-        self._run_async(
-            command, lambda: self.remote_cloned.emit(target, remote_path), log_tag="remote clone",
-        )
-
-    def clone_repository(self, url: str, path: str) -> None:
-        """Clone ``url`` to ``path`` via :class:`RepositoryManager.clone`.
-
-        Routed through :class:`AsyncWorker` so a slow clone does not
-        freeze the UI. On success the new repository is opened
-        automatically; on failure the error is surfaced via
-        :attr:`error_occurred` and no repository is bound.
-
-        R2.2 C7 — the captured generation token bumps on every
-        :meth:`set_repository`; if the user opens a *different*
-        repository while the clone is in flight, the worker's late
-        result is dropped silently instead of overwriting the new
-        VM state.
-        """
-        if self._session_disposed:
-            return
-        if self._is_busy:
-            self.error_occurred.emit("Another operation is already in progress.")
-            return
-        self._log("clone", f"Cloning {url} → {path}")
-        if not self._async_enabled:
-            self._execute_clone_sync(url, path)
-            return
-        # Capture generation so a late-arriving success/failure does
-        # not bleed into the VM after the user opened a different
-        # repo (R2.2 C7).
-        generation = self._async_generation
-
-        def _work() -> None:
-            manager = RepositoryManager()
-            ssh_key = self._ssh_key_path()
-            try:
-                manager.clone(url, path, ssh_key_path=ssh_key)
-            finally:
-                manager.close()
-
-        def _on_success(_: object) -> None:
-            self._on_async_finished(worker)
-            if not isValid(self) or generation != self._async_generation:
-                # Stale — drop silently.
-                return
-            if self._session_bound:
-                self._log("clone", f"Clone finished: {url} → {path}")
-                self.local_cloned.emit(path)
-                return
-            try:
-                manager = RepositoryManager(path)
-            except (RepositoryNotFoundError, GitError) as exc:
-                self.error_occurred.emit(str(exc))
-                self._log("clone", f"Clone succeeded but open failed: {exc}", level="error")
-                return
-            # The async worker has already returned; pass ``force=True``
-            # so the (defensive) busy-guard does not refuse our own
-            # success-handler call site.
-            self.set_repository(manager, force=True)
-            self._log("clone", f"Clone finished: {url} → {path}")
-
-        def _on_failure(exc: object) -> None:
-            self._on_async_finished(worker)
-            if not isValid(self) or generation != self._async_generation:
-                # Stale — drop silently.
-                return
-            self.error_occurred.emit(str(exc))
-            self._log("clone", f"Clone failed: {exc}", level="error")
-
-        worker = AsyncWorker(_work)
-        worker.signals.finished.connect(_on_success)
-        worker.signals.failed.connect(_on_failure)
-        self._active_workers.add(worker)
-        worker.signals.lifespan_finished.connect(
-            lambda w=worker: self._on_async_finished(w),
-        )
-        self._mutation_worker = worker
-        self.active_remote_operation = "clone"
-        self._is_busy = True
-        self.busy_changed.emit(True)
-        self._mutation_pool.start(worker)
-
-    # ----- auto-fetch timer --------------------------------------------
-
-    def set_auto_fetch_enabled(self, enabled: bool) -> None:
-        """Enable / disable the auto-fetch timer at runtime."""
-        self._auto_fetch_enabled = enabled
-        self._update_auto_fetch_timer()
-
-    def is_auto_fetch_enabled(self) -> bool:
-        return self._auto_fetch_enabled
-
-    def set_auto_fetch_interval_ms(self, interval_ms: int) -> None:
-        """Update the auto-fetch interval and restart the timer if active."""
-        if interval_ms <= 0:
-            # Treat as "disabled" — guard against config corruption.
-            self._auto_fetch_enabled = False
-            self._auto_fetch_interval_ms = 60_000
-        else:
-            self._auto_fetch_interval_ms = interval_ms
-        self._auto_fetch_timer.setInterval(self._auto_fetch_interval_ms)
-        self._update_auto_fetch_timer()
-
-    def _update_auto_fetch_timer(self) -> None:
-        """Start the timer iff a repository is open and the user opted in."""
-        if (
-            self._auto_fetch_enabled
-            and self._repo_manager is not None
-            and self._repo_manager.is_open
-            and self._auto_fetch_interval_ms > 0
-        ):
-            if not self._auto_fetch_timer.isActive():
-                self._auto_fetch_timer.start()
-        elif self._auto_fetch_timer.isActive():
-            self._auto_fetch_timer.stop()
-
-    def _on_auto_fetch_tick(self) -> None:
-        """Fetch the upstream remote, or the only configured remote, silently.
-
-        Skipped when the working tree has uncommitted changes — a fetch
-        into a dirty tree is pointless (the user cannot see the result
-        until they commit or stash) and on large repos the status check
-        may be slow enough to cause a UI hiccup.
-        """
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return
-        if (self._is_busy or self._pending_pull is not None
-                or self._command_processor.sequence_active):
-            return
-        try:
-            if self._repo_manager.get_raw_status():
-                return  # working tree is dirty — skip auto-fetch
-        except Exception:
-            pass
-        remote = self.remote_targets().fetch
-        if remote:
-            self.fetch_changes(remote, silent=True)
-
-    @_guard_mutation
-    def resolve_conflict(self, path: str, resolution: str) -> None:
-        """Write ``resolution`` to ``path``, stage it, and check for more conflicts.
-
-        When all conflicts in the current operation are resolved:
-
-        * **merge** — finalize via :func:`complete_merge` (creates the
-          merge commit with the standard message).
-        * **rebase** — continue via :func:`complete_rebase_continue`.
-          If more commits still conflict, the conflict state is left
-          in place so the user can resolve the next round.
-        * **revert from the graph** — commit the resolved inverse;
-          Continue also accepts files resolved with an external editor.
-        * **cherry-pick / staging-only revert** — clear the conflict
-          state and let the user commit through the normal commit panel.
-
-        On errors the failure is surfaced through
-        :attr:`error_occurred` and the conflict state is unchanged.
-        """
-        self.resolve_conflict_bytes(path, resolution.encode("utf-8"))
-
-    @_guard_mutation
-    def resolve_conflict_bytes(self, path: str, resolution: bytes, *, snapshot=None) -> bool:
-        """Stage exact bytes through a command, retaining encoding and line endings.
-
-        The editor passes its original snapshot to reject external changes made
-        while the draft was open. A failed save leaves that draft in the dialog.
-        """
-        if self.remote.tab:
-            return self.remote.resolve_conflict_bytes(path, resolution, snapshot=snapshot)
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return False
-        if self._conflict_state is None:
-            self.error_occurred.emit("No conflict in progress.")
-            return False
-        if self._repo_manager.path is None:
-            self.error_occurred.emit("Repository has no working directory.")
-            return False
-        if error := (self._conflict_state.get("interactive_rebase_error")
-                     or self._conflict_state.get("patch_series_error")):
-            self.error_occurred.emit(error)
-            return False
-        if self.interactive_rebase_mutating or self.patch_mutating:
-            self.error_occurred.emit("Wait for the current step to finish.")
-            return False
-        from src.core.conflict_resolution import load_conflict
-        from src.viewmodels.commands import ResolveConflictCommand
-
-        self._log("conflict", f"Resolving conflict in {path!r}")
-
-        try:
-            if series := self._conflict_state.get("patch_series"):
-                from src.core.patch_series import read_patch_series
-
-                if read_patch_series(self._repo_manager) != series:
-                    raise GitError("The patch series changed. Refresh the repository.")
-            if expected := self._conflict_state.get("interactive_rebase"):
-                from src.core.interactive_rebase import read_interactive_rebase
-
-                if read_interactive_rebase(self._repo_manager) != expected:
-                    raise GitError("The rebase step changed. Refresh the repository.")
-            snapshot = snapshot or load_conflict(self._repo_manager, path)
-            if snapshot.path != path:
-                raise GitError("The resolution belongs to a different file.")
-            self._command_processor.execute(
-                ResolveConflictCommand(self._repo_manager, snapshot, resolution),
-            )
-        except GitError as exc:
-            self.error_occurred.emit(f"Failed to resolve {path!r}: {exc}")
-            self._log("conflict", f"Failed to write resolution for {path!r}: {exc}", level="error")
-            return False
-
-        self._finalize_resolved_path(path)
-        return True
-
-    def _finalize_resolved_path(self, path: str) -> None:
-        """Drop ``path`` from the conflict list; finish the op when done."""
-        from src.core.operations import conflicting_paths
-
-        try:
-            paths = conflicting_paths(self._repo_manager)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            return
-        self._conflict_state["conflicting_paths"] = paths
-        self._discard_conflict_editors(keep=paths)
-        self.conflict_state_changed.emit(dict(self._conflict_state))
-        if paths:
-            self._commit_panel_view_model.refresh_status()
-            self._log("conflict", f"Still {len(paths)} conflicting file(s) remaining")
-            return
-
-        operation = self._conflict_state.get("operation")
-        if operation == "merge":
-            # Prefer the recorded source *OID* — a ref name could have
-            # been moved by a fetch while the merge sat unresolved.
-            source = self._conflict_state.get("source_oid") or self._conflict_state.get(
-                "source",
-            )
-            if not source:
-                self.error_occurred.emit(
-                    "Merge context is missing; cannot complete the merge. "
-                    "Abort the merge and retry the operation.",
-                )
-                self._log("merge", "Complete merge failed: no source in conflict state",
-                          level="error")
-                return
-            # Route the completion through the CommandProcessor so the
-            # finished merge is undoable as its own command (review
-            # finding: a merge completed after conflict resolution used
-            # to be invisible to Undo).
-            parent_oid = self._conflict_state.get("target_oid") or str(
-                self._repo_manager.repo.head.target,
-            )
-            self.complete_merge_after_conflict(
-                source,
-                parent_oid=parent_oid,
-                target=self._conflict_state.get("target"),
-            )
-            return
-        if operation == "am":
-            self._resume_patch_series()
-            return
-        if operation == "rebase":
-            if self._resume_interactive_rebase():
-                return
-            command = ContinueRebaseCommand(self._repo_manager)
-
-            def continued() -> None:
-                self._restore_in_progress_operation()
-                self._refresh_all_views()
-                message = "Rebase continued" if self._conflict_state else "Rebase completed"
-                self._log("rebase", message)
-
-            if self._async_enabled:
-                self._run_async(command, continued, log_tag="rebase")
-                return
-            try:
-                self._command_processor.execute(command)
-            except GitError as exc:
-                self._on_async_failed(command, exc, log_tag="rebase")
-                return
-            continued()
-            return
-        if operation == "revert" and self._conflict_state.get("auto_commit"):
-            from src.viewmodels.commands import RevertCommitCommand
-
-            config = load_config(self._config_path or default_config_path())
-            self._execute_revert_command(RevertCommitCommand(
-                self._repo_manager, self._conflict_state["sha"], continue_revert=True,
-                author=load_author_signature(config),
-            ))
-            return
-        if operation in ("cherry-pick", "revert"):
-            self._clear_conflict_state()
-            self._commit_panel_view_model.refresh_status()
-            self._log(operation, f"{operation} conflict resolved — staged, ready for commit")
-            return
-        self._clear_conflict_state()
-        self._refresh_all_views()
-
-    def request_continue_operation(self) -> None:
-        """Keep one Continue click made during the activation refresh.
-
-        Only the read-only repository load can defer this intent. Mutating
-        operations still go through the normal busy guard. Bind the request
-        to the repository and operation the user saw, and recheck Git before
-        executing it so an externally completed merge is never repeated.
-        """
-        if self._repo_load_worker is None:
-            self.continue_operation()
-            return
-        if self._continue_after_repo_load is not None:
-            return
-        manager = self._repo_manager
-        state = self._conflict_state
-        if manager is None or not manager.is_open or state is None:
-            return
-        from src.core.operations import is_rebase_in_progress, merge_head_oid
-
-        generation = self._async_generation
-        try:
-            head_sha = manager.head_commit.sha
-            merge_source = merge_head_oid(manager)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            return
-
-        def continue_after_load() -> None:
-            if (
-                generation != self._async_generation
-                or manager is not self._repo_manager
-                or state is not self._conflict_state
-            ):
-                return
-            try:
-                operation = state.get("operation")
-                if (
-                    manager.head_commit.sha != head_sha
-                    or merge_head_oid(manager) != merge_source
-                    or (operation == "merge" and merge_source is None)
-                    or (operation in ("rebase", "am") and not is_rebase_in_progress(manager))
-                ):
-                    self._restore_in_progress_operation()
-                    self._log("conflict", "Pending Continue cancelled: Git operation changed")
-                    return
-            except GitError as exc:
-                self.error_occurred.emit(str(exc))
-                return
-            self.continue_operation()
-
-        self._continue_after_repo_load = continue_after_load
-        self._log("conflict", "Continue queued until repository refresh completes")
-
-    @_guard_mutation
-    def continue_operation(self) -> None:
-        """Finish the in-progress conflicted operation (Continue button).
-
-        Re-reads the index first: when the user resolved files with an
-        external editor instead of the in-app dialog, the VM's
-        ``conflicting_paths`` list is stale.  Any real conflicts left
-        in the index replace the list so the panel shows what still
-        needs attention; with a clean index the operation is completed
-        (merge → merge commit, rebase → ``git rebase --continue``).
-        """
-        if self.remote.tab:
-            self.remote.continue_operation()
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            return
-        if self._conflict_state is None:
-            self.error_occurred.emit("No conflict in progress.")
-            return
-        from src.core.operations import conflicting_paths
-
-        try:
-            remaining = conflicting_paths(self._repo_manager)
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            return
-        if remaining:
-            self._conflict_state["conflicting_paths"] = remaining
-            self.conflict_state_changed.emit(dict(self._conflict_state))
-            self.error_occurred.emit(
-                f"Cannot continue: {len(remaining)} conflicting file(s) "
-                "still need resolution.",
-            )
-            return
-        # The index is clean — every conflict was resolved (possibly
-        # externally).  Pretend the last in-app resolution just landed:
-        # the shared tail completes / continues the operation.
-        self._conflict_state["conflicting_paths"] = []
-        self._finalize_resolved_path(path="")
-
-    @_guard_mutation
-    def complete_merge_after_conflict(
-        self,
-        source: str,
-        parent_oid: str | None = None,
-        target: str | None = None,
-    ) -> None:
-        """Finalise a resolved merge via :class:`CompleteMergeCommand`.
-
-        Constructs and executes :class:`CompleteMergeCommand`, which
-        calls :func:`src.core.operations.complete_merge` to write the
-        merge commit. The command captures ``parent_oid`` so undo
-        can hard-reset HEAD and the worktree back to the pre-merge
-        SHA — making the conflict-resolution flow reversible through
-        the standard toolbar Undo.
-
-        ``parent_oid`` defaults to ``self._repo_manager.repo.head.target``
-        captured at call time (the pre-merge HEAD). The caller can
-        override it (e.g. when the user reopens the dialog and the
-        VM has already moved HEAD elsewhere) — passing an explicit
-        value keeps the undo path anchored to the SHA the merge
-        actually replaced.
-        """
-        if self.remote.tab:
-            self.remote.complete_merge_after_conflict(source, parent_oid, target)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("merge", "Complete merge failed: no repository open", level="error")
-            return
-        if parent_oid is None:
-            parent_oid = str(self._repo_manager.repo.head.target)
-        from src.viewmodels.commands import CompleteMergeCommand
-
-        self._log("merge", f"Complete merge (source={source!r}, parent={parent_oid[:7]})")
-        command = CompleteMergeCommand(
-            self._repo_manager,
-            source=source,
-            parent_oid=parent_oid,
-            target=target,
-        )
-        try:
-            self._command_processor.execute(command)
-        except (GitError, MergeConflictError) as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("merge", f"Complete merge failed: {exc}", level="error")
-            return
-        self._clear_conflict_state()
-        self._refresh_all_views()
-        self._log("merge", "Complete merge succeeded")
-
-    def conflict_state(self) -> dict | None:
-        """Return a copy of the current conflict state, or ``None``."""
-        if self.remote.tab:
-            return self.remote.conflict_state()
-        return None if self._conflict_state is None else dict(self._conflict_state)
-
-    def conflict_editor(self, path: str) -> ConflictEditorViewModel | None:
-        """Keep each file's draft while navigating within the current operation."""
-        if self.remote.tab:
-            return self.remote.open_conflict(path)
-        if (
-            self._repo_manager is None or self._conflict_state is None
-            or path not in self._conflict_state["conflicting_paths"]
-        ):
-            return None
-        editor = self._conflict_editors.get(path)
-        if editor is None or editor.snapshot is None:
-            if editor is None:
-                editor = ConflictEditorViewModel(self, self._config_path)
-                self._conflict_editors[path] = editor
-            editor.load(self._repo_manager, path)
-        return editor
-
-    def _discard_conflict_editors(self, keep: list[str] | tuple[str, ...] = ()) -> None:
-        for path in list(self._conflict_editors):
-            if path not in keep:
-                editor = self._conflict_editors.pop(path)
-                editor.cancel_ai()
-                if not self._session_disposed:
-                    editor.deleteLater()
-
-    def has_conflict_editor(self, editor: ConflictEditorViewModel) -> bool:
-        if self.remote.tab:
-            return self.remote.has_conflict_editor(editor)
-        return editor in self._conflict_editors.values()
-
-    def _apply_conflict_state(self, state: dict | None) -> None:
-        if state is None:
-            self._clear_conflict_state()
-            return
-        current = self._conflict_state
-        identity_fields = (
-            "identity", "operation", "interactive_rebase", "interactive_rebase_error",
-            "patch_series", "patch_series_error",
-        )
-        if current and all(current.get(key) == state.get(key) for key in identity_fields):
-            paths = state["conflicting_paths"]
-            if current["conflicting_paths"] != paths:
-                current["conflicting_paths"] = paths
-                self._discard_conflict_editors(keep=paths)
-                self.conflict_state_changed.emit(dict(current))
-            return
-        self._set_conflict_state(**state)
+        command = ApplyStashFilesCommand(self._repo_manager, stash_sha, paths)
+        self._execute_wip_command(command, self._refresh_all_views, "stash")
 
     def is_busy(self) -> bool:
         """Return ``True`` while a long-running async operation is in progress."""
@@ -4973,68 +2626,43 @@ class MainViewModel(QObject):
         self.error_occurred.emit(message)
         self._log("command", f"Command failed: {message}", level="error")
 
-    def _refresh_all_views(self) -> None:
-        """Refresh graph, commit panel, and branch panel after a state change."""
-        self._graph_view_model.refresh_graph()
-        self._commit_panel_view_model.refresh_status()
-        self._branch_panel_view_model.refresh()
-
-    def _estimate_merge_size(self, source: str) -> int:
-        """Return the number of files that differ between HEAD and ``source``.
-
-        Used to decide whether a merge should run on a background
-        thread. Returns 0 on any failure (off-by-default means we
-        always run async as a safe default).
-        """
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return 0
-        try:
-            r = self._repo_manager.repo
-            if r.head_is_unborn:
-                return 0
-            try:
-                source_commit = r.revparse_single(source).peel(__import__("pygit2").Commit)
-            except (KeyError, GitError, ValueError):
-                return 0
-            head_tree = r[r.head.target].tree
-            source_tree = source_commit.tree
-            diff = r.diff(head_tree, source_tree)
-            return sum(1 for _ in diff.deltas)
-        except GitError:
-            return 0
-
-    def _run_ssh_command(self, command: GitCommand, action: str = "execute") -> None:
+    def _run_ssh_command(self, command: GitCommand, action: Action = "execute") -> None:
         """Use the session's mutation queue without ever opening the SSH path locally."""
         if self._session_disposed:
             return
         if self._is_busy or not self.remote.allows(command, action):
             self.remote.error_occurred.emit("Wait for the current operation or refresh first.")
             return
-        processor = self._command_processor
+        generation = self._async_generation
+        request = None
         try:
-            processor.check_allowed(command)
-            work = self.remote.write_task(command, action)
+            request = self._executor.start(command, action, generation)
+            work = self.remote.write_task(request)
         except GitError as exc:
+            if request is not None:
+                self._executor.finish(CommandResult(request, exc, record=False), generation)
             self.remote.error_occurred.emit(str(exc))
             return
-        generation = self._async_generation
 
         def finish(result=None, error=None):
             if not isValid(self):
                 return
             try:
-                if generation != self._async_generation:
+                outcome = (result.outcome if result is not None
+                           else CommandResult(request, error, record=False))
+                if not self._executor.finish(outcome, self._async_generation):
                     return
                 if error is not None:
                     self.remote.write_failed(error)
                     self._log("ssh", f"{action} failed", level="error")
                     return
-                # The command succeeded even if reloading the graph then failed.
-                vars(command).update(result.state)
-                if result.record:
-                    processor.record_success(command, action)
+                # Do not retain the entire graph through a history entry.
+                command._repo = result.binding
                 self._log("ssh", f"{action}: {command.name}")
                 self.remote.write_succeeded(command, action, result)
+            except GitError as exc:
+                self.remote.write_failed(exc)
+                return
             finally:
                 self.remote.set_writing(False)
                 self._on_async_finished(worker)
@@ -5073,32 +2701,25 @@ class MainViewModel(QObject):
 
     def _run_async(
         self,
-        command: object,
-        on_success: object,
+        command: GitCommand,
+        on_success: Callable[[], None],
         *,
         silent_on_failure: bool = False,
         log_tag: str = "",
-        history_action: str = "execute",
+        history_action: Action = "execute",
     ) -> None:
-        """Execute a command with its own repository handle on the mutation pool.
-
-        Only command state and errors cross the thread boundary. History and
-        Qt signals are updated on the GUI thread after execution completes.
-        """
-        import copy
-
+        """Hand off the command until the GUI thread receives its typed result."""
         if self._is_busy or self._session_disposed:
             return
+        generation = self._async_generation
         try:
-            self._command_processor.check_allowed(command)
+            request = self._executor.start(command, history_action, generation)
         except GitError as exc:
             if isinstance(command, WorktreeCommand | RecoverBranchCommand):
                 self._on_async_failed(command, exc, silent_on_failure, log_tag=log_tag)
             elif not silent_on_failure:
                 self.error_occurred.emit(str(exc))
             return
-        generation = self._async_generation
-        worker_command = copy.copy(command)
         trusted_commit = (
             history_action == "execute"
             and isinstance(command, CommitCommand | AmendCommitCommand) and command.hooks
@@ -5116,99 +2737,63 @@ class MainViewModel(QObject):
         elif isinstance(command, RecoverBranchCommand):
             self.reflog.mutating = True
         manager = getattr(command, "_repo", None)
-        repo_path = manager.path if manager is not None else None
 
-        def _work() -> tuple[dict, Exception | None]:
-            worker_manager = RepositoryManager(repo_path) if repo_path is not None else None
-            if worker_manager is not None:
-                worker_command._repo = worker_manager
-            failure = None
-            try:
-                lock = common_worktree_lock(worker_manager) if worker_manager else nullcontext()
-                with lock:
-                    if (worker_manager and not isinstance(worker_command, BisectCommand)
-                            and has_bisect(worker_manager)):
-                        raise GitError("Finish or reset the active bisect first.")
-                    if history_action == "undo":
-                        worker_command.undo()
-                    else:
-                        worker_command.execute()
-            except Exception as exc:
-                failure = exc.with_traceback(None)
-            finally:
-                if worker_manager is not None:
-                    worker_manager.close()
-            state = {key: value for key, value in vars(worker_command).items() if key != "_repo"}
-            return state, failure
-
-        def _on_result(result: object) -> None:
+        def _on_result(result: CommandResult) -> None:
             if not isValid(self):
                 return
-            if generation != self._async_generation:
+            try:
+                accepted = self._executor.finish(result, self._async_generation)
+            except GitError as exc:
+                self._on_async_finished(worker)
+                self.error_occurred.emit(str(exc))
+                self._refresh_all_views()
+                return
+            if not accepted:
                 self._on_async_finished(worker)
                 if isinstance(command, BisectCommand):
                     self.bisect_mutating = False
                 return
-            state, exc = result
-            vars(command).update(state)
-            if exc is not None:
-                if history_action == "execute":
-                    self._command_processor.record_failure(command, exc)
+            if result.error or isinstance(command, LocalCloneCommand | RemoteCloneCommand):
                 self._on_async_finished(worker)
-                if generation == self._async_generation:
-                    self._on_async_failed(command, exc, silent_on_failure, log_tag=log_tag)
-                return
-            self._command_processor.record_success(command, history_action)
-            self._on_async_finished(worker)
-            if self._session_disposed:
-                return
-            # Record a completed operation even if the subsequent view refresh fails.
             try:
-                if (manager is not None and not manager.cli
-                        and not isinstance(command, WorktreeCommand | RecoverBranchCommand)):
-                    manager.repo.index.read(force=True)
-            except (OSError, pygit2.GitError) as read_error:
-                if isinstance(command, StashAllCommand):
-                    self.error_occurred.emit(
-                        f"Stash All completed. Cannot refresh index: {read_error}"
-                    )
-                elif not trusted_commit:
-                    self._on_async_failed(command, read_error, silent_on_failure, log_tag=log_tag)
+                if self._session_disposed or generation != self._async_generation:
                     return
-                else:
-                    # The ref already moved. Do not retain an actionable draft
-                    # or report a failed commit because a later refresh failed.
-                    self.error_occurred.emit(f"Commit created. Cannot refresh index: {read_error}")
+                if result.error is not None:
+                    self._on_async_failed(command, result.error, silent_on_failure, log_tag=log_tag)
+                    return
+                _publish()
+            finally:
+                self._on_async_finished(worker)
+
+        def _publish() -> None:
+            # The worker already completed the mutation and history registration.
+            # A cache read failure must not suppress the result or invite a retry.
+            if manager is not None and not isinstance(
+                command, WorktreeCommand | RecoverBranchCommand | FetchCommand
+                | PreparePullCommand | PushCommand | PublishBranchCommand,
+            ):
+                try:
+                    manager.refresh_index()
+                except GitError as exc:
+                    self.error_occurred.emit(f"Operation completed. {exc}")
             if log_tag:
                 self._log(log_tag, "Operation succeeded")
             on_success()
 
-        def _on_failure(exc: object) -> None:
-            if not isValid(self):
-                return
-            self._on_async_finished(worker)
-            if generation == self._async_generation:
-                self._on_async_failed(command, exc, silent_on_failure, log_tag=log_tag)
-            elif isinstance(command, BisectCommand):
-                self.bisect_mutating = False
+        def _on_failure(exc: Exception) -> None:
+            _on_result(CommandResult(request, exc))
 
-        worker = AsyncWorker(_work)
+        worker = AsyncWorker(request.run_local)
         worker.signals.finished.connect(_on_result)
         worker.signals.failed.connect(_on_failure)
         self._active_workers.add(worker)
         worker.signals.lifespan_finished.connect(lambda: self._on_async_finished(worker))
         self._mutation_worker = worker
         if history_action == "execute":
-            from src.viewmodels.commands import (
-                FetchCommand,
-                PublishBranchCommand,
-                PushCommand,
-            )
-
             self.active_remote_operation = {
                 FetchCommand: "fetch", PullCommand: "pull", PreparePullCommand: "pull",
                 PushCommand: "push", PublishBranchCommand: "push",
-                RemoteCloneCommand: "clone",
+                RemoteCloneCommand: "clone", LocalCloneCommand: "clone",
             }.get(type(command))
         self._is_busy = True
         if isinstance(command, RemoteCloneCommand):
@@ -5229,39 +2814,7 @@ class MainViewModel(QObject):
         self.busy_changed.emit(True)
         self._mutation_pool.start(worker)
 
-    @staticmethod
-    def _is_async_redo_candidate(command: object) -> bool:
-        """Return whether executing or undoing a command can block on Git."""
-        from src.viewmodels.commands import (
-            AbortRevertCommand,
-            DiscardFileCommand,
-            DropCommitCommand,
-            EditCommitMessageCommand,
-            FetchAndCheckoutCommand,
-            FetchCommand,
-            MergeCommand,
-            PushCommand,
-            RebaseCommand,
-            RevertCommitCommand,
-            SquashCommitsCommand,
-            StopTrackingCommand,
-        )
-
-        if isinstance(command, CommitCommand) and command.hooks:
-            return True
-        return isinstance(
-            command,
-            ContinueRebaseCommand | DropCommitCommand | EditCommitMessageCommand
-            | FetchAndCheckoutCommand | FetchCommand | MergeCommand | PullCommand
-            | PushCommand | RebaseCommand | RevertCommitCommand | AbortRevertCommand
-            | SquashCommitsCommand | StopTrackingCommand | DiscardFileCommand | StashAllCommand
-            | AmendCommitCommand | StageSelectionCommand
-            | UnstageSelectionCommand | DiscardSelectionCommand | WorktreeCommand
-            | RecoverBranchCommand | InteractiveRebaseCommand
-            | ApplyPatchCommand | PatchSeriesCommand,
-        )
-
-    def _run_async_redo(self, command: object) -> None:
+    def _run_async_redo(self, command: GitCommand) -> None:
         """Redo through the same worker dispatch without duplicating history."""
         self._run_async(
             command, lambda: self._after_history_change(command),
@@ -5278,20 +2831,21 @@ class MainViewModel(QObject):
         if isinstance(command, WorktreeCommand):
             self._worktree_updated(command)
             return
-        self._restore_in_progress_operation()
         self._refresh_all_views()
-        if isinstance(
-            command, StageSelectionCommand | UnstageSelectionCommand | DiscardSelectionCommand,
-        ):
-            self._commit_panel_view_model.recompute_selected_diff()
-        else:
-            self._commit_panel_view_model.refresh_selected_diff()
+        if not self._async_enabled:
+            self._restore_in_progress_operation()
+            if isinstance(
+                command, StageSelectionCommand | UnstageSelectionCommand | DiscardSelectionCommand,
+            ):
+                self._commit_panel_view_model.recompute_selected_diff()
+            else:
+                self._commit_panel_view_model.refresh_selected_diff()
         if isinstance(command, PullCommand):
             targets = command.tips
         elif isinstance(command, AmendCommitCommand):
             targets = (command.old_sha, command.new_sha)
-        elif isinstance(command, CommitCommand) and command.hook_result:
-            targets = (command.hook_result.previous_sha, command.hook_result.sha)
+        elif isinstance(command, CommitCommand) and command.result:
+            targets = (command.result.previous_sha, command.result.sha)
         else:
             return
         if (self._repo_manager is not None and self._selected_commit_sha
@@ -5316,6 +2870,21 @@ class MainViewModel(QObject):
         (R2.2) is both faster and race-free.
         """
         message = str(exc)
+        if isinstance(command, SelectedStashCommand | ApplyStashFilesCommand):
+            self.error_occurred.emit(message)
+            self._log("stash", f"{command.name} failed: {message}", level="error")
+            self._restore_in_progress_operation(read_bisect=False)
+            self._refresh_all_views()
+            return
+        if isinstance(command, AbortMergeCommand | CompleteMergeCommand):
+            self._restore_in_progress_operation(read_bisect=False)
+            self.error_occurred.emit(message)
+            self._log("merge", f"{command.name} failed: {message}", level="error")
+            return
+        if isinstance(command, DeleteFilesCommand):
+            self.error_occurred.emit(message)
+            self.refresh_state()
+            return
         if isinstance(command, RemoteCloneCommand):
             # Never infer a local merge/rebase conflict from a remote error.
             self.error_occurred.emit(message)
@@ -5449,18 +3018,6 @@ class MainViewModel(QObject):
         if not silent:
             self.error_occurred.emit(message)
 
-    def _on_repo_load_finished(self) -> None:
-        """Called on the UI thread after the background repo data load succeeds."""
-        self._log("repo", "Repository data loaded")
-        # Keep the busy guard until lifespan_finished removes the worker.
-        # Pumping events here could start a queued refresh or Git operation
-        # while this result handler still owns the load's lifecycle.
-
-    def _on_repo_load_failed(self, message: str) -> None:
-        """Called on the UI thread when the background repo data load raises."""
-        self.error_occurred.emit(f"Failed to load repository data: {message}")
-        self._log("repo", f"Repository data load failed: {message}", level="error")
-
     def _on_async_finished(self, worker: object) -> None:
         if not isValid(self) or worker not in self._active_workers:
             return
@@ -5469,61 +3026,11 @@ class MainViewModel(QObject):
             self._mutation_worker = None
             self.active_remote_operation = None
             self.checkout_activity = ""
+            if (self._refresh_pending and not self._session_disposed
+                    and self._pending_pull is None and self._repo_load_worker is None
+                    and self._repo_manager is not None and self._repo_manager.is_open):
+                self._start_repository_load()
         self._update_worker_busy()
-
-    def _set_conflict_state(
-        self,
-        operation: str,
-        conflicting_paths: list[str],
-        **context: object,
-    ) -> None:
-        """Enter the conflict state and emit :attr:`conflict_state_changed`."""
-        self._discard_conflict_editors()
-        if "identity" not in context and self._repo_manager is not None:
-            try:
-                snapshot = read_conflict_state(self._repo_manager)
-                if snapshot:
-                    context["identity"] = snapshot["identity"]
-                    if operation in ("rebase", "am"):
-                        for key in ("interactive_rebase", "interactive_rebase_error",
-                                    "patch_series", "patch_series_error"):
-                            if key in snapshot:
-                                context[key] = snapshot[key]
-            except GitError:
-                pass
-        self._conflict_state = {
-            "in_progress": True,
-            "conflicting_paths": list(conflicting_paths),
-            "operation": operation,
-            **context,
-        }
-        sequence = ""
-        if "interactive_rebase" in context or "interactive_rebase_error" in context:
-            sequence = "rebase"
-        if "patch_series" in context or "patch_series_error" in context:
-            sequence = "am"
-        self._command_processor.set_active_sequence(sequence)
-        n = len(conflicting_paths)
-        self._log(operation, f"Entered conflict state — {n} conflicting file(s)")
-        self.conflict_state_changed.emit(dict(self._conflict_state))
-
-    def _clear_conflict_state(self) -> None:
-        """Leave the conflict state and notify listeners."""
-        self._command_processor.set_active_sequence("")
-        if self._conflict_state is None:
-            return
-        op = self._conflict_state.get("operation", "unknown")
-        self._discard_conflict_editors()
-        self._conflict_state = None
-        self._continue_after_repo_load = None
-        self._log(op, "Conflict state cleared")
-        self.conflict_state_changed.emit(
-            {
-                "in_progress": False,
-                "conflicting_paths": [],
-                "operation": None,
-            },
-        )
 
 
 __all__ = ["MainViewModel"]

@@ -101,7 +101,7 @@ def test_slow_monitor_is_bounded_and_cannot_overwrite_newer_state(
         assert release.wait(5)
         return snapshot
 
-    monkeypatch.setattr("src.viewmodels.main_viewmodel.read_worktree_status", slow_read)
+    monkeypatch.setattr("src.viewmodels.session_refresh.read_worktree_status", slow_read)
     try:
         vm.refresh_worktree()
         qtbot.waitUntil(started.is_set)
@@ -141,12 +141,12 @@ def test_monitor_error_preserves_lists_and_retries(qtbot, monitored, monkeypatch
         calls.append(1)
         raise GitError("temporarily unavailable")
 
-    monkeypatch.setattr("src.viewmodels.main_viewmodel.read_worktree_status", fail)
+    monkeypatch.setattr("src.viewmodels.session_refresh.read_worktree_status", fail)
     qtbot.waitUntil(lambda: len(calls) >= 2 and bool(errors))
     assert len(errors) == 1
     assert panel.unstaged_paths() == ["hello.txt"]
     monkeypatch.setattr(
-        "src.viewmodels.main_viewmodel.read_worktree_status", read_worktree_status,
+        "src.viewmodels.session_refresh.read_worktree_status", read_worktree_status,
     )
     (Path(vm.repository_manager().path) / "hello.txt").write_bytes(original)
     qtbot.waitUntil(lambda: panel.unstaged_paths() == [])

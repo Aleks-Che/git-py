@@ -1,7 +1,6 @@
 """One SSH session. Only worker-owned transports may start a Git process."""
 from __future__ import annotations
 
-from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +38,7 @@ from src.utils.config import (
 )
 from src.utils.latest_worker import LatestWorker
 from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
+from src.viewmodels.command_execution import CommandRequest, CommandResult
 from src.viewmodels.commands import (
     AddRemoteCommand,
     CheckoutCommand,
@@ -96,6 +96,18 @@ class RemoteSnapshot:
     limit: int
     conflict: dict | None = None
 
+    @property
+    def is_bare(self) -> bool:
+        return self.manager.is_bare
+
+    @property
+    def stashes(self) -> list[StashInfo]:
+        return list(self.references["stash_list"])
+
+    def cached_commit(self, sha: str) -> CommitInfo | None:
+        """Only graph records from the loaded snapshot are available to menus."""
+        return self.manager.cached_commit(sha)
+
 
 @dataclass(frozen=True)
 class RemotePreview:
@@ -139,10 +151,10 @@ class _PausedConflict:
 
 @dataclass(frozen=True)
 class WriteResult:
-    state: dict
+    outcome: CommandResult
+    binding: RemoteRepositoryManager
     snapshot: RemoteSnapshot | None
     warning: str = ""
-    record: bool = True
     disconnected: bool = False
     paused: _PausedConflict | None = None
 
@@ -574,58 +586,62 @@ class RemoteRepositoryViewModel(QObject):
                     return change.status not in (FileStatus.DELETED, FileStatus.TYPE_CHANGED)
         return False
 
-    def write_task(self, command: GitCommand, action: str):
+    def write_task(self, request: CommandRequest):
         """Freeze the UI's exact checkout. History never reuses a closed connection."""
+        command, action = request.command, request.action
         tab, timeout, multiplex = self._connection()
         snap = self.snapshot
         if not (tab and snap and command.is_remote and command._repo.path == snap.manager.path
                 and getattr(command._repo.transport, "target", None)
                 == getattr(snap.manager.transport, "target", None)):
             raise GitError("This command belongs to another repository.")
-        current = copy(command)
-        if isinstance(current, NetworkCommand):
-            current.network_progress = self.network_progress.emit
-            current.network_timeout = self._config["remote_op_timeout_s"]
+        progress = self.network_progress.emit
+        operation_timeout = self._config["remote_op_timeout_s"]
 
         def write() -> WriteResult:
             with SshTransport(tab.target, tab.path, control_master=multiplex) as transport:
                 repo = snap.manager.reader(transport, timeout=timeout)
-                resuming = isinstance(current, RemoteConflictCommand) and action == "execute"
+                resuming = isinstance(command, RemoteConflictCommand) and action == "execute"
                 if not resuming:
                     verify_snapshot(repo)
-                    if isinstance(current, MergeCommand | RebaseCommand) and action == "execute":
-                        for name in current.reviewed_refs:
+                    if isinstance(command, MergeCommand | RebaseCommand) and action == "execute":
+                        for name in command.reviewed_refs:
                             if _tip(repo, name) != _tip(snap.manager, name):
                                 raise GitError("A selected branch changed. Review its new tip.")
                 repo.defer_refresh = True
-                current._repo = repo
-                paused = None
-                try:
-                    if action == "undo":
-                        current.undo()
-                    else:
-                        current.execute()
-                except (MergeConflictError, RebaseConflictError) as error:
-                    if action != "execute":
-                        raise
-                    if isinstance(current, StashCommand) and isinstance(error, MergeConflictError):
-                        remember_stash_conflict(repo, error)
-                        paused = _PausedConflict(
-                            "stash", error.source_oid, stash=repo.stash_conflict,
-                        )
-                    elif isinstance(current, HistoryCommand):
-                        paused = _PausedConflict.history(current, error)
-                    else:
-                        raise
+                with command.using_repository(repo):
+                    if isinstance(command, NetworkCommand):
+                        command.network_progress = progress
+                        command.network_timeout = operation_timeout
+                    paused = None
+                    try:
+                        request.invoke()
+                    except (MergeConflictError, RebaseConflictError) as error:
+                        if action != "execute":
+                            raise
+                        if (isinstance(command, StashCommand)
+                                and isinstance(error, MergeConflictError)):
+                            remember_stash_conflict(repo, error)
+                            paused = _PausedConflict(
+                                "stash", error.source_oid, stash=repo.stash_conflict,
+                            )
+                        elif isinstance(command, HistoryCommand):
+                            paused = _PausedConflict.history(command, error)
+                        else:
+                            raise
+                    finally:
+                        if isinstance(command, NetworkCommand):
+                            command.network_progress = None
                 repo.defer_refresh = False
-                warning = getattr(current, "warning", "") or ""
+                warning = getattr(command, "warning", "") or ""
                 updated = None
                 disconnected = False
                 try:
                     repo.refresh()
-                    if (isinstance(current, HistoryCommand) and action == "execute"
-                            and not paused and (not resuming or current.finished)):
-                        current.capture_remote_result()
+                    if (isinstance(command, HistoryCommand) and action == "execute"
+                            and not paused and (not resuming or command.finished)):
+                        with command.using_repository(repo):
+                            command.capture_remote_result()
                     updated = _snapshot(repo, snap.limit)
                 except Exception as exc:
                     disconnected = _lost_connection(exc)
@@ -634,15 +650,14 @@ class RemoteRepositoryViewModel(QObject):
                         if paused else
                         "Saved on the server, but refresh failed. Refresh before continuing."
                     )
-                # Do not keep the whole cached graph in every history entry.
-                if isinstance(current, NetworkCommand):
-                    current.network_progress = None
-                state = dict(vars(current), _repo=RemoteRepositoryManager(transport))
                 record = not paused and (
-                    not isinstance(current, HistoryCommand) or action != "execute"
-                    or bool(current.remote_result)
+                    not isinstance(command, HistoryCommand) or action != "execute"
+                    or bool(command.remote_result)
                 )
-                return WriteResult(state, updated, warning, record, disconnected, paused)
+                return WriteResult(
+                    CommandResult(request, record=record), RemoteRepositoryManager(transport),
+                    updated, warning, disconnected, paused,
+                )
 
         return write
 

@@ -11,6 +11,16 @@
 постепенно уточняем [спецификации](../README.md#поведение-приложения)
 по [дорожной карте](ROADMAP.md).
 
+В работе [план исправлений по ревью ccf7597](REVIEW_FIX_PLAN.md).
+[Результаты проверок по группам](REVIEW_FIX_RESULTS.md).
+
+- [x] 0. Перенос воспроизведений и [замеры](REVIEW_FIX_RESULTS.md#замеры-b-и-c)
+- [x] A. [Сохранность файлов](../specs/changes.md) и [истории](../specs/undo-redo.md) · [проверки A1–A7](REVIEW_FIX_RESULTS.md)
+- [x] B. [Фоновые операции](../architecture/background-tasks.md) и подгрузка истории
+- [x] C. [Память графа](../specs/graph.md)
+- [x] D. [Границы слоёв и исполнение команд](../architecture/ARCHITECTURE.md) · [проверка исполнителя](../../tests/viewmodels/test_command_execution.py)
+- [ ] E. В работе · [CI и итоговая приёмка](../testing/TEST_PLAN.md)
+
 ## Чек-лист этапов
 
 - [x] Этап 0. Структура проекта, зависимости и CI
