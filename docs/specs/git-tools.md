@@ -29,7 +29,8 @@
 Сравнения не скачивают объекты и не переключают HEAD.
 
 `InitSubmoduleCommand` и `UpdateSubmoduleCommand` используют очередь
-`MainViewModel` и `CommandProcessor`. Это команды с `is_noop` для истории Undo.
+`MainViewModel` и `CommandProcessor`. При успехе обе команды очищают Redo
+и не создают шага Undo.
 Init регистрирует адрес. Update проверяет отдельную копию индекса родителя,
 перед первым checkout проверяет временный клон, для существующего модуля
 может запросить недостающий SHA. Используется `--checkout --no-fetch` без

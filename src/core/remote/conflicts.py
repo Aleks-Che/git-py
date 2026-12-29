@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass
 
 import pygit2
 
@@ -184,12 +183,7 @@ def read_conflict_state(repo: RemoteRepositoryManager) -> dict | None:
     }
 
 
-@dataclass(frozen=True)
-class RemoteConflictSnapshot(ConflictSnapshot):
-    """Distinguish a missing side from a present empty blob when choosing a version."""
-
-    ours_missing: bool = False
-    theirs_missing: bool = False
+RemoteConflictSnapshot = ConflictSnapshot
 
 
 def _conflict_entries(
@@ -260,6 +254,7 @@ def load_conflict(repo: RemoteRepositoryManager, path: str) -> RemoteConflictSna
         path, *content, ours_label, theirs_label,
         _identity(state, path, stages, file), file.data if file else None,
         ours_missing=stages[1] is None, theirs_missing=stages[2] is None,
+        base_missing=stages[0] is None,
     )
 
 

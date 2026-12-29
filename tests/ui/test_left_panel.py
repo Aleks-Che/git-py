@@ -356,6 +356,43 @@ def test_double_click_on_remote_branch_with_local_confirms_reset(
     assert _child(remote, "origin/from-upstream") is not None
 
 
+def test_reset_prompt_defaults_to_no_and_protects_later_saves(
+    qtbot, committed_repo: RepositoryManager, monkeypatch, tmp_path,
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    branch = _set_up_repo_with_remotes(committed_repo)
+    repo = committed_repo.repo
+    before = repo.head.peel().parents[0]
+    repo.create_branch(branch, before)
+    path = Path(committed_repo.path) / "hello.txt"
+    path.write_bytes(b"shown to user\n")
+    vm = MainViewModel(config_path=tmp_path / "config.json", auto_fetch_enabled=False)
+    panel = LeftPanel(vm.branch_panel_view_model(), vm)
+    qtbot.addWidget(panel)
+    vm.set_repository(committed_repo)
+    errors = []
+    vm.error_occurred.connect(errors.append)
+    prompts = []
+
+    def confirm(parent, title, text, buttons, default):
+        prompts.append((text, default))
+        if len(prompts) == 1:
+            return default
+        path.write_bytes(b"changed while dialog was open\n")
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", confirm)
+    panel._handle_remote_double_click(f"origin/{branch}")
+    assert prompts[0][1] == QMessageBox.StandardButton.No
+    assert f"origin/{branch}" in prompts[0][0]
+    assert not errors and path.read_bytes() == b"shown to user\n"
+    panel._handle_remote_double_click(f"origin/{branch}")
+    assert errors and path.read_bytes() == b"changed while dialog was open\n"
+    assert repo.lookup_branch(branch).target == before.id and repo.head.shorthand == "main"
+    assert not vm.command_processor().can_undo
+
+
 def test_double_click_on_tag_creates_branch_from_it(
     qtbot, committed_repo: RepositoryManager,
 ) -> None:
@@ -1100,13 +1137,12 @@ def test_mime_data_carries_branch_kind_for_remote(
 
 
 def test_drop_from_remote_branch_fetches_then_merges(
-    qtbot, committed_repo: RepositoryManager, monkeypatch,
+    qtbot, committed_repo: RepositoryManager,
 ) -> None:
-    """Dropping ``origin/feature`` onto local ``topic`` first fetches+checkouts
-    the tracking branch, then merges with ``no_ff=True``.
-    """
+    """Dropping an upstream branch merges its fetched commit without creating a local."""
     from src.core.operations import (
         checkout_branch,
+        commit_changes,
         create_branch,
         delete_branch,
     )
@@ -1125,6 +1161,10 @@ def test_drop_from_remote_branch_fetches_then_merges(
         target_sha=committed_repo.head_commit.sha,
     )
     checkout_branch(committed_repo, "feature")
+    (Path(committed_repo.path) / "published").write_bytes(b"published\n")
+    committed_repo.stage_file("published")
+    commit_changes(committed_repo, "published")
+    published = committed_repo.repo.head.target
     core_push(committed_repo, "origin", "refs/heads/feature:refs/heads/feature")
     checkout_branch(committed_repo, "main")
     delete_branch(committed_repo, "feature", force=True)
@@ -1140,20 +1180,8 @@ def test_drop_from_remote_branch_fetches_then_merges(
     vm.set_repository(committed_repo)
     vm.branch_panel_view_model().refresh()
 
-    pending = []
-    captured: list[tuple[str, str | None, bool]] = []
-    monkeypatch.setattr(
-        vm, "merge_branch",
-        lambda source, target=None, *, no_ff=False: captured.append(
-            (source, target, no_ff),
-        ),
-    )
-    monkeypatch.setattr(
-        vm, "fetch_and_checkout_remote_branch",
-        lambda remote_branch, *, on_success: (
-            captured.append(("fetch_checkout", remote_branch, None)), pending.append(on_success)
-        ),
-    )
+    previous = committed_repo.repo.head.target
+    committed_repo.repo.references["refs/remotes/origin/feature"].set_target(previous)
 
     branches = _top_level(panel, "Branches")
     remote = _child(branches, "Remote")
@@ -1170,16 +1198,9 @@ def test_drop_from_remote_branch_fetches_then_merges(
         if a.text() == "Merge origin/feature into topic"
     )
     merge_action.trigger()
-    assert len(captured) == 1  # Merge waits for successful checkout.
-    pending.pop()()
-
-    # First the fetch+checkout of the tracking branch, then the merge.
-    assert len(captured) >= 2
-    fetch_call = next(c for c in captured if c[0] == "fetch_checkout")
-    assert fetch_call[1] == "origin/feature"
-    merge_call = next(c for c in captured if c[0] != "fetch_checkout")
-    # After normalisation, source is the bare local branch.
-    assert merge_call == ("feature", "topic", True)
+    assert committed_repo.repo.head.shorthand == "topic"
+    assert committed_repo.repo.head.peel().parent_ids == [previous, published]
+    assert committed_repo.repo.lookup_branch("feature") is None
 
 
 def test_merge_into_submenu_lists_other_local_branches(
@@ -1271,12 +1292,15 @@ def test_submenu_pick_triggers_drop_merge(
 
 
 def test_submenu_pick_for_remote_source_fetches_first(
-    qtbot, committed_repo: RepositoryManager, monkeypatch,
+    qtbot, committed_repo: RepositoryManager,
 ) -> None:
-    """Selecting a target in the remote branch ``Merge into...`` submenu
-    fetches+checkouts the local tracking branch, then merges.
-    """
+    """A local branch with a different tip must never replace the selected remote parent."""
     _set_up_repo_with_remotes(committed_repo)
+    repo = committed_repo.repo
+    published = repo.head.target
+    previous = repo.head.peel().parents[0]
+    repo.create_branch("from-upstream", previous)
+    repo.create_branch("topic", previous)
     vm = MainViewModel()
     panel = LeftPanel(vm.branch_panel_view_model(), vm)
     qtbot.addWidget(panel)
@@ -1284,30 +1308,13 @@ def test_submenu_pick_for_remote_source_fetches_first(
     vm.set_repository(committed_repo)
     vm.branch_panel_view_model().refresh()
 
-    pending = []
-    captured: list[tuple] = []
-    monkeypatch.setattr(
-        vm, "merge_branch",
-        lambda source, target=None, *, no_ff=False: captured.append(
-            ("merge", source, target or "", no_ff),
-        ),
-    )
-    monkeypatch.setattr(
-        vm, "fetch_and_checkout_remote_branch",
-        lambda name, *, on_success: (captured.append(("fetch", name)), pending.append(on_success)),
-    )
-
     actions = panel._remote_branch_actions("origin/from-upstream")  # noqa: SLF001
     merge_into = next(a for a in actions if a.text() == "Merge origin/from-upstream into...")
-    main_pick = next(a for a in merge_into.menu().actions() if a.text() == "main")
-    main_pick.trigger()
-    assert len(captured) == 1  # Merge waits for successful checkout.
-    pending.pop()()
-    fetch_calls = [c for c in captured if c[0] == "fetch"]
-    merge_calls = [c for c in captured if c[0] == "merge"]
-    assert len(fetch_calls) == 1
-    assert fetch_calls[0] == ("fetch", "origin/from-upstream")
-    assert merge_calls == [("merge", "from-upstream", "main", True)]
+    topic = next(a for a in merge_into.menu().actions() if a.text() == "topic")
+    topic.trigger()
+    assert repo.head.shorthand == "topic"
+    assert repo.head.peel().parent_ids == [previous.id, published]
+    assert repo.lookup_branch("from-upstream").target == previous.id
 
 
 def test_local_branch_drag_flag_enabled_for_remote_rows_too(

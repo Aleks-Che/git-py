@@ -16,6 +16,7 @@ from src.core.models import BranchInfo, CommitInfo
 from src.core.repository import RepositoryManager
 from src.ui.widgets.graph_panel import GraphTableWidget
 from src.viewmodels.main_viewmodel import MainViewModel
+from src.viewmodels.session_refresh import SnapshotRequest
 from tests.viewmodels.test_remote_performance import _make_history
 
 
@@ -137,11 +138,46 @@ def test_post_fetch(local, limit, qtbot, monkeypatch):
     vm.stop_worktree_refresh()
     graph = vm.graph_view_model()
     graph.history_limit = limit
-    widget = GraphTableWidget(graph)
+    gui = get_ident()
+    reads, deliveries, updates, widths = [], [], [], []
+    read_snapshot = SnapshotRequest.read
+
+    def timed_snapshot(request):
+        assert get_ident() != gui
+        start = perf_counter()
+        snapshot = read_snapshot(request)
+        end = perf_counter()
+        reads.append((id(snapshot.rows), end, (end - start) * 1000))
+        return snapshot
+
+    class TimedGraph(GraphTableWidget):
+        width_ms = 0.0
+
+        def _on_graph_updated(self, rows):
+            if not rows:  # Repository closure is outside the measurement.
+                return super()._on_graph_updated(rows)
+            start = perf_counter()
+            assert get_ident() == gui
+            # Includes the queued Qt delivery and the earlier ViewModel slots.
+            row_id, ready, _ = reads[-1]
+            assert id(rows) == row_id
+            deliveries.append((start - ready) * 1000)
+            self.width_ms = 0.0
+            super()._on_graph_updated(rows)
+            updates.append((perf_counter() - start) * 1000)
+            widths.append(self.width_ms)
+
+        def _measure_columns(self):
+            start = perf_counter()
+            result = super()._measure_columns()
+            self.width_ms += (perf_counter() - start) * 1000
+            return result
+
+    monkeypatch.setattr(SnapshotRequest, "read", timed_snapshot)
+    widget = TimedGraph(graph)
     qtbot.addWidget(widget)
     errors = []
     vm.error_occurred.connect(errors.append)
-    gui = get_ident()
     status_reads, refreshes, starts, finished, gaps = [], [], [], [], []
     get_status = RepositoryManager.get_raw_status
     refresh = vm._refresh_all_views
@@ -165,7 +201,13 @@ def test_post_fetch(local, limit, qtbot, monkeypatch):
     monkeypatch.setattr(vm, "_refresh_all_views", timed)
     vm.load_repository_data()
     wait()
-    print(f"{limit=} open_reads={len(status_reads)} open_gui_reads={status_reads.count(gui)}")
+    assert len(status_reads) == len(reads) == len(deliveries) == len(updates) == len(widths) == 1
+    assert gui not in status_reads
+    print(
+        f"{limit=} open_reads={len(status_reads)} open_gui_reads={status_reads.count(gui)} "
+        f"snapshot={reads[0][2]:.2f} ms delivery_to_widget={deliveries[0]:.2f} ms "
+        f"widget={updates[0]:.2f} ms columns={widths[0]:.2f} ms"
+    )
     status_reads.clear()
 
     def on_applied():
@@ -181,11 +223,15 @@ def test_post_fetch(local, limit, qtbot, monkeypatch):
             wait()
         totals.append((perf_counter() - start) * 1000)
     assert len(refreshes) == len(finished) == len(status_reads) == 3
+    assert len(reads) == len(deliveries) == len(updates) == len(widths) == 4
     assert gui not in status_reads
     print(
         f"3 Fetch, {limit=} reads={len(status_reads)} gui_reads={status_reads.count(gui)} "
         f"dispatch={median(refreshes):.1f} ms refresh={median(finished):.1f} ms "
-        f"total={median(totals):.1f} ms max_event_gap={median(gaps):.1f} ms"
+        f"total={median(totals):.1f} ms max_event_gap={median(gaps):.1f} ms "
+        f"snapshot={median(t[2] for t in reads[1:]):.2f} ms "
+        f"delivery_to_widget={median(deliveries[1:]):.2f} ms "
+        f"widget={median(updates[1:]):.2f} ms columns={median(widths[1:]):.2f} ms"
     )
 
 
@@ -206,8 +252,20 @@ def test_unstage_all(local, qtbot, monkeypatch):
     qtbot.waitUntil(lambda: not vm.session_workers_running(), timeout=10000)
     assert len(vm.commit_panel_view_model().staged_files()) == len(paths)
     original = subprocess.Popen
+    run = subprocess.run
     resets, processes = [], []
+    timings = []
     gui = get_ident()
+
+    def timed_run(args, *rest, **kwargs):
+        start = perf_counter()
+        result = run(args, *rest, **kwargs)
+        elapsed = (perf_counter() - start) * 1000
+        if os.path.basename(str(args[0])).lower() in ("git", "git.exe"):
+            cmd = next((arg for arg in args if arg in {"ls-files", "reset", "status", "diff"}),
+                       "other")
+            timings[-1].append((cmd, elapsed))
+        return result
 
     def counted(args, *rest, **kwargs):
         if os.path.basename(str(args[0])).lower() in ("git", "git.exe"):
@@ -228,7 +286,9 @@ def test_unstage_all(local, qtbot, monkeypatch):
     for _ in range(3):
         with monkeypatch.context() as context:
             before = len(processes)
+            timings.append([])
             context.setattr(subprocess, "Popen", counted)
+            context.setattr(subprocess, "run", timed_run)
             start = perf_counter()
             with _event_gaps(gaps):
                 vm.unstage_all_staged()
@@ -247,10 +307,15 @@ def test_unstage_all(local, qtbot, monkeypatch):
         vm.load_repository_data()
         qtbot.waitUntil(lambda: not vm.session_workers_running(), timeout=10000)
     assert len(resets) == len(publication) == 3 and gui not in processes
+    assert [len(row) for row in timings] == process_counts
+    for i, calls in enumerate(timings, 1):
+        # Repeated ls-files invocations check the index before and after reset.
+        print(f"Unstage All #{i}: " + " ".join(f"{cmd}={ms:.2f} ms" for cmd, ms in calls))
     print(
         f"3 Unstage All, resets={len(resets)} git_calls={process_counts} "
         f"gui_calls={processes.count(gui)} dispatch={median(durations):.1f} ms "
         f"panel={median(publication):.1f} ms total={median(totals):.1f} ms "
         f"max_event_gap={median(gaps):.1f} ms "
+        f"git_sum={median(sum(ms for _, ms in row) for row in timings):.1f} ms "
         f"single_cli_no_ui={median(controls):.1f} ms"
     )

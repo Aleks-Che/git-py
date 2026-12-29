@@ -39,6 +39,7 @@ class ConflictResolver:
 class ConflictEditorWidget(QWidget):
     resolved = Signal(str)
     resolved_bytes = Signal(bytes)
+    resolved_deletion = Signal(str)
     saved = Signal(str)
     close_requested = Signal()
 
@@ -47,7 +48,7 @@ class ConflictEditorWidget(QWidget):
         super().__init__(parent)
         self._empty_viewmodel = ConflictEditorViewModel(self, config_path)
         self.viewmodel = self._empty_viewmodel
-        self.save_result: Callable[[bytes], bool] | None = None
+        self.save_result: Callable[[bytes | None], bool | None] | None = None
         self._layout_config_path = config_path
         self._layout_used = False
         self._rendering = False
@@ -153,6 +154,7 @@ class ConflictEditorWidget(QWidget):
 
     def _connect_viewmodel(self) -> None:
         self.viewmodel.changed.connect(self._render)
+        self.viewmodel.loaded.connect(self._on_loaded)
         self.viewmodel.busy_changed.connect(self._on_busy)
         self.viewmodel.error_occurred.connect(self._show_error)
         self.viewmodel.ai_finished.connect(self._on_ai_finished)
@@ -162,7 +164,9 @@ class ConflictEditorWidget(QWidget):
         if viewmodel is self.viewmodel:
             return
         self.viewmodel.cancel_ai()
+        self.viewmodel.cancel_load()
         self.viewmodel.changed.disconnect(self._render)
+        self.viewmodel.loaded.disconnect(self._on_loaded)
         self.viewmodel.busy_changed.disconnect(self._on_busy)
         self.viewmodel.error_occurred.disconnect(self._show_error)
         self.viewmodel.ai_finished.disconnect(self._on_ai_finished)
@@ -176,6 +180,7 @@ class ConflictEditorWidget(QWidget):
 
     def request_close(self) -> None:
         self.viewmodel.cancel_ai()
+        self.viewmodel.cancel_load()
         self._save_layout()
         self.close_requested.emit()
 
@@ -190,9 +195,12 @@ class ConflictEditorWidget(QWidget):
 
     def set_conflict(self, repo: RepositoryManager, path: str) -> None:
         self._message.hide()
-        self.viewmodel.load(repo, path)
+        self.viewmodel.load(repo, path, background=True)
+
+    def _on_loaded(self) -> None:
+        self._message.hide()
         self._scroll_to_conflict()
-        QTimer.singleShot(0, self._scroll_to_conflict)
+        QTimer.singleShot(0, self, self._scroll_to_conflict)
 
     def _scroll_to_conflict(self) -> None:
         for view, side in ((self.ours_view, "ours"), (self.theirs_view, "theirs")):
@@ -220,6 +228,11 @@ class ConflictEditorWidget(QWidget):
                                      ("theirs", self.theirs_view, self.theirs_check)):
             title = "Вливаемая" if side == "theirs" else "Целевая"
             label = getattr(snapshot, side + "_label") if snapshot else title
+            missing = snapshot and getattr(snapshot, side + "_missing")
+            if missing:
+                title += " (файл удалён)"
+            button = self._accept_ours_btn if side == "ours" else self._accept_theirs_btn
+            button.setText(title)
             checkbox.setText(title)
             checkbox.setToolTip(label)
             self._side_labels[side].setText(label)
@@ -233,13 +246,18 @@ class ConflictEditorWidget(QWidget):
             block = self._result_view.document().findBlockByNumber(vm.focus_result_row)
             self._result_view.setTextCursor(QTextCursor(block))
             self._result_view.ensureCursorVisible()
-        self._result_view.setReadOnly(binary or vm.is_busy or snapshot is None)
+        self._result_view.setReadOnly(binary or vm.is_busy or vm.deleting or snapshot is None)
         self._accept_ours_btn.setVisible(binary)
         self._accept_theirs_btn.setVisible(binary)
         self._ai_btn.setVisible(not binary)
-        self._ai_btn.setEnabled(snapshot is not None and not binary and not vm.is_busy)
-        self._button_box.button(QDialogButtonBox.StandardButton.Ok).setEnabled(vm.can_resolve)
-        self._status.setText("AI решает конфликты…" if vm.is_busy else
+        self._ai_btn.setEnabled(snapshot is not None and not binary and not vm.is_busy
+                                and not vm.deleting)
+        save = self._button_box.button(QDialogButtonBox.StandardButton.Ok)
+        save.setEnabled(vm.can_resolve)
+        save.setText("Удалить файл…" if vm.deleting else "Сохранить решение")
+        self._status.setText("Загрузка конфликта…" if vm.loading else
+                             "AI решает конфликты…" if vm.is_busy else
+                             "Файл будет удалён" if vm.deleting else
                              ("Версия выбрана" if vm.can_resolve else "Выберите версию файла")
                              if binary else
                              f"Осталось участков: {vm.remaining}")
@@ -251,7 +269,7 @@ class ConflictEditorWidget(QWidget):
     def set_result_text(self, text: str) -> None:
         self.viewmodel.replace_result(text)
 
-    def result_bytes(self) -> bytes:
+    def result_bytes(self) -> bytes | None:
         return self.viewmodel.result_bytes()
 
     def is_binary(self) -> bool:
@@ -276,7 +294,7 @@ class ConflictEditorWidget(QWidget):
 
     def _on_busy(self, busy: bool) -> None:
         self._progress.setVisible(busy)
-        self._cancel_ai_btn.setVisible(busy)
+        self._cancel_ai_btn.setVisible(busy and not self.viewmodel.loading)
         self._render()
 
     def _show_error(self, message: str) -> None:
@@ -322,10 +340,15 @@ class ConflictEditorWidget(QWidget):
         path = self.viewmodel.snapshot.path
         binary = self.is_binary()
         result_text = self.result_text()
-        if self.save_result is not None and not self.save_result(data):
-            self._show_error("Не удалось сохранить решение. Черновик оставлен открытым.")
-            return
-        if binary:
+        if self.save_result is not None:
+            saved = self.save_result(data)
+            if not saved:
+                if saved is False:
+                    self._show_error("Не удалось сохранить решение. Черновик оставлен открытым.")
+                return
+        if data is None:
+            self.resolved_deletion.emit(path)
+        elif binary:
             self.resolved_bytes.emit(data)
         else:
             self.resolved.emit(result_text)

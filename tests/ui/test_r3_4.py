@@ -107,6 +107,7 @@ def test_binary_conflict_writes_raw_bytes_not_placeholder(
     dialog = ConflictEditorWidget(mgr, "bin.dat")
     qtbot.addWidget(dialog)
     dialog.show()
+    qtbot.waitUntil(lambda: not dialog.viewmodel.loading)
     # The dialog must report the conflict as binary, not text.
     assert dialog.is_binary()
     # No literal placeholder leaks into the Result panel content.

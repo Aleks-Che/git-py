@@ -15,6 +15,30 @@ def git(path, *args):
     return subprocess.check_output(["git", "-C", str(path), *args]).decode().strip()
 
 
+def test_file_history_reads_metadata_in_one_log(repo256, monkeypatch):
+    path = repo256 / "a [1].txt"
+    for i in range(5):
+        path.write_text(str(i))
+        git(repo256, "add", "--", path.name)
+        git(repo256, "commit", "--author=Автор <author@example.org>", "-m", f"Шаг {i}\nbody")
+    head = git(repo256, "rev-parse", "HEAD")
+    timestamp = int(git(repo256, "log", "-1", "--format=%at"))
+    calls = []
+    run = subprocess.run
+
+    def counted(args, *rest, **kwargs):
+        calls.append(args)
+        return run(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", counted)
+    page = read_file_history(str(repo256), path.name, limit=3)
+    assert page.anchor == head and page.next_offset == 3
+    assert [r.message for r in page.revisions] == ["Шаг 4", "Шаг 3", "Шаг 2"]
+    assert page.revisions[0].timestamp == timestamp
+    assert all(r.author == "Автор" for r in page.revisions)
+    assert sum("log" in args for args in calls) == 1
+
+
 def test_sha256_history_and_count_share_detached_tips(repo256):
     for message in ("root", "middle", "tip"):
         git(repo256, "commit", "--allow-empty", "-m", message)

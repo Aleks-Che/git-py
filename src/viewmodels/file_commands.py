@@ -11,7 +11,7 @@ from src.viewmodels.git_command import GitCommand
 class DeleteFilesCommand(GitCommand):
     """Confirmed deletion has no persistent backup or history entry."""
 
-    is_noop = True
+    undoable = False
     background = True
 
     def __init__(self, repo: RepositoryManager, selection: Deletion):
@@ -32,7 +32,7 @@ class DeleteFilesCommand(GitCommand):
 class ChangeIndexCommand(GitCommand):
     """Stage or reset exactly one selection, then read the updated index once."""
 
-    is_noop = True
+    undoable = False
     preserve_redo = True
     background = True
 

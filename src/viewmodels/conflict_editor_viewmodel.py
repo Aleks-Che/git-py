@@ -9,12 +9,13 @@ from PySide6.QtCore import QObject, Signal
 
 from src.core.conflict_resolution import (
     ConflictSnapshot,
-    compare_three_way,
-    decode_text,
+    MergeRegion,
     load_conflict,
 )
+from src.core.diff_alignment import InlineBudget
 from src.core.exceptions import GitError
 from src.core.repository import RepositoryManager
+from src.core.worktree_status import read_conflict_state
 from src.utils.ai_client import AIError
 from src.utils.ai_config import AISettings
 from src.utils.ai_conflicts import resolve_with_ai
@@ -41,11 +42,58 @@ class ResultLine:
     token: Token | None = None
 
 
+@dataclass(frozen=True)
+class PreparedConflict:
+    snapshot: ConflictSnapshot
+    regions: list[MergeRegion]
+    source_rows: dict[str, list[ConflictRow]]
+    result: list[ResultLine]
+
+
+def _build_rows(regions: list[MergeRegion]) -> dict[str, list[ConflictRow]]:
+    source: dict[str, list[ConflictRow]] = {"ours": [], "theirs": []}
+    budget = InlineBudget()
+    numbers = {"ours": 1, "theirs": 1}
+    for region_id, region in enumerate(regions):
+        for tag, a, b, c, d in SequenceMatcher(
+            None, region.ours, region.theirs, autojunk=False,
+        ).get_opcodes():
+            for offset in range(max(b - a, d - c)):
+                pair = [region.ours[a + offset] if a + offset < b else None,
+                        region.theirs[c + offset] if c + offset < d else None]
+                emphasis = ((), ())
+                if tag == "replace" and None not in pair:
+                    emphasis = budget.compare(pair[0].rstrip("\n"), pair[1].rstrip("\n"))
+                for side_index, side in enumerate(("ours", "theirs")):
+                    line = pair[side_index]
+                    line_index = (a if side == "ours" else c) + offset
+                    token = ((region_id, side, line_index)
+                             if line is not None and region.automatic is None else None)
+                    source[side].append(ConflictRow(
+                        (line or "").rstrip("\n"),
+                        numbers[side] if line is not None else None,
+                        token, tag != "equal" or region.automatic is None,
+                        emphasis=emphasis[side_index],
+                    ))
+                    if line is not None:
+                        numbers[side] += 1
+    return source
+
+
+def prepare_conflict(snapshot: ConflictSnapshot) -> PreparedConflict:
+    """Prepare a complete draft without touching any QObject or repository handle."""
+    regions = [] if snapshot.binary else snapshot.text_regions()
+    result = [ResultLine(line, i) for i, region in enumerate(regions)
+              for line in region.automatic or ()]
+    return PreparedConflict(snapshot, regions, _build_rows(regions), result)
+
+
 class ConflictEditorViewModel(QObject):
     changed = Signal()
     busy_changed = Signal(bool)
     error_occurred = Signal(str)
     ai_finished = Signal()
+    loaded = Signal()
 
     def __init__(self, parent=None, config_path: Path | None = None) -> None:
         super().__init__(parent)
@@ -55,58 +103,101 @@ class ConflictEditorViewModel(QObject):
         self.regions = []
         self._source_rows: dict[str, list[ConflictRow]] = {"ours": [], "theirs": []}
         self._result: list[ResultLine] = []
-        self._decided: set[int] = set()
+        self._manual: set[int] = set()
+        self._delete_side: str | None = None
         self._empty_choices: set[tuple[int, str]] = set()
         self.binary_side: str | None = None
         self._revision = 0
         self.is_busy = False
         self.focus_result_row: int | None = None
+        self._loader = LatestWorker(self)
+        self._loader.busy_changed.connect(self._set_busy)
+        self._loader.finished.connect(self._on_loaded)
+        self._loader.failed.connect(self._on_load_error)
         self._ai = LatestWorker(self)
         self._ai.busy_changed.connect(self._set_busy)
         self._ai.finished.connect(self._on_ai_result)
         self._ai.failed.connect(self._on_ai_error)
 
-    def load(self, repo: RepositoryManager, path: str) -> None:
-        try:
-            self.set_snapshot(load_conflict(repo, path))
-        except GitError as exc:
-            self.cancel_ai()
-            self.load_error = str(exc)
-            self.snapshot = None
-            self.regions = []
-            self._source_rows = {"ours": [], "theirs": []}
-            self._result = []
-            self.changed.emit()
-            self.error_occurred.emit(str(exc))
+    @property
+    def loading(self) -> bool:
+        return self._loader.busy
+
+    def cancel_load(self) -> None:
+        self._loader.invalidate()
+
+    def load(
+        self, repo: RepositoryManager, path: str, *, background: bool = False,
+        identity: tuple | None = None,
+    ) -> None:
+        self.cancel_ai()
+        if not background:
+            self.cancel_load()
+            try:
+                self.set_snapshot(load_conflict(repo, path))
+            except GitError as exc:
+                self._on_load_error(None, exc)
+            return
+        root = repo.path
+
+        def read() -> PreparedConflict:
+            manager = RepositoryManager(root)
+            try:
+                draft = prepare_conflict(load_conflict(manager, path))
+                if identity is not None:
+                    state = read_conflict_state(manager)
+                    if (not state or state["identity"] != identity
+                            or path not in state["conflicting_paths"]):
+                        raise GitError("The operation changed. Refresh the repository.")
+                return draft
+            finally:
+                manager.close()
+
+        self.load_error = ""
+        self._loader.submit((root, path, identity), read)
 
     def set_snapshot(self, snapshot: ConflictSnapshot) -> None:
+        self.cancel_load()
+        try:
+            self.set_prepared(prepare_conflict(snapshot))
+        except GitError as exc:
+            self._on_load_error(None, exc)
+
+    def _on_loaded(self, _key, draft: PreparedConflict) -> None:
+        self.set_prepared(draft)
+
+    def _on_load_error(self, _key, error: Exception) -> None:
+        self._reset()
+        self.load_error = str(error)
+        self.changed.emit()
+        self.error_occurred.emit(self.load_error)
+
+    def _reset(self) -> None:
         self.cancel_ai()
         self.load_error = ""
-        self.snapshot = snapshot
+        self.snapshot = None
         self._source_rows = {"ours": [], "theirs": []}
         self._result = []
-        self._decided = set()
-        self._empty_choices = set()
+        self._manual.clear()
+        self._empty_choices.clear()
+        self._delete_side = None
         self.binary_side = None
         self.focus_result_row = None
         self.regions = []
-        if not snapshot.binary:
-            try:
-                texts = [decode_text(data)[0]
-                         for data in (snapshot.base, snapshot.ours, snapshot.theirs)]
-                self.regions = compare_three_way(*texts)
-            except GitError as exc:
-                self.snapshot = None
-                self.load_error = str(exc)
-                self.error_occurred.emit(str(exc))
-                self.changed.emit()
-                return
-            self._build_rows()
-            for i, region in enumerate(self.regions):
-                if region.automatic is not None:
-                    self._result.extend(ResultLine(line, i) for line in region.automatic)
         self._revision += 1
+
+    def set_prepared(self, draft: PreparedConflict) -> None:
+        self._reset()
+        self.snapshot = draft.snapshot
+        self.regions = draft.regions
+        self._source_rows = draft.source_rows
+        self._result = draft.result.copy()
         self.changed.emit()
+        self.loaded.emit()
+
+    @property
+    def deleting(self) -> bool:
+        return self._delete_side is not None
 
     @property
     def can_resolve(self) -> bool:
@@ -114,55 +205,37 @@ class ConflictEditorViewModel(QObject):
             return False
         if self.snapshot.binary:
             return self.binary_side is not None
-        return all(i in self._decided for i, region in enumerate(self.regions)
-                   if region.automatic is None)
+        return self.remaining == 0
+
+    def _decisions(self) -> set[int]:
+        return (self._manual | {i for i, _ in self._empty_choices}
+                | {line.region for line in self._result if line.token is not None})
 
     @property
     def remaining(self) -> int:
-        return sum(region.automatic is None and i not in self._decided
+        if self.deleting:
+            return 0
+        decided = self._decisions()
+        return sum(region.automatic is None and i not in decided
                    for i, region in enumerate(self.regions))
 
-    def _build_rows(self) -> None:
-        numbers = {"ours": 1, "theirs": 1}
-        for region_id, region in enumerate(self.regions):
-            for tag, a, b, c, d in SequenceMatcher(
-                None, region.ours, region.theirs, autojunk=False,
-            ).get_opcodes():
-                for offset in range(max(b - a, d - c)):
-                    pair = [region.ours[a + offset] if a + offset < b else None,
-                            region.theirs[c + offset] if c + offset < d else None]
-                    emphasis = [[], []]
-                    if tag == "replace" and all(line is not None for line in pair):
-                        for kind, x, y, u, v in SequenceMatcher(
-                            None, pair[0].rstrip("\n"), pair[1].rstrip("\n"), autojunk=False,
-                        ).get_opcodes():
-                            if kind != "equal":
-                                emphasis[0].append((x, y))
-                                emphasis[1].append((u, v))
-                    for side_index, side in enumerate(("ours", "theirs")):
-                        line = pair[side_index]
-                        line_index = (a if side == "ours" else c) + offset
-                        token = ((region_id, side, line_index)
-                                 if line is not None and region.automatic is None else None)
-                        self._source_rows[side].append(ConflictRow(
-                            (line or "").rstrip("\n"),
-                            numbers[side] if line is not None else None,
-                            token, tag != "equal" or region.automatic is None,
-                            emphasis=tuple(emphasis[side_index]),
-                        ))
-                        if line is not None:
-                            numbers[side] += 1
-
     def source_rows(self, side: str) -> list[ConflictRow]:
+        if self.deleting:
+            return list(self._source_rows[side])
         selected = {line.token for line in self._result if line.token is not None}
-        return [replace(row, selected=row.token in selected) for row in self._source_rows[side]]
+        return [replace(row, selected=True) if row.token in selected else row
+                for row in self._source_rows[side]]
 
     def result_rows(self) -> list[ConflictRow]:
+        if self.deleting:
+            return []
         return [ConflictRow(line.text.rstrip("\n"), i + 1, line.token,
                             line.token is not None, line.token is not None)
                 for i, line in enumerate(self._result)]
 
     def side_state(self, side: str) -> int:
+        if self.deleting:
+            return 2 if side == self._delete_side else 0
         tokens = {row.token for row in self._source_rows[side] if row.token is not None}
         chosen = {line.token for line in self._result if line.token is not None}
         empty = {(i, side) for i, region in enumerate(self.regions)
@@ -174,19 +247,24 @@ class ConflictEditorViewModel(QObject):
         return 0
 
     def add_line(self, token: Token) -> None:
-        if self.is_busy or any(line.token == token for line in self._result):
+        if self.is_busy:
+            return
+        if any(line.token == token for line in self._result):
+            if self.deleting:
+                self._delete_side = None
+                self._notify_edit()
             return
         region_id, side, index = token
         region = self.regions[region_id]
         if region.automatic is not None or side not in ("ours", "theirs"):
             return
+        self._delete_side = None
         text = getattr(region, side)[index]
         # Append within this conflict, preserving surrounding document order.
         position = next((i for i, line in enumerate(self._result) if line.region > region_id),
                         len(self._result))
         self._result.insert(position, ResultLine(text, region_id, token))
         self.focus_result_row = position
-        self._decided.add(region_id)
         self._notify_edit()
 
     def remove_line(self, token: Token) -> None:
@@ -197,21 +275,36 @@ class ConflictEditorViewModel(QObject):
         self._notify_edit()
 
     def select_side(self, side: str, selected: bool) -> None:
-        if self.is_busy or not self.snapshot:
+        if self.is_busy or not self.snapshot or side not in ("ours", "theirs"):
             return
+        missing = self.snapshot.ours_missing if side == "ours" else self.snapshot.theirs_missing
+        self._delete_side = side if selected and missing else None
         if self.snapshot.binary:
-            # A missing side and a present empty blob both have zero bytes.
-            self.binary_side = side if selected and side in ("ours", "theirs") else None
+            self.binary_side = side if selected else None
             self._notify_edit()
             return
+        if missing:
+            # Keep the text draft until the deletion is confirmed or deselected.
+            self.focus_result_row = None
+            self._notify_edit()
+            return
+        if not self.regions:
+            return
         if selected:
-            # Block signals only; all additions still use the same ordering rule.
-            previous = self.blockSignals(True)
-            for row in self._source_rows[side]:
-                if row.token is not None:
-                    self.add_line(row.token)
-            self.blockSignals(previous)
-            self._decided.update(i for i, r in enumerate(self.regions) if r.automatic is None)
+            chosen = {line.token for line in self._result}
+            by_region: dict[int, list[ResultLine]] = {}
+            for line in self._result:
+                by_region.setdefault(line.region, []).append(line)
+            self._result = []
+            for i, region in enumerate(self.regions):
+                self._result.extend(by_region.get(i, ()))
+                if region.automatic is not None:
+                    continue
+                for index, text in enumerate(getattr(region, side)):
+                    token = (i, side, index)
+                    if token not in chosen:
+                        self.focus_result_row = len(self._result)
+                        self._result.append(ResultLine(text, i, token))
             self._empty_choices.update((i, side) for i, r in enumerate(self.regions)
                                        if r.automatic is None and not getattr(r, side))
         else:
@@ -222,6 +315,8 @@ class ConflictEditorViewModel(QObject):
         self._notify_edit()
 
     def result_text(self) -> str:
+        if self.deleting:
+            return ""
         return "".join(line.text if line.text.endswith("\n") or i == len(self._result) - 1
                        else line.text + "\n" for i, line in enumerate(self._result))
 
@@ -229,6 +324,8 @@ class ConflictEditorViewModel(QObject):
         if (self.is_busy or self.snapshot is None or self.snapshot.binary
                 or text == self.result_text()):
             return
+        self._delete_side = None
+        decided = self._decisions()
         old_text = self.result_text().splitlines(keepends=True)
         new_text = text.splitlines(keepends=True)
         result = []
@@ -244,10 +341,11 @@ class ConflictEditorViewModel(QObject):
                 previous = self._result[a - 1].region if a else 0
                 missing = [i for i in range(previous, following + 1)
                            if i < len(self.regions) and self.regions[i].automatic is None
-                           and i not in self._decided]
+                           and i not in decided]
                 region = missing[0] if a == b and missing else following
                 result.extend(ResultLine(line, region) for line in new_text[c:d])
-                self._decided.add(region)
+                self._manual.add(region)
+                decided.add(region)
         self._result = result
         self.focus_result_row = None
         self._notify_edit()
@@ -256,13 +354,17 @@ class ConflictEditorViewModel(QObject):
         """Replace the whole draft explicitly (AI or an external complete resolution)."""
         if self.is_busy or self.snapshot is None or self.snapshot.binary:
             return
+        self._delete_side = None
         self.edit_result(text)
-        self._decided.update(range(len(self.regions)))
+        self._manual.update(range(len(self.regions)))
         self.changed.emit()
 
-    def result_bytes(self) -> bytes:
-        if self.snapshot is None:
-            raise GitError("No conflict loaded.")
+    def result_bytes(self) -> bytes | None:
+        """Return None only for an explicitly selected deletion."""
+        if not self.can_resolve:
+            raise GitError("Choose a resolution for each conflict first.")
+        if self.deleting:
+            return None
         if self.snapshot.binary:
             return getattr(self.snapshot, self.binary_side) if self.binary_side else b""
         return self.snapshot.encode(self.result_text())

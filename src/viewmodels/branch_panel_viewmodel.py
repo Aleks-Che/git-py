@@ -31,7 +31,7 @@ from PySide6.QtCore import QObject, Signal
 from src.core.exceptions import GitError
 from src.core.models import BranchInfo, RemoteInfo, StashInfo, TagInfo
 from src.core.remote.repository import RemoteRepositoryManager
-from src.core.repository import RepositoryManager
+from src.core.repository import ReferenceSnapshot, RepositoryManager
 from src.utils.config import (
     load_config,
     load_favorite_branches,
@@ -243,7 +243,7 @@ class BranchPanelViewModel(QObject):
             kept.append(b)
         return kept
 
-    def refresh(self) -> None:
+    def refresh(self, *, references: ReferenceSnapshot | None = None) -> None:
         """Re-read branches / tags / stash from the bound repository.
 
         On no repository (or a Core error) all four lists are cleared,
@@ -253,7 +253,7 @@ class BranchPanelViewModel(QObject):
         """
         if self._repo is not None and self._repo.is_open:
             try:
-                data = self._compute_branch_data(self._repo)
+                data = self._compute_branch_data(self._repo, references)
             except GitError as exc:
                 self.error_occurred.emit(str(exc))
             else:
@@ -272,6 +272,7 @@ class BranchPanelViewModel(QObject):
     @staticmethod
     def _compute_branch_data(
         repo: RepositoryManager | RemoteRepositoryManager,
+        references: ReferenceSnapshot | None = None,
     ) -> dict:
         """Read branches / tags / stash / remotes from *repo* and
         return a snapshot ``dict``.
@@ -280,18 +281,18 @@ class BranchPanelViewModel(QObject):
         from a background thread. The dict has the keys expected by
         :meth:`_apply_branch_data`.
         """
-        all_branches = repo.branches
+        all_branches = list(references.branches) if references else repo.branches
         local = [b for b in all_branches if not b.is_remote]
         remote = [b for b in all_branches if b.is_remote]
         remote = BranchPanelViewModel._suppress_same_name_remotes(local, remote)
-        head, current = repo.head_info()
+        head, current = references.head if references else repo.head_info()
         return {
             "head_sha": head,
             "branch_tips": BranchPanelViewModel._tips(all_branches),
             "local_branches": local,
             "remote_branches": remote,
-            "tags": repo.tags,
-            "stash_list": repo.stash_list,
+            "tags": list(references.tags) if references else repo.tags,
+            "stash_list": list(references.stashes) if references else repo.stash_list,
             "remotes": repo.list_remotes(),
             "current_branch_name": current,
         }

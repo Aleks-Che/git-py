@@ -759,39 +759,42 @@ def test_async_disabled_keeps_rebase_sync(
     assert committed_repo.head_commit.parents[0] != committed_repo.head_commit.sha
 
 
-def test_estimate_merge_size_for_small_diff(committed_repo: RepositoryManager) -> None:
-    _ensure_app()
-    from src.core.operations import commit_changes, create_branch
-
-    create_branch(committed_repo, "feature")
-    (Path(committed_repo.path) / "f.txt").write_text("f\n")
-    commit_changes(committed_repo, "add f")
-    vm = MainViewModel()
-    vm.set_repository(committed_repo)
-    # One file differs (f.txt) — should be well below the default threshold.
-    assert vm._estimate_merge_size("feature") < 50  # noqa: SLF001
-
-
-def test_merge_async_threshold_routes_to_worker(
-    committed_repo: RepositoryManager,
+@pytest.mark.parametrize("files", [1, 70])
+def test_merge_from_current_branch_to_old_target_uses_worker(
+    qtbot, committed_repo: RepositoryManager, monkeypatch, files,
 ) -> None:
-    """Set the threshold to 0 so even a small diff goes async."""
-    _ensure_app()
-    from src.core.operations import commit_changes, create_branch
+    """Source equals HEAD, so an estimate against HEAD would report zero changes."""
+    from threading import get_ident
 
-    create_branch(committed_repo, "feature")
-    # R1.4: ``commit_changes`` no longer stages untracked files
-    # automatically. Stage ``f.txt`` explicitly so the diff between
-    # ``main`` and ``feature`` is non-empty (1 file > threshold 0).
-    (Path(committed_repo.path) / "f.txt").write_text("f\n")
-    committed_repo.repo.index.add("f.txt")
-    committed_repo.repo.index.write()
-    commit_changes(committed_repo, "add f")
+    from src.core.operations import commit_changes
+    from src.viewmodels.commands import MergeCommand
 
-    vm = MainViewModel(async_enabled=True, merge_async_threshold=0)
+    repo = committed_repo.repo
+    target = repo.head.peel()
+    repo.create_branch("older", target)
+    for i in range(files):
+        (Path(committed_repo.path) / f"f{i}").write_bytes(b"added\n")
+        repo.index.add(f"f{i}")
+    repo.index.write()
+    commit_changes(committed_repo, "add files")
+    source = repo.head.target
+    owner = get_ident()
+    threads = []
+    execute = MergeCommand.execute
+
+    def observe(command):
+        threads.append(get_ident())
+        execute(command)
+
+    monkeypatch.setattr(MergeCommand, "execute", observe)
+    vm = MainViewModel(async_enabled=True, auto_fetch_enabled=False)
     vm.set_repository(committed_repo)
+    vm.stop_worktree_refresh()
     busy: list[bool] = []
     vm.busy_changed.connect(busy.append)
-    vm.merge_branch("feature")
-    assert busy == [True]
-    assert vm.is_busy() is True
+    vm.merge_branch("main", target="older", no_ff=True)
+    qtbot.waitUntil(lambda: not vm.session_workers_running(), timeout=10000)
+    assert threads and owner not in threads
+    assert busy == [True, False]
+    assert repo.head.peel().parent_ids == [target.id, source]
+    vm.dispose_session()

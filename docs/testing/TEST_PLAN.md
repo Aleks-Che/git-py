@@ -62,13 +62,13 @@ pytest дополнительно пишет JUnit XML.
 | --- | --- |
 | [Окно и настройки](scenarios/settings.md) | Главное меню, горячие клавиши, темы и импорт настроек (F14) |
 | [Ветки и синхронизация](scenarios/branches.md) | Папки и избранное, drag-and-drop, reset, Pull, stash и подмодули (F13) |
-| [Граф коммитов](scenarios/graph.md) | [TC-GRAPH-WIDTH-01](scenarios/graph.md#tc-graph-width-01), [TC-GRAPH-COLOR-01](scenarios/graph.md#tc-graph-color-01), [TC-GRAPH-COLOR-02](scenarios/graph.md#tc-graph-color-02), [TC-GRAPH-WIP-02](scenarios/graph.md#tc-graph-wip-02), stash, метки и отрисовка |
-| [Изменения файлов](scenarios/changes.md) | Changes, diff (F04–F05), частичная подготовка (F06), [TC-INDEX-REPAIR-01](scenarios/changes.md#tc-index-repair-01), Amend (F07), хуки (F15) и ИИ-сообщения |
-| [История и восстановление](scenarios/history.md) | [TC-FILE-HISTORY-01](scenarios/history.md#tc-file-history-01), теги, [TC-REVERT-01](scenarios/history.md#tc-revert-01), reflog, rebase, патчи и bisect (F09–F12) |
-| [Конфликты](scenarios/conflicts.md) | Внешний merge, встроенный редактор, построчное разрешение и ИИ |
+| [Граф коммитов](scenarios/graph.md) | [Снимки и страницы](scenarios/graph.md#согласованность-снимков-и-страниц), [TC-GRAPH-WIDTH-01](scenarios/graph.md#tc-graph-width-01), [TC-GRAPH-COLOR-01](scenarios/graph.md#tc-graph-color-01), [TC-GRAPH-COLOR-02](scenarios/graph.md#tc-graph-color-02), [TC-GRAPH-WIP-02](scenarios/graph.md#tc-graph-wip-02), stash, метки и отрисовка |
+| [Изменения файлов](scenarios/changes.md) | Changes, diff (F04–F05), [частичная подготовка (F06)](scenarios/changes.md#выбор-строк-и-блоков-f06), [TC-INDEX-REPAIR-01](scenarios/changes.md#tc-index-repair-01), [Ignore](scenarios/changes.md#ignore), [Amend (F07)](scenarios/changes.md#исправление-последнего-коммита-f07), хуки (F15) и ИИ-сообщения |
+| [История и восстановление](scenarios/history.md) | [TC-FILE-HISTORY-01](scenarios/history.md#tc-file-history-01), теги, [Cherry-pick и Revert](scenarios/history.md#проверка-истории-cherry-pick-revert-и-ignore), [TC-REVERT-01](scenarios/history.md#tc-revert-01), reflog, rebase, патчи и bisect (F09–F12) |
+| [Конфликты](scenarios/conflicts.md) | Внешний merge, [Continue и Abort](scenarios/conflicts.md#смена-операции-между-кликом-и-записью), [встроенный редактор и ИИ](scenarios/conflicts.md#построчное-и-ai-разрешение-конфликтов-2026-09-19) |
 | [Рабочие папки](scenarios/worktrees.md) | Управление worktree (F08), checkout занятой ветки и WIP соседних папок |
 | [Репозитории по SSH](scenarios/remote-repositories.md) | R0–R9, вкладки, восстановление соединения и выбор ключей |
-| [Сквозные регрессии](scenarios/regressions.md) | Сессии, сравнение ревизий, поиск истории, публикация веток и панели инструментов |
+| [Сквозные регрессии](scenarios/regressions.md) | [Очередь и обновление сессии](scenarios/regressions.md#очередь-и-обновление-сессии), сравнение ревизий, поиск истории, публикация веток и панели инструментов |
 | [Производительность](performance.md) | Пять замеров B/C, R9 на 5000 коммитах, опрос связанных папок и асинхронный diff |
 
 ### Визуальные примеры
@@ -129,14 +129,16 @@ HEAD виден в графе и среди локальных веток, св�
 | Проверка | Как воспроизвести и где смотреть |
 |---|---|
 | Переходы между стеками | Пройти [пустой стек, отмену, повтор и новую команду](../../tests/viewmodels/test_commands.py). Уменьшить [лимит](../../tests/viewmodels/test_commands_r2_4.py), сверить `stack_changed` и [панель истории](../../tests/ui/test_action_history.py). |
-| Защита внешних правок | Между действиями изменить ветку при том же SHA либо файл назначения. Сверить отказ без потери данных и возможность повтора на примерах [коммита](scenarios/changes.md#undo-и-redo-обычного-коммита), [checkout](scenarios/worktrees.md#безопасный-checkout-ветки-и-коммита) и [stash](scenarios/branches.md#восстановление-файлов-и-записей-stash). |
+| Защита ветки и рабочих файлов | Между действиями изменить ветку при том же SHA либо файл назначения. Сверить отказ без потери данных и возможность повтора на примерах [коммита](scenarios/changes.md#undo-и-redo-обычного-коммита), [checkout](scenarios/worktrees.md#безопасный-checkout-ветки-и-коммита) и [stash](scenarios/branches.md#восстановление-файлов-и-записей-stash). |
 | Команды без собственного Undo | После отмены создания ветки проверить сохранность Redo при Stage и Unstage и его очистку после успешного Delete File. См. [политику файловых операций](../../tests/viewmodels/test_command_execution.py). |
+| Воспроизведение результата | Сверить родителей и ссылки после [Reset и Merge с Fetch](../../tests/viewmodels/test_fetched_branch.py), индекс после [Cherry-pick и Revert](scenarios/history.md#проверка-истории-cherry-pick-revert-и-ignore) и байты `.gitignore` после [повтора Ignore](scenarios/changes.md#ignore). |
 | Несколько вкладок и незавершённые операции | Переключиться между [независимыми сессиями](../../tests/ui/test_repo_sessions.py). Проверить [Continue и Abort](scenarios/conflicts.md#смена-операции-между-кликом-и-записью), [интерактивный rebase](scenarios/history.md#интерактивный-rebase-f10) и [отмену по SSH](scenarios/remote-repositories.md#r6-stash-и-undoredo-по-ssh). |
 
 ### Фоновые операции и закрытие сессии
 
 Сверяйте [порядок работы](../architecture/background-tasks.md) по
 [сценариям очереди](scenarios/regressions.md#очередь-и-обновление-сессии).
+В пределах одной вкладки проверьте [доставку страниц после обновления графа](scenarios/graph.md#согласованность-снимков-и-страниц).
 Задержите чтение и запись по очереди. Во время чтения деталей коммита
 Stage доступен. Во время записи второй запуск и Undo блокируются.
 Проверьте [индикатор и устаревшие ответы](../../tests/viewmodels/test_main_viewmodel_async_r2_2.py),

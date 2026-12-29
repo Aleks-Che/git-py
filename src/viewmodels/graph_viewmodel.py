@@ -16,7 +16,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pygit2
-from PySide6.QtCore import QObject, QThreadPool, Signal
+from PySide6.QtCore import QObject, Signal
 
 from src.core.exceptions import GitError, SshConnectionError
 from src.core.graph_v2 import (
@@ -26,19 +26,20 @@ from src.core.graph_v2 import (
     build_graph,
     graph_to_dicts,
 )
+from src.core.history_count import HistoryCountCache
 from src.core.history_query import HistoryCursor, HistoryPage, HistoryQuery, search_history
 from src.core.models import BranchInfo, CommitInfo, StashInfo
 from src.core.remote.repository import RemoteRepositoryManager
-from src.core.repository import RepositoryManager
+from src.core.repository import ReferenceSnapshot, RepositoryManager
 from src.core.worktree_status import (
     WorktreeChanges,
     read_branch_worktrees,
     read_other_worktree_changes,
 )
-from src.utils.async_worker import AsyncWorker
 from src.utils.config import default_config_path, get_int, load_config
 from src.utils.debug_mode import dump_graph, is_debug_mode
 from src.utils.latest_worker import LatestWorker
+from src.viewmodels.snapshot_coordinator import SnapshotCoordinator
 
 WIP_SHA = "WIP"
 WIP_MESSAGE = "WIP: Uncommitted changes"
@@ -143,6 +144,7 @@ class GraphViewModel(QObject):
     ) -> None:
         super().__init__(parent)
         self._repo: RepositoryManager | None = repo_manager
+        self.snapshots = SnapshotCoordinator()
         self._other_worktrees: dict[str, WorktreeChanges] = {}
         self._branch_worktrees: dict[str, str] = {}
         self.graph_updated.connect(self._remember_graph)
@@ -175,19 +177,14 @@ class GraphViewModel(QObject):
         # :meth:`branch_priority_for` instead of calling pygit2 on
         # the UI thread.
         self._branch_priority_cache: dict[str, tuple[int, str]] = {}
-        # ``async_enabled`` moves the ``load_more_commits`` recompute
-        # to a background thread (production passes ``True`` via
-        # :class:`MainViewModel`; tests default to the synchronous
-        # path).  ``_load_more_worker`` keeps a strong reference to
-        # the in-flight :class:`AsyncWorker` so it is not garbage
-        # collected mid-run; ``_load_more_in_flight`` rejects
-        # re-entrant page requests; ``_load_more_generation`` is
-        # bumped by :meth:`set_repository` so a result computed for
-        # the previous binding is dropped (mirrors R2.2 C7).
+        # Binding generation guards menu actions. Snapshot revisions also
+        # reject stale pages within the same repository binding.
         self._async_enabled: bool = async_enabled
-        self._load_more_worker: AsyncWorker | None = None
-        self._load_more_in_flight: bool = False
-        self._load_more_generation: int = 0
+        self._page_loader = LatestWorker(self)
+        self._page_loader.busy_changed.connect(self.history_loading_changed)
+        self._page_loader.finished.connect(self._on_page_loaded)
+        self._page_loader.failed.connect(self._on_page_failed)
+        self._binding_generation = 0
         self._navigation_tip: str | None = None
         self._navigation_loading = False
         self._navigation_loader = LatestWorker(self)
@@ -221,6 +218,8 @@ class GraphViewModel(QObject):
         """
         self.reset_search()
         self.cancel_reveal()
+        self.snapshots.reset()
+        self._page_loader.invalidate()
         self._repo = manager
         self._visible_shas.clear()
         self._navigation_tip = None
@@ -228,14 +227,12 @@ class GraphViewModel(QObject):
         self._branch_worktrees = {}
         # Reset the infinite-scroll window: a different repository
         # starts at one page regardless of how far the user scrolled
-        # the previous one.  The generation bump also invalidates any
-        # async page-load result still in flight — it belongs to the
-        # previous binding.
+        # the previous one. snapshots.reset() invalidates older page results.
         self._truncated_count = 0
         self._current_branch = ""
         self._can_revert = False
         self._branch_priority_cache = {}
-        self._load_more_generation += 1
+        self._binding_generation += 1
         self._history_limit = self._page_size
         if refresh:
             self.refresh_graph()
@@ -243,7 +240,7 @@ class GraphViewModel(QObject):
     @property
     def binding_generation(self) -> int:
         """Invalidate open context menus when this graph is rebound."""
-        return self._load_more_generation
+        return self._binding_generation
 
     def current_branch_name(self) -> str:
         return self._current_branch
@@ -255,6 +252,7 @@ class GraphViewModel(QObject):
         return self._repo
 
     def _remember_graph(self, rows: list[dict]) -> None:
+        self.snapshots.invalidate()
         # Apply the same snapshot before widgets see graph_updated, including
         # background loads. The SSH session supplies its own truncation count.
         metadata = rows[0] if rows else {}
@@ -317,7 +315,10 @@ class GraphViewModel(QObject):
     # commands
     # ------------------------------------------------------------------
 
-    def refresh_graph(self) -> None:
+    def refresh_graph(
+        self, *, references: ReferenceSnapshot | None = None,
+        raw_status: dict[str, int] | None = None,
+    ) -> None:
         """Recompute the layout and emit :attr:`graph_updated`."""
         if self._repo is None or not self._repo.is_open:
             self._truncated_count = 0
@@ -326,7 +327,8 @@ class GraphViewModel(QObject):
             return
         rows, err = self._compute_graph(
             self._repo, self.error_occurred.emit, self._history_limit,
-            navigation_tip=self._navigation_tip,
+            navigation_tip=self._navigation_tip, counts=self.snapshots.counts,
+            references=references, raw_status=raw_status,
         )
         if err is not None:
             self.error_occurred.emit(err)
@@ -358,6 +360,9 @@ class GraphViewModel(QObject):
             return
         if self._truncated_count <= 0:
             return
+        if self.snapshots.loading:
+            self.snapshots.page_requested = True
+            return
         if self._load_more_in_flight or self._navigation_loading:
             # An async page load is already running — the scroll
             # trigger re-fires on every scrollbar tick, so without
@@ -373,69 +378,39 @@ class GraphViewModel(QObject):
         finally:
             self.history_loading_changed.emit(False)
 
-    def _load_more_async(self) -> None:
-        """Run the page-load recompute on a background thread.
+    @property
+    def _load_more_in_flight(self) -> bool:
+        return self._page_loader.busy
 
-        Mirrors :meth:`MainViewModel.load_repository_data`: the worker
-        opens its own :class:`RepositoryManager` on the same path
-        (libgit2 repositories are not thread-safe) and the result is
-        applied on the UI thread via queued signal delivery.
-        """
-        repo = self._repo
-        repo_path = repo.path
+    def _load_more_async(self) -> None:
+        """Read a page with its own handle. A write can supersede it in this tab."""
+        path = self._repo.path
         limit = self._history_limit
         navigation_tip = self._navigation_tip
-        generation = self._load_more_generation
-        self._load_more_in_flight = True
-        self.history_loading_changed.emit(True)
+        counts = self.snapshots.counts
 
-        def _work() -> dict:
-            worker_repo = RepositoryManager()
-            worker_repo.open(repo_path)
+        def read() -> list[dict]:
+            manager = RepositoryManager(path)
             try:
-                rows, err = GraphViewModel._compute_graph(
-                    worker_repo, history_limit=limit, navigation_tip=navigation_tip,
+                rows, error = GraphViewModel._compute_graph(
+                    manager, history_limit=limit, navigation_tip=navigation_tip, counts=counts,
+                    references=manager.reference_snapshot(),
                 )
-                if err is not None:
-                    return {"error": err}
+                if error is not None:
+                    raise GitError(error)
+                return rows
             finally:
-                worker_repo.close()
-            return {"rows": rows}
+                manager.close()
 
-        def _on_result(result: object) -> None:
-            self._load_more_in_flight = False
-            try:
-                if generation != self._load_more_generation or self._repo is not repo:
-                    # Stale — the repository was re-bound while the
-                    # worker ran; the fresh binding owns the state now.
-                    return
-                data: dict = result  # type: ignore[assignment]
-                err = data.get("error")
-                if err is not None:
-                    self.error_occurred.emit(str(err))
-                    return
-                self.graph_updated.emit(data["rows"])
-            finally:
-                self.history_loading_changed.emit(False)
+        self._page_loader.submit(self.snapshots.revision, read)
 
-        def _on_failure(exc: object) -> None:
-            self._load_more_in_flight = False
-            try:
-                if generation == self._load_more_generation and self._repo is repo:
-                    self.error_occurred.emit(str(exc))
-            finally:
-                self.history_loading_changed.emit(False)
+    def _on_page_loaded(self, revision: int, rows: list[dict]) -> None:
+        if revision == self.snapshots.revision:
+            self.graph_updated.emit(rows)
 
-        worker = AsyncWorker(_work)
-        worker.signals.finished.connect(_on_result)
-        worker.signals.failed.connect(_on_failure)
-        self._load_more_worker = worker
-        worker.signals.lifespan_finished.connect(self._clear_load_more_worker)
-        QThreadPool.globalInstance().start(worker)
-
-    def _clear_load_more_worker(self) -> None:
-        """Drop the strong reference to the finished page-load worker."""
-        self._load_more_worker = None
+    def _on_page_failed(self, revision: int, error: Exception) -> None:
+        if revision == self.snapshots.revision:
+            self.error_occurred.emit(str(error))
 
     @property
     def navigation_tip(self) -> str | None:
@@ -457,7 +432,7 @@ class GraphViewModel(QObject):
         self, sha: str, *, from_search: bool = False, include_head: bool = False,
     ) -> None:
         """Load missing history, optionally keeping HEAD in view for reflog comparison."""
-        if (self._repo is None or not self._repo.is_open
+        if (self._repo is None or not self._repo.is_open or self.snapshots.loading
                 or self._load_more_in_flight or self._navigation_loading):
             return
         if from_search and sha in self._visible_shas:
@@ -465,6 +440,8 @@ class GraphViewModel(QObject):
             self.scroll_to_commit_requested.emit(sha)
             return
         path, limit = self._repo.path, self._history_limit
+        counts = self.snapshots.counts
+        revision = self.snapshots.revision
         self._search_revealing = from_search
         self._navigation_loading = True
         self.history_loading_changed.emit(True)
@@ -489,7 +466,7 @@ class GraphViewModel(QObject):
                     size *= 2
                 while True:
                     rows, error = GraphViewModel._compute_graph(
-                        manager, history_limit=size, navigation_tip=target,
+                        manager, history_limit=size, navigation_tip=target, counts=counts,
                     )
                     if error:
                         raise GitError(error)
@@ -504,16 +481,19 @@ class GraphViewModel(QObject):
                 manager.close()
 
         if self._async_enabled:
-            self._navigation_loader.submit((path, sha), read)
+            self._navigation_loader.submit(revision, read)
         else:
             try:
                 result = read()
             except Exception as exc:
-                self._on_reveal_failed(None, exc)
+                self._on_reveal_failed(revision, exc)
             else:
-                self._on_commit_revealed(None, result)
+                self._on_commit_revealed(revision, result)
 
-    def _on_commit_revealed(self, _key, result):
+    def _on_commit_revealed(self, revision, result):
+        if revision != self.snapshots.revision:
+            self.cancel_reveal()
+            return
         target, self._history_limit, rows = result
         self._navigation_tip = target
         self._search_revealing = False
@@ -523,7 +503,10 @@ class GraphViewModel(QObject):
         self.commit_revealed.emit(target)
         self.scroll_to_commit_requested.emit(target)
 
-    def _on_reveal_failed(self, _key, error):
+    def _on_reveal_failed(self, revision, error):
+        if revision != self.snapshots.revision:
+            self.cancel_reveal()
+            return
         self._search_revealing = False
         self._navigation_loading = False
         self.history_loading_changed.emit(False)
@@ -576,6 +559,8 @@ class GraphViewModel(QObject):
         raw_status: dict[str, int] | None = None,
         branch_worktrees: dict[str, str] | None = None,
         navigation_tip: str | None = None,
+        references: ReferenceSnapshot | None = None,
+        counts: HistoryCountCache | None = None,
     ) -> tuple[list[dict], str | None]:
         """Pure data-in/data-out — safe for background threads.
 
@@ -605,7 +590,7 @@ class GraphViewModel(QObject):
                     extra_tips.append(navigation_tip)
                 try:
                     history, truncated_count = repo.get_history_window(
-                        history_limit, extra_tips=extra_tips,
+                        history_limit, extra_tips=extra_tips, references=references, counts=counts,
                     )
                 except GitError:
                     if not navigation_tip:
@@ -614,11 +599,11 @@ class GraphViewModel(QObject):
                     extra_tips.pop()
                     navigation_tip = None
                     history, truncated_count = repo.get_history_window(
-                        history_limit, extra_tips=extra_tips,
+                        history_limit, extra_tips=extra_tips, references=references, counts=counts,
                     )
-            branches = repo.branches
-            tags = repo.tags
-            head_target, head_shorthand = GraphViewModel._head_info_from(repo)
+            branches = list(references.branches) if references else repo.branches
+            tags = list(references.tags) if references else repo.tags
+            head_target, head_shorthand = references.head if references else repo.head_info()
             status = (
                 repo.get_status() if raw_status is None else repo.get_status_from_raw(raw_status)
             )
@@ -629,7 +614,7 @@ class GraphViewModel(QObject):
             return [], str(exc)
 
         try:
-            stash_entries = repo.stash_list
+            stash_entries = references.stashes if references else repo.stash_list
         except (GitError, pygit2.GitError, OSError) as exc:
             message = f"Stash list failed: {exc}"
             if error_callback is not None:
@@ -898,12 +883,6 @@ class GraphViewModel(QObject):
 
     def _head_info(self) -> tuple[str | None, str | None]:
         return self._repo.head_info() if self._repo else (None, None)
-
-    @staticmethod
-    def _head_info_from(
-        repo: RepositoryManager | RemoteRepositoryManager,
-    ) -> tuple[str | None, str | None]:
-        return repo.head_info()
 
     @staticmethod
     def _stash_commit(entry: StashInfo, head_target: str | None) -> CommitInfo:

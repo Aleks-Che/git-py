@@ -58,6 +58,7 @@ from src.core.models import BranchAttribution, FileStatus
 from src.core.partial_patch import SelectionSnapshot
 from src.core.patch_apply import PatchCheck
 from src.core.patch_series import SeriesPlan
+from src.core.pick import PickConflictError
 from src.core.rebase_plan import RebasePlan
 from src.core.repository import RepositoryManager
 from src.core.reviewed_stash import StashReview, review_stash
@@ -210,6 +211,7 @@ class MainViewModel(
     # load is in flight while the UI stays responsive.
     activity_changed = Signal(bool)
     deletion_requested = Signal(object)
+    reset_review_ready = Signal(int, object)
     clipboard_requested = Signal(str)
     file_history_requested = Signal()
 
@@ -255,6 +257,7 @@ class MainViewModel(
             None, self, async_enabled=async_enabled, history_limit=config["graph_history_limit"],
         )
         self._graph_view_model.graph_updated.connect(self._on_worktree_graph_updated)
+        self._snapshots = self._graph_view_model.snapshots
         self._graph_view_model.commit_revealed.connect(self.set_selected_commit)
         self._commit_panel_view_model = CommitPanelViewModel(
             self, config_path=self._config_path, async_enabled=async_enabled,
@@ -283,8 +286,6 @@ class MainViewModel(
         self.active_remote_operation: str | None = None
         self._history_busy = False
         self._repo_load_worker: AsyncWorker | None = None
-        self._continue_after_repo_load: Callable[[], None] | None = None
-        self._after_snapshot: Callable[[], None] | None = None
         # Sequential mutation queue (review finding 10): every
         # *mutating* background operation (push / pull / fetch / merge /
         # rebase / clone / async redo) is started on this pool, which
@@ -400,6 +401,10 @@ class MainViewModel(
         self._deletion_loader.busy_changed.connect(self._update_worker_busy)
         self._deletion_loader.finished.connect(self._on_deletion_reviewed)
         self._deletion_loader.failed.connect(self._on_deletion_review_failed)
+        self._reset_loader = LatestWorker(self)
+        self._reset_loader.busy_changed.connect(self._update_worker_busy)
+        self._reset_loader.finished.connect(self._on_reset_reviewed)
+        self._reset_loader.failed.connect(self._on_reset_review_failed)
         self._detail_loader = LatestWorker(self)
         self._detail_loader.busy_changed.connect(self._on_commit_diff_busy)
         self._detail_loader.finished.connect(self._on_detail_loaded)
@@ -470,7 +475,6 @@ class MainViewModel(
         return bool(
             self._active_workers or self._worktree_refresh_worker is not None
             or self._mutation_pool.activeThreadCount()
-            or self._graph_view_model._load_more_worker is not None
             or self._commit_panel_view_model.is_generating
             or any(worker.has_workers for worker in self.findChildren(LatestWorker))
         )
@@ -602,8 +606,6 @@ class MainViewModel(
         self.remote.deactivate()
         self._pending_pull = None
         self.diff_preferences.set_wip_filtered(False)
-        self._continue_after_repo_load = None
-        self._after_snapshot = None
         self.stop_worktree_refresh()
         self._worktree_selected_version = None
         self._worktree_line_stats_version = None
@@ -629,6 +631,7 @@ class MainViewModel(
         self._branch_of_commit_cache.clear()
         self._commit_detail_cache.clear()
         self._deletion_loader.invalidate()
+        self._reset_loader.invalidate()
         self._detail_loader.invalidate()
         self._commit_diff_loader.invalidate()
         self._commit_diff_cache.clear()
@@ -647,14 +650,11 @@ class MainViewModel(
             self.repository_changed.emit(None)
             return
 
+        self._graph_view_model.set_repository(manager, refresh=False)
+        self._commit_panel_view_model.set_repository(manager, refresh=False)
+        self._branch_panel_view_model.set_repository(manager, refresh=False)
         if refresh:
-            self._graph_view_model.set_repository(manager)
-            self._commit_panel_view_model.set_repository(manager)
-            self._branch_panel_view_model.set_repository(manager)
-        else:
-            self._graph_view_model.set_repository(manager, refresh=False)
-            self._commit_panel_view_model.set_repository(manager, refresh=False)
-            self._branch_panel_view_model.set_repository(manager, refresh=False)
+            self._refresh_bound_views()
 
         self.repository_changed.emit(manager.path)
         # A deferred open restores the journal in the repository loader.
@@ -756,6 +756,9 @@ class MainViewModel(
             self.commit_hooks.start(command.hooks, amend=isinstance(command, AmendCommitCommand))
         try:
             self._command_processor.execute(command)
+        except PickConflictError as exc:
+            self._on_async_failed(command, exc, log_tag=tag)
+            return
         except GitError as exc:
             if self.commit_hooks.active:
                 self._commit_hook_failed(exc, tag)
@@ -1846,77 +1849,36 @@ class MainViewModel(
 
     @_guard_mutation
     def cherry_pick(self, sha: str) -> None:
-        """Cherry-pick ``sha`` onto HEAD via :class:`CherryPickCommand`.
-
-        Cherry-pick only stages the change (it does not create a new
-        commit) — the user follows up with a regular :meth:`commit_changes`.
-        On a conflict the staging is left as-is and the VM transitions
-        into the conflict state.
-        """
-        if self.remote.tab:
-            self.remote.cherry_pick(sha)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("cherry-pick", f"Cherry-pick {sha[:7]!r} failed: no repo", level="error")
-            return
-        from src.viewmodels.commands import CherryPickCommand
-
-        self._log("cherry-pick", f"Cherry-pick {sha[:7].rstrip()}")
-        command = CherryPickCommand(self._repo_manager, sha)
-        try:
-            self._command_processor.execute(command)
-        except MergeConflictError as exc:
-            self._log("cherry-pick", f"Cherry-pick {sha[:7]!r} produced conflicts", level="warn")
-            self._set_conflict_state(
-                "cherry-pick",
-                conflicting_paths=exc.conflicting_paths,
-                sha=sha,
-            )
-            return
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("cherry-pick", f"Cherry-pick {sha[:7]!r} failed: {exc}", level="error")
-            return
-        self._commit_panel_view_model.refresh_status()
-        self._log("cherry-pick", f"Cherry-pick {sha[:7]!r} staged")
+        """Stage a pick, leaving the user to commit it."""
+        self._execute_pick(sha)
 
     @_guard_mutation
     def cherry_pick_commit(self, sha: str) -> None:
-        """Cherry-pick ``sha`` and commit the result immediately.
+        """Commit a clean pick immediately, keeping the original author and message."""
+        self._execute_pick(sha, auto_commit=True)
 
-        Graph context-menu variant of :meth:`cherry_pick`: the staged
-        result is committed with the original message and authorship.
-        On conflict the staging is left as-is and the VM transitions
-        into the conflict state.
-        """
+    def _execute_pick(self, sha: str, *, auto_commit: bool = False, inverse: bool = False) -> None:
         if self.remote.tab:
-            self.remote.cherry_pick(sha, auto_commit=True)
+            if inverse:
+                self.remote.revert(sha)
+            else:
+                self.remote.cherry_pick(sha, auto_commit=auto_commit)
             return
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
-            self._log("cherry-pick", f"Cherry-pick {sha[:7]!r} failed: no repo", level="error")
             return
-        from src.viewmodels.commands import CherryPickCommand
+        from src.viewmodels.pick_commands import CherryPickCommand, RevertCommand
 
-        self._log("cherry-pick", f"Cherry-pick+commit {sha[:7].rstrip()}")
-        command = CherryPickCommand(self._repo_manager, sha, auto_commit=True)
-        try:
-            self._command_processor.execute(command)
-        except MergeConflictError as exc:
-            self._log("cherry-pick", f"Cherry-pick {sha[:7]!r} produced conflicts", level="warn")
-            self._set_conflict_state(
-                "cherry-pick",
-                conflicting_paths=exc.conflicting_paths,
-                sha=sha,
-            )
-            return
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("cherry-pick", f"Cherry-pick {sha[:7]!r} failed: {exc}", level="error")
-            return
-        self._refresh_all_views()
-        self._log("cherry-pick", f"Cherry-pick {sha[:7]!r} committed")
+        command = (
+            RevertCommand(self._repo_manager, sha) if inverse else
+            CherryPickCommand(self._repo_manager, sha, auto_commit=auto_commit)
+        )
+        tag = "revert" if inverse else "cherry-pick"
+        self._log(tag, command.name)
+        refresh = (
+            self._refresh_all_views if auto_commit else self._commit_panel_view_model.refresh_status
+        )
+        self._execute_wip_command(command, refresh, tag)
 
     @_guard_mutation
     def drop_commit(self, sha: str) -> None:
@@ -2383,38 +2345,8 @@ class MainViewModel(
 
     @_guard_mutation
     def revert(self, sha: str) -> None:
-        """Revert ``sha`` via :class:`RevertCommand`.
-
-        Mirrors :meth:`cherry_pick` — stages the inverse change but
-        does not commit.
-        """
-        if self.remote.tab:
-            self.remote.revert(sha)
-            return
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            self.error_occurred.emit("No repository open.")
-            self._log("revert", f"Revert {sha[:7]!r} failed: no repo", level="error")
-            return
-        from src.viewmodels.commands import RevertCommand
-
-        self._log("revert", f"Revert {sha[:7].rstrip()}")
-        command = RevertCommand(self._repo_manager, sha)
-        try:
-            self._command_processor.execute(command)
-        except MergeConflictError as exc:
-            self._log("revert", f"Revert {sha[:7]!r} produced conflicts", level="warn")
-            self._set_conflict_state(
-                "revert",
-                conflicting_paths=exc.conflicting_paths,
-                sha=sha,
-            )
-            return
-        except GitError as exc:
-            self.error_occurred.emit(str(exc))
-            self._log("revert", f"Revert {sha[:7]!r} failed: {exc}", level="error")
-            return
-        self._commit_panel_view_model.refresh_status()
-        self._log("revert", f"Revert {sha[:7]!r} staged")
+        """Stage the inverse of the selected commit."""
+        self._execute_pick(sha, inverse=True)
 
     @_guard_mutation
     def revert_commit(self, sha: str, mainline: int = 0) -> None:
@@ -2926,7 +2858,6 @@ class MainViewModel(
             self.error_occurred.emit(message)
             return
         # Domain exceptions we surface with a dedicated path.
-        from src.core.exceptions import MergeConflictError, RebaseConflictError
         from src.core.operations import conflicting_paths, revert_head_oid
         from src.viewmodels.commands import RevertCommitCommand
 
@@ -2942,6 +2873,13 @@ class MainViewModel(
                 self._log("revert", f"Revert needs attention: {message}", level="warn")
                 return
 
+        if isinstance(exc, PickConflictError):
+            operation = "revert" if exc.pending.inverse else "cherry-pick"
+            self._set_conflict_state(
+                operation, conflicting_paths=exc.conflicting_paths,
+                sha=exc.pending.source, pending_pick=exc.pending,
+            )
+            return
         if isinstance(exc, MergeConflictError):
             if log_tag:
                 self._log(log_tag, f"Operation failed (conflicts): {message}", level="warn")

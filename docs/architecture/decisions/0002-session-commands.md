@@ -52,5 +52,7 @@
 
 [Границы отмены](../../specs/undo-redo.md) ·
 [Проверки исполнителя](../../../tests/viewmodels/test_command_execution.py) ·
+[Согласованность снимка](../../../tests/viewmodels/test_snapshot_consistency.py) ·
 [Проверки коммита](../../../tests/viewmodels/test_commit_command.py) ·
+[История cherry-pick и Revert](../../../tests/viewmodels/test_pick_history.py) ·
 [Сквозные сценарии](../../testing/scenarios/regressions.md)

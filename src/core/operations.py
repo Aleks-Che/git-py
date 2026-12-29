@@ -55,6 +55,7 @@ from src.core.exceptions import (
     StashSaveError,
 )
 from src.core.file_diff import MAX_PATCH_CONTEXT, extract_file_patch
+from src.core.ignore import add_to_gitignore
 from src.core.merge_context import MergeContext
 from src.core.models import BranchAttribution, CommitInfo, RemoteInfo
 from src.core.pull_strategy import (
@@ -346,40 +347,25 @@ def checkout_fetched_branch(
     *,
     force: bool = False,
 ) -> bool:
-    """Check out a fetched local tracking branch; return whether it diverged.
+    """Check out a previously fetched branch and preserve a diverged local tip by default."""
+    from src.core.remote_checkout import apply_checkout, review_checkout
 
-    A forced reset updates the requested local ref, even when a different
-    branch is currently checked out. Ordinary checkout preserves local work.
-    """
-    if "/" not in remote_branch:
-        raise InvalidRefError(f"Not a remote branch: {remote_branch!r}")
-    local_name = remote_branch.split("/", 1)[1]
-    with unwrap(repo) as r:
+    if isinstance(repo, pygit2.Repository):
+        if not repo.workdir:
+            raise GitError("Remote checkout requires a working directory.")
+        manager = RepositoryManager(repo.workdir)
         try:
-            remote = r.lookup_branch(remote_branch, pygit2.GIT_BRANCH_REMOTE)
-            if remote is None:
-                raise InvalidRefError(f"Unknown remote branch: {remote_branch!r}")
-            local = r.lookup_branch(local_name)
-            diverged = bool(
-                local is not None and local.target != remote.target
-                and not r.descendant_of(remote.target, local.target)
-            )
-            destination = local.target if diverged and not force else remote.target
-            destructive = force and local is not None
-            if not destructive:
-                ensure_safe_tree_update(r, str(destination), f"check out {remote_branch}")
-            # Update the worktree before moving either ref. On checkout failure,
-            # the original branch tips and HEAD still describe the old state.
-            r.checkout_tree(r[destination], strategy=pygit2.GIT_CHECKOUT_FORCE)
-            if local is None:
-                local = r.create_branch(local_name, r[destination])
-            elif local.target != destination:
-                local.set_target(destination, f"update from {remote_branch}")
-            local.upstream = remote
-            r.set_head(local.name)
-            return diverged and not force
-        except (KeyError, ValueError, pygit2.GitError) as exc:
-            raise GitError(f"Cannot check out {remote_branch!r}: {exc}") from exc
+            return checkout_fetched_branch(manager, remote_branch, force=force)
+        finally:
+            manager.close()
+    review = review_checkout(repo, remote_branch, force=force)
+    try:
+        oid = repo.repo.lookup_reference(f"refs/remotes/{remote_branch}").target
+        if not isinstance(oid, pygit2.Oid):
+            raise GitError("Expected a direct remote-tracking branch.")
+    except (KeyError, ValueError, pygit2.GitError) as exc:
+        raise InvalidRefError(f"Unknown remote branch: {remote_branch!r}") from exc
+    return apply_checkout(repo, review, str(oid), force=force).diverged
 
 
 def rename_branch(
@@ -1118,64 +1104,19 @@ def cherry_pick(
     the staged result is committed immediately with the original
     message and authorship (committer is the current user).
     """
-    with unwrap(repo) as r:
-        if r.head_is_unborn:
-            raise GitError("Cannot cherry-pick: HEAD is unborn.")
-        try:
-            commit = r.revparse_single(sha).peel(pygit2.Commit)
-        except (KeyError, pygit2.GitError, ValueError) as exc:
-            raise InvalidRefError(f"Unknown revision: {sha!r}") from exc
-        try:
-            r.cherrypick(commit.id)
-        except pygit2.GitError as exc:
-            raise GitError(f"Cherry-pick failed: {exc}") from exc
-        conflicts = _collect_conflicts(r)
-        if conflicts:
-            raise MergeConflictError(
-                f"Cherry-pick of {sha!r} produced conflicts.",
-                conflicting_paths=conflicts,
-            )
-        if create_commit:
-            return commit_changes(
-                r,
-                commit.message,
-                author=commit.author,
-                stage_all=False,
-            )
-        head = r[r.head.target]
-    return _to_commit_info(head)
+    from src.core.pick import apply_pick
+
+    return apply_pick(repo, sha, inverse=False, create_commit=create_commit)[0]
 
 
 def revert(
     repo: RepositoryManager | pygit2.Repository,
     sha: str,
 ) -> CommitInfo:
-    """Apply the inverse of ``sha`` to the index and worktree.
+    """Stage the inverse of ``sha`` without creating a commit."""
+    from src.core.pick import apply_pick
 
-    A successful operation returns the current ``HEAD`` commit information;
-    it does not create a commit. If the inverse cannot be applied cleanly,
-    :class:`MergeConflictError` is raised and the caller must resolve and
-    commit the staged result.
-    """
-    with unwrap(repo) as r:
-        if r.head_is_unborn:
-            raise GitError("Cannot revert: HEAD is unborn.")
-        try:
-            commit = r.revparse_single(sha).peel(pygit2.Commit)
-        except (KeyError, pygit2.GitError, ValueError) as exc:
-            raise InvalidRefError(f"Unknown revision: {sha!r}") from exc
-        try:
-            r.revert(commit)
-        except pygit2.GitError as exc:
-            raise GitError(f"Revert failed: {exc}") from exc
-        conflicts = _collect_conflicts(r)
-        if conflicts:
-            raise MergeConflictError(
-                f"Revert of {sha!r} produced conflicts.",
-                conflicting_paths=conflicts,
-            )
-        head = r[r.head.target]
-    return _to_commit_info(head)
+    return apply_pick(repo, sha, inverse=True)[0]
 
 
 def revert_head_oid(repo: RepositoryManager | pygit2.Repository) -> str | None:
@@ -1207,18 +1148,24 @@ def _commit_revert_result(
         raise GitError(f"Cannot complete revert: {exc}") from exc
 
 
-def _ensure_revert_paths_safe(
-    r: pygit2.Repository, commit: pygit2.Commit, mainline: int,
+def _ensure_pick_paths_safe(
+    r: pygit2.Repository, commit: pygit2.Commit, *, inverse: bool, mainline: int = 0,
 ) -> None:
-    """Protect ignored files too: libgit2's default revert checkout replaces them."""
+    """Protect ignored destinations that libgit2's default checkout can overwrite."""
     if not commit.parent_ids:
-        return  # Reverting a root only removes paths; it never restores one.
-    parent = commit.parents[mainline - 1 if mainline else 0]
+        if inverse:
+            return  # Reverting a root only removes paths.
+        diff = commit.tree.diff_to_tree(swap=True)
+    else:
+        parent = commit.parents[mainline - 1 if mainline else 0]
+        diff = r.diff(commit.tree, parent.tree) if inverse else r.diff(parent.tree, commit.tree)
     destinations = {
-        os.path.normcase(delta.new_file.path).replace("\\", "/")
-        for delta in r.diff(commit.tree, parent.tree).deltas
+        os.path.normcase(delta.new_file.path).replace(os.sep, "/")
+        for delta in diff.deltas
         if delta.status != pygit2.GIT_DELTA_DELETED
     }
+    if not destinations:
+        return
     directories = {
         path[:i] for path in destinations for i, char in enumerate(path) if char == "/"
     }
@@ -1227,8 +1174,9 @@ def _ensure_revert_paths_safe(
             continue
         collision = _untracked_tree_collision(r, path, destinations, directories)
         if collision is not None:
+            action = "revert" if inverse else "cherry-pick"
             raise DirtyWorkTreeError(
-                f"Cannot revert: untracked or ignored path {collision!r} would be overwritten. "
+                f"Cannot {action}: untracked or ignored path {collision!r} would be overwritten. "
                 "Move or stash it first.",
             )
 
@@ -1263,8 +1211,8 @@ def revert_commit(
             r.index.read(force=True)
             if any(flags & _CONFLICTING_STATUS_FLAGS for flags in r.status().values()):
                 raise DirtyWorkTreeError("Commit or stash local changes before reverting a commit.")
-            _ensure_revert_paths_safe(r, commit, mainline)
             if mainline:
+                _ensure_pick_paths_safe(r, commit, inverse=True, mainline=mainline)
                 # pygit2.Repository.revert does not expose the mainline option.
                 completed = _run_git_in_workdir(
                     r, ["revert", "--no-commit", "-m", str(mainline), str(commit.id)],
@@ -1278,7 +1226,10 @@ def revert_commit(
                 if completed.returncode:
                     raise GitError(f"Revert failed: {completed.stderr.strip()}")
             else:
-                revert(r, str(commit.id))
+                # Keep REVERT_HEAD until the graph's separate commit succeeds.
+                from src.core.pick import begin_pick
+
+                begin_pick(r, str(commit.id), inverse=True)
             if r.index.write_tree() == r.head.peel(pygit2.Commit).tree_id:
                 r.state_cleanup()
                 raise GitError("The selected commit has no changes to revert on this branch.")
@@ -2991,35 +2942,6 @@ def discard_file(
     """Restore one or more files to HEAD, returning the bounded undo snapshot."""
     paths = (path,) if isinstance(path, str) else tuple(dict.fromkeys(path))
     return discard_files(repo, paths, max_backup_bytes, expected_head, scope)
-
-
-def add_to_gitignore(
-    repo: RepositoryManager | pygit2.Repository,
-    pattern: str,
-) -> None:
-    """Append a pattern to the repository's ``.gitignore`` file.
-
-    Creates the ``.gitignore`` file if it does not exist. The pattern is
-    added on a new line. Raises :class:`GitError` on I/O errors.
-    """
-    with unwrap(repo) as r:
-        workdir = r.workdir
-        if workdir is None:
-            raise GitError("Cannot write .gitignore in a bare repository.")
-    gitignore_path = Path(workdir) / ".gitignore"
-    try:
-        gitignore_path.parent.mkdir(parents=True, exist_ok=True)
-        existing = ""
-        if gitignore_path.exists():
-            existing = gitignore_path.read_text(encoding="utf-8")
-        if pattern in existing.splitlines():
-            return  # already ignored
-        with gitignore_path.open("a", encoding="utf-8") as f:
-            if existing and not existing.endswith("\n"):
-                f.write("\n")
-            f.write(pattern + "\n")
-    except OSError as exc:
-        raise GitError(f"Failed to write .gitignore: {exc}") from exc
 
 
 def delete_file_from_disk(

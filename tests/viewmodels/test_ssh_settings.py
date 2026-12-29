@@ -37,7 +37,7 @@ def test_network_operations_reload_selected_key(
         calls.append(shlex.split(kwargs["env"]["GIT_SSH_COMMAND"]))
         if args[1] == "clone":
             pygit2.init_repository(args[-1], initial_head="main")
-        elif action == "pull" and args[1] == "fetch":
+        elif action in {"pull", "checkout", "reset"} and args[1] == "fetch":
             # A real successful fetch records the tip to merge in FETCH_HEAD.
             (Path(repo.path) / "FETCH_HEAD").write_bytes(f"{repo.head.target}\t\tmain\n".encode())
         return subprocess.CompletedProcess(args, 0, "", "")

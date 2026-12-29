@@ -33,11 +33,11 @@ class GitCommand(ABC):
     """
 
     _timestamp: float | None = None
-    # Commands that have no effect (or whose undo has no effect) are not
-    # entered into the undo/redo history. Subclasses may set this during
-    # ``execute`` when the outcome is known (for example, an up-to-date
-    # merge).
+    # A known no-op (e.g. an identical ignore rule) is an execution result.
+    # A successful write can independently have no supported inverse.
     is_noop = False
+    undoable = True
+    # Applies only when the operation does not create an Undo entry.
     preserve_redo = False
     background = False
 

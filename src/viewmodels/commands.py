@@ -34,6 +34,7 @@ from src.core.branch_publication import (
     publish_branch,
     validate_publication,
 )
+from src.core.branch_transition import MergeOrigin
 from src.core.checkout import CheckoutChange, checkout
 from src.core.commit_execution import CommitResult, HookRun, execute_plain_commit, restore_commit
 from src.core.conflict_resolution import ConflictSnapshot, write_resolution
@@ -41,6 +42,7 @@ from src.core.diff_parser import ParsedDiffLine
 from src.core.discard import DiscardScope
 from src.core.exceptions import GitError, MergeConflictError
 from src.core.file_edit import TextFileSnapshot, replace_text_file
+from src.core.head_state import HeadState, read_head, restore_head_tip
 from src.core.index_repair import repair_file_status
 from src.core.merge_context import MergeContext
 from src.core.operations import (
@@ -52,7 +54,6 @@ from src.core.operations import (
     add_remote,
     add_to_gitignore,
     apply_pull,
-    cherry_pick,
     complete_revert,
     create_tag,
     delete_branch,
@@ -75,7 +76,6 @@ from src.core.operations import (
     reset,
     restore_index_entry,
     restore_pull,
-    revert,
     revert_commit,
     snapshot_index_entry,
     squash_commits,
@@ -90,6 +90,15 @@ from src.core.operations import (
 from src.core.pull_strategy import is_pull_rebase
 from src.core.remote import ref_operations as remote_refs
 from src.core.remote.repository import RemoteRepositoryManager
+from src.core.remote_checkout import (
+    CheckoutReview,
+    FetchedCheckout,
+    apply_checkout,
+    fetched_tip,
+    prepare_fetch,
+    review_checkout,
+    undo_checkout,
+)
 from src.core.remote_targets import RemoteTargets, remote_targets
 from src.core.repository import RepositoryManager
 from src.core.reviewed_stash import SavedWip, StashReview, save_reviewed_wip, undo_reviewed_wip
@@ -111,6 +120,7 @@ from src.viewmodels.patch_commands import (
 from src.viewmodels.patch_commands import (
     PatchSeriesCommand as PatchSeriesCommand,
 )
+from src.viewmodels.pick_commands import CherryPickCommand, RevertCommand
 from src.viewmodels.remote_clone_command import RemoteCloneCommand
 from src.viewmodels.remote_history_commands import HistoryCommand
 from src.viewmodels.remote_stash_commands import StashCommand
@@ -133,7 +143,7 @@ from src.viewmodels.stash_commands import (
 class RepairFileStatusCommand(GitCommand):
     """Refresh index metadata; there is no content change to undo."""
 
-    is_noop = True
+    undoable = False
 
     def __init__(self, repo: RepositoryManager | RemoteRepositoryManager, paths: list[str]) -> None:
         self._repo = repo
@@ -316,17 +326,18 @@ class CommandProcessor(QObject):
                     if getattr(pending, "paused_merge", None) == command.merge_context:
                         stack.remove(pending)
                         break
-        if not command.is_noop:
+        record_undo = command.undoable and not command.is_noop
+        if record_undo:
             self._undo_stack.append(command)
         # A pause, a partial resolution, Abort or reviewing a fetched tip
         # must not consume the Redo stack.
-        transient = command.is_noop and (
-            getattr(command, "preserve_redo", False)
+        transient = not record_undo and (
+            command.preserve_redo
             or self.sequence_active
             or (isinstance(command, StashCommand) and command.is_remote)
             or isinstance(
                 command, InteractiveRebaseCommand | PatchSeriesCommand | BisectCommand
-                | PreparePullCommand | PullCommand | AbortRebaseCommand,
+                | PullCommand,
             )
         )
         if action == "execute" and not transient:
@@ -554,7 +565,7 @@ class CommitCommand(GitCommand):
                 self._repo, self._message, author=self._author, committer=self._committer,
             )
             self._previous_head = self.result.previous_sha
-        self.is_noop = self._previous_head is None
+        self.undoable = self._previous_head is not None
 
     def undo(self) -> None:
         if self._previous_head is None:
@@ -666,7 +677,7 @@ class _CheckoutCommand(GitCommand):
             self._change = checkout(
                 self._repo, self._target, detached=self._detached, change=self._change,
             )
-            self.is_noop = self._change.before.oid is None
+            self.undoable = self._change.before.oid is not None
             return
         if self._before and self._after:
             remote_refs.restore_checkout(self._repo, self._before, self._after)
@@ -690,10 +701,10 @@ class _CheckoutCommand(GitCommand):
                 f"{len(dirty)} file(s) ({', '.join(dirty[:5])}).",
             )
         self._before, self._after = previous, destination
-        self.is_noop = previous[0] is None
+        self.undoable = previous[0] is not None
 
     def undo(self) -> None:
-        if self.is_noop:
+        if not self.undoable:
             return
         if self._before and self._after:
             remote_refs.restore_checkout(self._repo, self._after, self._before)
@@ -811,7 +822,7 @@ class DeleteBranchCommand(GitCommand):
 class DeleteRemoteBranchCommand(GitCommand):
     """One irreversible server operation, separate from the undoable local step."""
 
-    is_noop = True
+    undoable = False
 
     def __init__(
         self, repo: RepositoryManager, plan: BranchDeletion, *,
@@ -945,17 +956,9 @@ class MergeCommand(HistoryCommand):
         # drag-and-drop and context-menu merges — the user asked
         # for a merge, so the history should show one.
         self._no_ff = no_ff
-        # The target and HEAD may be different branches.  Keep both refs,
-        # rather than only the current HEAD SHA, because core.merge_branch
-        # checks out an explicitly requested target before merging.
-        self._target_ref_name: str | None = None
-        self._target_sha_before: str | None = None
-        self._head_ref_name_before: str | None = None
-        self._head_sha_before: str | None = None
+        self._origin: MergeOrigin | None = None
+        self._result: HeadState | None = None
         self._merge_oid: str | None = None
-        self._expected_head_after: str | None = None
-        self._expected_head_ref_after: str | None = None
-        self._head_moved = False
         self._had_conflict_in_execute = False
         self.paused_merge: MergeContext | None = None
         self.reviewed_refs = (source, target) if target else (source,)
@@ -967,146 +970,73 @@ class MergeCommand(HistoryCommand):
                 no_ff=self._no_ff,
             )
             return
-        repo = self._repo.repo
-        target_name = self._target or (None if repo.head_is_detached else repo.head.shorthand)
-        if target_name is None:
-            from src.core.exceptions import GitError
-
-            raise GitError("merge_branch requires a target branch (HEAD is detached).")
-
-        # Capture all rollback state before core.merge_branch is called.  In
-        # particular, this is the target branch's old tip, not necessarily
-        # the branch currently checked out by the user.
-        self._target_ref_name = f"refs/heads/{target_name}"
-        try:
-            target_ref = repo.lookup_reference(self._target_ref_name)
-        except (KeyError, ValueError, pygit2.GitError) as exc:
-            from src.core.exceptions import GitError
-
-            raise GitError(f"Unknown target branch: {target_name!r}.") from exc
-        self._target_sha_before = str(target_ref.target)
-        self._head_ref_name_before = None
-        self._head_sha_before = None
-        if not repo.head_is_unborn and not repo.head_is_detached:
-            self._head_ref_name_before = repo.head.name
-            self._head_sha_before = str(repo.head.target)
-
+        origin = MergeOrigin.capture(self._repo, self._target)
+        if self._origin and self._origin != origin:
+            raise GitError("HEAD or the target branch changed. Review the merge again.")
+        self._origin = origin
         try:
             merge_branch(
-                self._repo,
-                self._source,
-                target=self._target,
-                message=self._message,
-                no_ff=self._no_ff,
-                previous_merge_oid=self._merge_oid,
+                self._repo, self._source, target=self._target, message=self._message,
+                no_ff=self._no_ff, previous_merge_oid=self._merge_oid,
             )
         except MergeConflictError as exc:
             self._had_conflict_in_execute = True
             self.paused_merge = MergeContext.from_error(self._repo, exc)
             self._merge_oid = None
-            self._expected_head_after = _current_head_oid(self._repo)
-            self._expected_head_ref_after = repo.head.name
-            self._head_moved = False
+            self._result = origin.target
             self.is_noop = False
             raise
 
-        ref_after = repo.lookup_reference(self._target_ref_name)
-        after_sha = str(ref_after.target)
-        self._merge_oid = after_sha if after_sha != self._target_sha_before else None
-        self._expected_head_after = _current_head_oid(self._repo)
-        self._expected_head_ref_after = repo.head.name
-        self._head_moved = (
-            self._head_ref_name_before != (None if repo.head_is_detached else repo.head.name)
-            or (
-                self._head_sha_before is not None
-                and not repo.head_is_unborn
-                and str(repo.head.target) != self._head_sha_before
-            )
-        )
-        self.is_noop = self._merge_oid is None and not self._head_moved
+        self._result = read_head(self._repo.storage)
+        self._merge_oid = self._result.oid if self._result != origin.target else None
+        self.is_noop = self._result == origin.head
 
     def undo(self) -> None:
         if self.is_remote:
             self._undo_remote()
             return
-        # A failed merge leaves MERGE_HEAD and conflict entries behind.
-        # Abort that operation instead of treating it like a clean merge.
+        if not self._origin or not self._result:
+            return
         if self._had_conflict_in_execute:
-            _ensure_head_at(
-                self._repo, self._target_sha_before, "undo the conflicted merge",
-                self._target_ref_name,
-            )
+            self._origin.verify_return(self._repo)
             abort_merge(self._repo, expected=self.paused_merge)
             self.paused_merge = None
-            # The conflicting merge kept HEAD on the target branch;
-            # return the user to the branch they started from.
-            self._restore_previous_head()
             self._had_conflict_in_execute = False
-            return
-        # Up-to-date merges on the current branch do not move anything.  A
-        # target merge from another branch can still have checked out the
-        # target, though, so restore HEAD whenever that checkout happened.
-        if self._target_ref_name is None or self._target_sha_before is None:
-            return
-        repo = self._repo.repo
-        target_ref = repo.lookup_reference(self._target_ref_name)
-        if self._merge_oid is None and not self._head_moved:
-            return
-
-        # Refuse to clobber external changes: the target ref must still
-        # point at the merge result and HEAD must still be where this
-        # command left it (review: verify *all* refs an undo touches,
-        # not just HEAD).
-        if self._merge_oid is not None:
-            current_target = str(target_ref.target)
-            if current_target != self._merge_oid:
-                raise GitError(
-                    f"Cannot undo the merge: branch "
-                    f"{self._target_ref_name.removeprefix('refs/heads/')!r} "
-                    f"has moved since the merge (expected "
-                    f"{self._merge_oid[:7]}, now {current_target[:7]}). "
-                    "Reconcile manually (e.g. via the Git CLI) first.",
-                )
-        _ensure_head_at(
-            self._repo, self._expected_head_after, "undo the merge",
-            self._expected_head_ref_after,
-        )
-        destination = self._head_sha_before or self._target_sha_before
-        if self._head_ref_name_before != self._target_ref_name:
-            if self._head_ref_name_before is not None:
-                destination = str(repo.lookup_reference(self._head_ref_name_before).target)
-        _ensure_no_uncommitted_changes(self._repo, "undo the merge", destination)
-
-        try:
-            target_ref.set_target(self._target_sha_before)
-            if self._head_ref_name_before is not None:
-                repo.set_head(self._head_ref_name_before)
-                repo.checkout_head(strategy=pygit2.GIT_CHECKOUT_FORCE)
-            elif self._head_sha_before is not None:
-                repo.create_reference_direct("HEAD", self._head_sha_before, force=True)
-                repo.checkout_head(strategy=pygit2.GIT_CHECKOUT_FORCE)
-        except (KeyError, ValueError, pygit2.GitError) as exc:
-            raise GitError(f"Failed to undo merge: {exc}") from exc
-
-    def _restore_previous_head(self) -> None:
-        """Restore the original branch after abort, protecting local files."""
-        repo = self._repo.repo
-        if self._head_ref_name_before is None:
-            return
-        try:
-            current = None if repo.head_is_detached else repo.head.name
-            if current != self._head_ref_name_before:
-                destination = str(repo.lookup_reference(self._head_ref_name_before).target)
-                ensure_safe_tree_update(self._repo, destination, "restore the original branch")
-                repo.set_head(self._head_ref_name_before)
-                repo.checkout_head(strategy=pygit2.GIT_CHECKOUT_FORCE)
-        except (KeyError, ValueError, pygit2.GitError) as exc:
-            raise GitError(f"Cannot restore the original branch: {exc}") from exc
+        self._origin.restore(self._repo, self._result)
 
     @property
     def name(self) -> str:
         suffix = f" into {self._target}" if self._target else ""
         return f"merge {self._source}{suffix}"
+
+
+def _fetch_branch(manager: RepositoryManager, source: str, ssh_key_path: str | None) -> str:
+    target = prepare_fetch(manager, source)
+    fetch(manager, target.remote, [target.refspec], ssh_key_path=ssh_key_path)
+    return fetched_tip(manager, target)
+
+
+class MergeFetchedBranchCommand(MergeCommand):
+    """Fetch once, merge the verified remote OID and pin that parent for Redo."""
+
+    def __init__(
+        self, repo: RepositoryManager, source: str, target: str, *, ssh_key_path: str | None,
+    ) -> None:
+        super().__init__(repo, source, target, message=f"Merge {source} into {target}", no_ff=True)
+        self._remote_branch = source
+        self._ssh_key_path = ssh_key_path
+        self._origin = MergeOrigin.capture(repo, target)
+        self._fetched = False
+
+    def execute(self) -> None:
+        if not self._fetched:
+            self._source = _fetch_branch(self._repo, self._remote_branch, self._ssh_key_path)
+            self._fetched = True
+        super().execute()
+
+    @property
+    def name(self) -> str:
+        return f"merge {self._remote_branch} into {self._target}"
 
 
 class RebaseCommand(HistoryCommand):
@@ -1182,65 +1112,6 @@ class RebaseCommand(HistoryCommand):
         return f"rebase onto {self._upstream}"
 
 
-class CherryPickCommand(HistoryCommand):
-    """Cherry-pick ``sha`` onto the current HEAD; undo the touched index paths.
-
-    With ``auto_commit`` the staged result is committed immediately
-    (original message + authorship); undo still rewinds to the
-    captured HEAD.
-    """
-
-    def __init__(self, repo: _RefRepository, sha: str, *, auto_commit: bool = False) -> None:
-        self._repo = repo
-        self._sha = sha
-        self._auto_commit = auto_commit
-        self._previous_head: str | None = None
-        self._previous_head_was_detached: bool = False
-        self._index_paths: dict[str, int] = {}
-        self._index_entries: dict[str, tuple[str, int] | None] = {}
-        self._index_captured = False
-
-    def _capture_index(self) -> None:
-        if self._index_captured:
-            return
-        status = self._repo.repo.status()
-        self._index_paths = {path: int(flag) for path, flag in status.items()}
-        self._index_entries = {
-            path: snapshot_index_entry(self._repo, path)
-            for path in self._index_paths
-        }
-        self._index_captured = True
-
-    def _restore_index(self) -> None:
-        for path, entry in self._index_entries.items():
-            restore_index_entry(self._repo, path, entry)
-
-    def execute(self) -> None:
-        if self.is_remote:
-            self._execute_remote("cherry_pick", self._sha, create_commit=self._auto_commit)
-            return
-        self._capture_index()
-        pygit2_repo = self._repo.repo
-        if not pygit2_repo.head_is_unborn:
-            self._previous_head = str(pygit2_repo.head.target)
-            self._previous_head_was_detached = pygit2_repo.head_is_detached
-        cherry_pick(self._repo, self._sha, create_commit=self._auto_commit)
-
-    def undo(self) -> None:
-        if self.is_remote:
-            self._undo_remote()
-            return
-        if self._previous_head is None:
-            return
-        reset(self._repo, self._previous_head, mode="mixed")
-        self._restore_index()
-
-    @property
-    def name(self) -> str:
-        short = self._sha[:7] if len(self._sha) >= 7 else self._sha
-        return f"cherry-pick {short}"
-
-
 class DropCommitCommand(HistoryCommand):
     """Drop ``sha`` from the current branch; undo by resetting.
 
@@ -1312,7 +1183,10 @@ class EditCommitMessageCommand(GitCommand):
         if self._previous_head is None:
             return
         _ensure_head_at(self._repo, self._new_head, "undo the message edit", self._new_head_ref)
-        self._repo.repo.head.set_target(self._previous_head, "undo: restore pre-reword tip")
+        restore_head_tip(
+            self._repo.storage, HeadState(self._new_head, self._new_head_ref),
+            self._previous_head, "undo: restore pre-reword tip",
+        )
 
     @property
     def name(self) -> str:
@@ -1371,9 +1245,9 @@ class SquashCommitsCommand(HistoryCommand):
             # Tip-range squash only moved the branch ref in execute;
             # undo is the exact inverse — the index and worktree keep
             # whatever the user had there (staged or dirty).
-            self._repo.repo.head.set_target(
-                self._previous_head,
-                "undo: restore pre-squash tip",
+            restore_head_tip(
+                self._repo.storage, HeadState(self._new_head, self._new_head_ref),
+                self._previous_head, "undo: restore pre-squash tip",
             )
             return
         _ensure_no_uncommitted_changes(self._repo, "undo the squash", self._previous_head)
@@ -1447,7 +1321,7 @@ class AbortRevertCommand(GitCommand):
     background = True
 
 
-    is_noop = True
+    undoable = False
 
     def __init__(self, repo: RepositoryManager) -> None:
         self._repo = repo
@@ -1461,65 +1335,6 @@ class AbortRevertCommand(GitCommand):
     @property
     def name(self) -> str:
         return "abort revert"
-
-
-class RevertCommand(HistoryCommand):
-    """Revert ``sha``; undo by resetting --mixed (mirror of cherry-pick).
-
-    Detached-HEAD handling (R1.3): revert is also allowed on a
-    detached HEAD. ``reset(OID, mixed)`` preserves the detached
-    state, so undo restores HEAD to the pre-revert SHA while
-    remaining detached when it started detached.
-    """
-
-    def __init__(self, repo: _RefRepository, sha: str) -> None:
-        self._repo = repo
-        self._sha = sha
-        self._previous_head: str | None = None
-        self._previous_head_was_detached: bool = False
-        self._index_paths: dict[str, int] = {}
-        self._index_entries: dict[str, tuple[str, int] | None] = {}
-        self._index_captured = False
-
-    def _capture_index(self) -> None:
-        if self._index_captured:
-            return
-        status = self._repo.repo.status()
-        self._index_paths = {path: int(flag) for path, flag in status.items()}
-        self._index_entries = {
-            path: snapshot_index_entry(self._repo, path)
-            for path in self._index_paths
-        }
-        self._index_captured = True
-
-    def _restore_index(self) -> None:
-        for path, entry in self._index_entries.items():
-            restore_index_entry(self._repo, path, entry)
-
-    def execute(self) -> None:
-        if self.is_remote:
-            self._execute_remote("revert", self._sha)
-            return
-        self._capture_index()
-        pygit2_repo = self._repo.repo
-        if not pygit2_repo.head_is_unborn:
-            self._previous_head = str(pygit2_repo.head.target)
-            self._previous_head_was_detached = pygit2_repo.head_is_detached
-        revert(self._repo, self._sha)
-
-    def undo(self) -> None:
-        if self.is_remote:
-            self._undo_remote()
-            return
-        if self._previous_head is None:
-            return
-        reset(self._repo, self._previous_head, mode="mixed")
-        self._restore_index()
-
-    @property
-    def name(self) -> str:
-        short = self._sha[:7] if len(self._sha) >= 7 else self._sha
-        return f"revert {short}"
 
 
 # ----- remotes: push / pull / fetch / add / remove -------------------------
@@ -1554,7 +1369,7 @@ class NetworkCommand(GitCommand):
 class PublishBranchCommand(NetworkCommand):
     """Create one server branch. Undo cannot safely remove a published ref."""
 
-    is_noop = True
+    undoable = False
 
     def __init__(
         self, repo: _RefRepository, source: PublicationSource, remote: str, branch: str,
@@ -1606,11 +1421,7 @@ class PushCommand(NetworkCommand):
     Successful transfers are logged separately from the Undo stack.
     """
 
-    # Push is irreversible from the toolbar's POV: there is no canonical
-    # client-side undo. Marking the command as ``is_noop`` keeps it out of
-    # the undo stack so the Undo button does not silently "succeed" by
-    # doing nothing. The action-history panel still records the push.
-    is_noop = True
+    undoable = False
 
     def __init__(
         self,
@@ -1660,7 +1471,8 @@ class PushCommand(NetworkCommand):
 class PreparePullCommand(NetworkCommand):
     """Fetch the displayed upstream once, leaving the local branch untouched."""
 
-    is_noop = True  # Like Fetch, there is no local edit to undo.
+    undoable = False
+    preserve_redo = True
 
     def __init__(
         self, repo: _RefRepository, targets: RemoteTargets, ssh_key_path: str | None = None,
@@ -1812,7 +1624,7 @@ class FetchCommand(NetworkCommand):
     # toolbar Undo side can usefully roll that back. Excluding the
     # command from the undo stack prevents a misleadingly-enabled Undo
     # button. The action-history panel still records the fetch.
-    is_noop = True
+    undoable = False
 
     def __init__(
         self,
@@ -2204,50 +2016,26 @@ class StopTrackingCommand(GitCommand):
 
 
 class IgnoreCommand(GitCommand):
-    """Add a pattern to ``.gitignore``; undo removes the last line.
+    """Restore the exact .gitignore contents, including an initially absent file."""
 
-    This is a best-effort undo — if ``.gitignore`` has been modified
-    concurrently the undo may not be correct.
-    """
+    preserve_redo = True
 
-    def __init__(self, repo: RepositoryManager, pattern: str) -> None:
+    def __init__(self, repo: _RefRepository, pattern: str) -> None:
         self._repo = repo
         self._pattern = pattern
         self._snapshot = None
 
     def execute(self) -> None:
-        if self.is_remote:
-            if self._snapshot is not None:
-                self._snapshot.apply(self._repo, undo=False)
-            else:
-                self._snapshot = self.operations.add_to_gitignore(self._repo, self._pattern)
-                self.is_noop = self._snapshot is None
+        if self._snapshot is not None:
+            self._snapshot.apply(self._repo, undo=False)
             return
-        add_to_gitignore(self._repo, self._pattern)
+        append = self.operations.add_to_gitignore if self.is_remote else add_to_gitignore
+        self._snapshot = append(self._repo, self._pattern)
+        self.is_noop = self._snapshot is None
 
     def undo(self) -> None:
-        if self.is_remote:
-            if self._snapshot is not None:
-                self._snapshot.apply(self._repo, undo=True)
-            return
-        from src.core.repository import unwrap
-
-        with unwrap(self._repo) as r:
-            workdir = r.workdir
-            if workdir is None:
-                return
-        gitignore_path = Path(workdir) / ".gitignore"
-        if not gitignore_path.exists():
-            return
-        try:
-            lines = gitignore_path.read_text(encoding="utf-8").splitlines()
-            if lines and lines[-1] == self._pattern:
-                gitignore_path.write_text(
-                    "\n".join(lines[:-1]) + ("\n" if len(lines) > 1 else ""),
-                    encoding="utf-8",
-                )
-        except OSError:
-            pass
+        if self._snapshot is not None:
+            self._snapshot.apply(self._repo, undo=True)
 
     @property
     def name(self) -> str:
@@ -2263,7 +2051,7 @@ class DiscardChangesCommand(GitCommand):
 
     # Legacy API only. WIP actions use a confirmed, bounded group of
     # paths via DiscardFileCommand, including "Discard All Tracked".
-    is_noop = True
+    undoable = False
 
     def __init__(self, repo: RepositoryManager | RemoteRepositoryManager) -> None:
         self._repo = repo
@@ -2276,6 +2064,7 @@ class DiscardChangesCommand(GitCommand):
             else:
                 self._snapshot = self.operations.discard_changes(self._repo)
                 self.is_noop = self._snapshot is None
+                self.undoable = self._snapshot is not None
             return
         from src.core.repository import unwrap
 
@@ -2337,23 +2126,21 @@ class CreateTagCommand(GitCommand):
 
 
 class FetchAndCheckoutCommand(GitCommand):
-    """Fetch and update one tracking branch without touching other local refs."""
-    background = True
+    """Fetch, verify the approved checkout and remember only the reversible local state."""
 
+    background = True
 
     def __init__(
         self, repo: RepositoryManager, remote_branch: str, *,
         force: bool = False, ssh_key_path: str | None = None,
+        review: CheckoutReview | None = None,
     ):
         self._repo = repo
         self._remote_branch = remote_branch
         self._force = force
         self._ssh_key_path = ssh_key_path
-        self._previous_ref: str | None = None
-        self._previous_oid: str | None = None
-        self._local_oid: str | None = None
-        self._local_upstream: str | None = None
-        self._new_head: str | None = None
+        self._review = review
+        self._change: FetchedCheckout | None = None
         self.diverged = False
 
     @property
@@ -2362,60 +2149,28 @@ class FetchAndCheckoutCommand(GitCommand):
         return f"{verb} {self._remote_branch}"
 
     def execute(self) -> None:
-        from src.core.operations import checkout_fetched_branch
-
-        remote, local_name = self._remote_branch.split("/", 1)
-        r = self._repo.repo
-        fetch(
-            self._repo, remote,
-            [f"+refs/heads/{local_name}:refs/remotes/{remote}/{local_name}"],
-            ssh_key_path=self._ssh_key_path,
-        )
-        self._previous_ref = r.head.name if not r.head_is_unborn else None
-        self._previous_oid = _current_head_oid(self._repo)
-        local = r.lookup_branch(local_name)
-        self._local_oid = str(local.target) if local is not None else None
-        self._local_upstream = (
-            local.upstream.shorthand if local is not None and local.upstream is not None else None
-        )
-        self.diverged = checkout_fetched_branch(
+        review = self._review or review_checkout(
             self._repo, self._remote_branch, force=self._force,
         )
-        self._new_head = _current_head_oid(self._repo)
+        if review.source != self._remote_branch or (review.discard and not self._force):
+            raise GitError("Review the remote branch before resetting.")
+        fetched = _fetch_branch(self._repo, self._remote_branch, self._ssh_key_path)
+        self._change = apply_checkout(self._repo, review, fetched, force=self._force)
+        self._review = self._change.before
+        self.diverged = self._change.diverged
+        self.undoable = self._review.head.oid is not None
 
     def undo(self) -> None:
-        if self._previous_oid is None:
-            raise GitError("Cannot restore an unborn branch after remote checkout.")
-        r = self._repo.repo
-        local_name = self._remote_branch.split("/", 1)[1]
-        local_ref = f"refs/heads/{local_name}"
-        _ensure_head_at(self._repo, self._new_head, "undo remote checkout", local_ref)
-        destination = self._previous_oid
-        if self._previous_ref not in (local_ref, "HEAD", None):
-            destination = str(r.lookup_reference(self._previous_ref).target)
-        ensure_safe_tree_update(self._repo, destination, "undo remote checkout")
-        try:
-            r.checkout_tree(r[pygit2.Oid(hex=destination)], strategy=pygit2.GIT_CHECKOUT_FORCE)
-            local = r.lookup_branch(local_name)
-            if self._local_oid is not None:
-                local.set_target(self._local_oid)
-                local.upstream = (
-                    r.lookup_branch(self._local_upstream, pygit2.GIT_BRANCH_REMOTE)
-                    if self._local_upstream is not None else None
-                )
-            r.set_head(
-                pygit2.Oid(hex=destination) if self._previous_ref == "HEAD" else self._previous_ref,
-            )
-            if self._local_oid is None:
-                local.delete()
-        except (KeyError, ValueError, pygit2.GitError) as exc:
-            raise GitError(f"Cannot undo remote checkout: {exc}") from exc
+        if self._change is None:
+            raise GitError("Remote checkout has not completed.")
+        self._review = undo_checkout(self._repo, self._change)
 
 
 class AbortRebaseCommand(GitCommand):
     """Abort the paused plain rebase without creating an Undo step."""
 
-    is_noop = True
+    undoable = False
+    preserve_redo = True
     name = "abort rebase"
 
     def __init__(self, repo: RepositoryManager):
@@ -2499,10 +2254,10 @@ class ResolveConflictCommand(GitCommand):
     would leave an unusable undo entry after CompleteMerge resets the worktree.
     """
 
-    is_noop = True
+    undoable = False
     preserve_redo = True
 
-    def __init__(self, repo_manager, snapshot: ConflictSnapshot, data: bytes) -> None:
+    def __init__(self, repo_manager, snapshot: ConflictSnapshot, data: bytes | None) -> None:
         self._repo = repo_manager
         self._snapshot = snapshot
         self._data = data
@@ -2537,6 +2292,7 @@ __all__ = [
     "GitCommand",
     "IgnoreCommand",
     "MergeCommand",
+    "MergeFetchedBranchCommand",
     "PreparePullCommand",
     "PullCommand",
     "PublishBranchCommand",

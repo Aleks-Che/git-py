@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Iterator
+from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 
 import pygit2
@@ -21,6 +23,7 @@ from src.core.exceptions import (
     InvalidRefError,
     RepositoryNotFoundError,
 )
+from src.core.history_count import HistoryCountCache, HistoryRoots
 from src.core.models import (
     BranchInfo,
     CommitInfo,
@@ -44,6 +47,22 @@ list. This is the same combination keifu's
 graph layout engine in :mod:`src.core.graph_v2` assumes (its lane
 algorithm depends on the first element being HEAD topologically).
 """
+
+
+@dataclass(frozen=True)
+class ReferenceSnapshot:
+    """The graph and branch panel use the same labels, tips and tracking counts."""
+
+    head: tuple[str | None, str | None]
+    branches: tuple[BranchInfo, ...]
+    tags: tuple[TagInfo, ...]
+    stashes: tuple[StashInfo, ...]
+
+    def branch_tips(self) -> set[str]:
+        tips = {branch.target_sha for branch in self.branches if branch.target_sha}
+        if self.head[0]:
+            tips.add(self.head[0])
+        return tips
 
 
 @contextlib.contextmanager
@@ -153,6 +172,17 @@ class RepositoryManager:
             return None, None
         head = self.repo.head
         return str(head.target), head.shorthand
+
+    def reference_snapshot(
+        self, head: tuple[str | None, str | None] | None = None,
+    ) -> ReferenceSnapshot:
+        try:
+            return ReferenceSnapshot(
+                head or self.head_info(), tuple(self.branches), tuple(self.tags),
+                tuple(self.stash_list),
+            )
+        except (pygit2.GitError, KeyError, ValueError, OSError) as exc:
+            raise GitError(f"Cannot read repository references: {exc}") from exc
 
     def refresh_index(self) -> None:
         """Synchronize this handle after a different handle changed the index."""
@@ -680,41 +710,70 @@ class RepositoryManager:
 
     def get_history_window(
         self, max_count: int, *, extra_tips: list[str] | None = None,
+        references: ReferenceSnapshot | None = None, counts: HistoryCountCache | None = None,
     ) -> tuple[list[CommitInfo], int]:
         """Read a graph page and the remaining commit count from one tip snapshot."""
-        return self._read_history(max_count, extra_tips, count_remaining=True)
+        return self._read_history(
+            max_count, extra_tips, count_remaining=True, references=references, counts=counts,
+        )
+
+    def _snapshot_tips(
+        self, references: ReferenceSnapshot, extra_tips: list[str] | None,
+    ) -> set[pygit2.Oid]:
+        tips = {pygit2.Oid(hex=sha) for sha in references.branch_tips()}
+        tips.update(pygit2.Oid(hex=sha) for sha in extra_tips or ())
+        for tag in references.tags:
+            try:
+                tips.add(self.repo[tag.target_sha].peel(pygit2.Commit).id)
+            except (KeyError, ValueError, pygit2.GitError):
+                # Tags may also refer to trees, blobs or nested annotated tags.
+                continue
+        return tips
 
     def _read_history(
         self, max_count: int, extra_tips: list[str] | None, *, count_remaining: bool,
+        references: ReferenceSnapshot | None = None, counts: HistoryCountCache | None = None,
     ) -> tuple[list[CommitInfo], int]:
         try:
+            max_count = max(0, max_count)
             if self.cli:
-                tips = self.cli.all_tips(extra_tips)
-                rows = self.cli.history(tips, max_count)
-                remaining = 0
-                if count_remaining and len(rows) >= max_count:
-                    remaining = max(0, self.cli.count_history(tips) - len(rows))
-                return rows, remaining
-
-            tip_oids = self._collect_all_tip_oids(extra_tips)
-            if not tip_oids:
-                return [], 0
-            revwalk = self.repo.walk(None, SORT_TOPOLOGICAL_TIME)
-            for tip in tip_oids:
-                revwalk.push(tip)
-            # Continue the very same walk to count hidden commits. A ref that
-            # moves during loading cannot change the denominator of this page.
-            rows: list[CommitInfo] = []
-            remaining = 0
-            for commit in revwalk:
-                if len(rows) < max_count:
-                    rows.append(self._to_commit_info(commit))
-                elif count_remaining:
-                    remaining += 1
+                if references is None:
+                    tips = self.cli.all_tips(extra_tips)
                 else:
-                    break
-            return rows, remaining
-        except (pygit2.GitError, ValueError, KeyError) as exc:
+                    tips = sorted(references.branch_tips())
+                    tips.extend(tag.target_sha for tag in references.tags)
+                    tips.extend(self.cli.resolve(tip) for tip in extra_tips or ())
+                roots = HistoryRoots.read(self, frozenset(tips)) if counts else None
+                rows = self.cli.history(tips, max_count)
+
+                def count() -> int:
+                    return self.cli.count_history(tips)
+
+            else:
+                tip_oids = (
+                    self._snapshot_tips(references, extra_tips) if references
+                    else self._collect_all_tip_oids(extra_tips)
+                )
+                if not tip_oids:
+                    return [], 0
+                roots = HistoryRoots.read(self, frozenset(map(str, tip_oids))) if counts else None
+                revwalk = self.repo.walk(None, SORT_TOPOLOGICAL_TIME)
+                for tip in tip_oids:
+                    revwalk.push(tip)
+                rows = [self._to_commit_info(commit) for commit in islice(revwalk, max_count)]
+
+                def count() -> int:
+                    return len(rows) + sum(1 for _ in revwalk)
+
+            if not count_remaining or len(rows) < max_count:
+                return rows, 0
+            total = counts.lookup(roots) if counts else None
+            if total is None:
+                total = count()
+                if counts:
+                    counts.remember(self, roots, total)
+            return rows, max(0, total - len(rows))
+        except (pygit2.GitError, ValueError, KeyError, OSError) as exc:
             raise GitError(f"Cannot read repository history: {exc}") from exc
 
     def get_commit(self, sha: str) -> CommitInfo:

@@ -869,8 +869,22 @@ class RepositoryPageWidget(QMainWindow, RepositoryActionsMixin):
         self._conflict_editor.set_viewmodel(editor)
         self._graph_stack.setCurrentWidget(self._conflict_editor)
 
-    def _save_conflict_result(self, data: bytes) -> bool:
+    def _save_conflict_result(self, data: bytes | None) -> bool | None:
         snapshot = self._conflict_editor.viewmodel.snapshot
+        if snapshot is not None and data is None:
+            prompt = QMessageBox(self)
+            prompt.setWindowTitle("Подтверждение удаления")
+            prompt.setIcon(QMessageBox.Icon.Warning)
+            prompt.setTextFormat(Qt.TextFormat.PlainText)
+            prompt.setText(f"Удалить файл {snapshot.path} и записать удаление в индекс?")
+            prompt.setStandardButtons(
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            )
+            prompt.setDefaultButton(QMessageBox.StandardButton.No)
+            if (prompt.exec() != QMessageBox.StandardButton.Yes
+                    or self._conflict_editor.viewmodel.snapshot is not snapshot
+                    or not self._conflict_editor.viewmodel.deleting):
+                return None  # The user declined or the conflict changed during confirmation.
         return bool(snapshot and self._main_vm.resolve_conflict_bytes(
             snapshot.path, data, snapshot=snapshot,
         ))
@@ -1568,21 +1582,7 @@ class RepositoryPageWidget(QMainWindow, RepositoryActionsMixin):
         if not self._main_vm.local_branch_exists(local_name):
             self._main_vm.fetch_and_checkout_remote_branch(name)
             return
-        from PySide6.QtWidgets import QMessageBox
-        confirm = QMessageBox.question(
-            self,
-            "Reset Local Branch",
-            f"Reset local '{local_name}' to match the remote?\n\n"
-            f"This will discard any unpushed commits on '{local_name}' "
-            f"(including the merge that is not yet on the remote). "
-            f"Working-tree changes will also be lost.\n\n"
-            f"Continue?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if confirm != QMessageBox.StandardButton.Yes:
-            return
-        self._main_vm.reset_local_branch_to_remote(name)
+        self._main_vm.request_remote_reset(name)
 
     def _on_graph_branch_merge(self, source: str, target: str) -> None:
         """Merge ``source`` into ``target`` from the graph chip context menu.

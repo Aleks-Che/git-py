@@ -764,14 +764,14 @@ class RemoteRepositoryPanel(QWidget):
         file = editor.snapshot
         self._delete_conflict.setVisible(file.ours_missing or file.theirs_missing)
 
-    def _save_resolution(self, data: bytes) -> bool:
+    def _save_resolution(self, data: bytes | None) -> bool:
         editor = self._vm.active_editor
         if not editor or not editor.snapshot:
             return False
         file = editor.snapshot
+        if data is None:
+            return self._resolve_deletion()
         if side := editor.binary_side:
-            if getattr(file, f"{side}_missing"):
-                return self._resolve_deletion()
             return self._vm.resolve_conflict_bytes(file.path, None, snapshot=file, side=side)
         return self._vm.resolve_conflict_bytes(file.path, data, snapshot=file)
 

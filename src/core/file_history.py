@@ -83,14 +83,15 @@ def run_history_git(
     return result.stdout
 
 
-def _parse_history(output: bytes) -> list[tuple[str, str, str, str]]:
-    """Parse NUL-framed SHA/name-status records, including literal newlines in paths."""
+def _parse_history(output: bytes) -> list[FileRevision]:
+    """Consume fixed-size metadata before name-status, including empty messages."""
     if output and not output.endswith(b"\0"):
         raise GitError("Incomplete file history output.")
     tokens = output.split(b"\0")
-    records = []
+    records: list[FileRevision] = []
+    seen: set[str] = set()
     index = 0
-    sha = ""
+    sha, author, timestamp, subject = "", "", 0, ""
     while index < len(tokens):
         token = tokens[index]
         index += 1
@@ -98,6 +99,16 @@ def _parse_history(output: bytes) -> list[tuple[str, str, str, str]]:
             continue
         if re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", token):
             sha = token.decode("ascii")
+            if index + 3 > len(tokens):
+                raise GitError("Incomplete file history metadata.")
+            name, when, message = tokens[index:index + 3]
+            index += 3
+            author = name.decode("utf-8", "replace")
+            try:
+                timestamp = int(when)
+            except ValueError as exc:
+                raise GitError("Invalid file history timestamp.") from exc
+            subject = message.partition(b"\n")[0].removesuffix(b"\r").decode("utf-8", "replace")
             continue
         status = token.lstrip(b"\r\n").decode("ascii", errors="replace")
         if not sha or not re.fullmatch(r"[ACDMRTUXB][0-9]*", status):
@@ -108,7 +119,11 @@ def _parse_history(output: bytes) -> list[tuple[str, str, str, str]]:
         paths = [p.decode("utf-8", errors="surrogateescape")
                  for p in tokens[index:index + count]]
         index += count
-        records.append((sha, status[0], paths[0], paths[-1]))
+        if sha not in seen:
+            seen.add(sha)
+            records.append(FileRevision(
+                sha, paths[-1], paths[0], status[0], author, timestamp, subject,
+            ))
     return records
 
 
@@ -123,26 +138,15 @@ def read_file_history(
         repo = manager.storage
         if revision == "HEAD" and manager.head_info()[0] is None:
             return FileHistoryPage("", (), None)
-        anchor = manager.get_commit(revision).sha
+        anchor = repo.resolve(revision) if manager.cli else manager.get_commit(revision).sha
         output = run_history_git(repo, [
             "log", "--no-show-signature", "--no-notes", "--no-color", "--no-ext-diff",
             "--no-textconv", "--root", "--follow", "--diff-merges=first-parent", "--name-status",
-            "-z", "-M", "--format=%x00%H", f"--skip={offset}", f"--max-count={limit + 1}",
+            "-z", "-M", "--encoding=UTF-8", "--format=%x00%H%x00%an%x00%at%x00%B",
+            f"--skip={offset}", f"--max-count={limit + 1}",
             anchor, "--", path,
         ])
-        records = _parse_history(output)
-        # A --follow query is about one path; keep one row per commit even on merges.
-        rows: list[FileRevision] = []
-        seen: set[str] = set()
-        for sha, status, old_path, new_path in records:
-            if sha in seen:
-                continue
-            seen.add(sha)
-            commit = manager.get_commit(sha)
-            rows.append(FileRevision(
-                sha, new_path, old_path, status, commit.author_name,
-                commit.author_time, commit.message.splitlines()[0] if commit.message else "",
-            ))
+        rows = _parse_history(output)
         return FileHistoryPage(
             anchor, tuple(rows[:limit]), offset + limit if len(rows) > limit else None,
         )

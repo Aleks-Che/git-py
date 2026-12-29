@@ -70,7 +70,11 @@ from src.viewmodels.commands import (
     UnstageDiffLineCommand,
 )
 from src.viewmodels.commit_panel_viewmodel import CommitPanelViewModel
-from src.viewmodels.conflict_editor_viewmodel import ConflictEditorViewModel
+from src.viewmodels.conflict_editor_viewmodel import (
+    ConflictEditorViewModel,
+    PreparedConflict,
+    prepare_conflict,
+)
 from src.viewmodels.graph_viewmodel import WIP_SHA, GraphViewModel
 from src.viewmodels.remote_file_commands import DeleteFileCommand, RemoteSaveFileCommand
 from src.viewmodels.remote_history_commands import (
@@ -1056,6 +1060,7 @@ class RemoteRepositoryViewModel(QObject):
         if not self.can_resume or path not in state["conflicting_paths"]:
             return None
         if not reload and path in self._editors:
+            self._conflict_read.invalidate()
             self._active_editor = self._editors[path]
             self.conflict_editor_changed.emit(self._active_editor)
             return self._active_editor
@@ -1068,21 +1073,20 @@ class RemoteRepositoryViewModel(QObject):
                 current = read_conflict_state(repo)
                 if not current or current["identity"] != state["identity"]:
                     raise GitError("The operation changed. Refresh the checkout.")
-                return load_conflict(repo, path)
+                file = load_conflict(repo, path)
+            return prepare_conflict(file)
 
         self._conflict_read.submit((state["identity"], path), read)
         return None
 
-    def _conflict_loaded(self, key, file: ConflictSnapshot) -> None:
+    def _conflict_loaded(self, key, draft: PreparedConflict) -> None:
+        file = draft.snapshot
         state = self.conflict_state()
         if not state or key != (state["identity"], file.path):
             return
         editor = ConflictEditorViewModel(self, self._config_path)
         editor.error_occurred.connect(self.error_occurred)
-        editor.set_snapshot(file)
-        if not editor.snapshot:
-            editor.deleteLater()
-            return
+        editor.set_prepared(draft)
         # A failed reload must leave the current draft available for copying.
         previous = self._editors.get(file.path)
         self._editors[file.path] = self._active_editor = editor

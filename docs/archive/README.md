@@ -19,6 +19,7 @@
 
 ## Аудиты и ревью
 
+- [Приёмка исправлений `a1077c8` от 29 декабря 2026 года](audits/REVIEW_A1077C8.md) · [12 пунктов и тесты](audits/REVIEW_A1077C8.md#что-исправлено-и-чем-проверять) · [замеры](audits/REVIEW_A1077C8.md#контрольные-замеры)
 - [Приёмка исправлений `ccf7597` от 29 декабря 2026 года](audits/REVIEW_FIX_RESULTS.md) · [CI](audits/REVIEW_FIX_RESULTS.md#приёмка-e3) · [замеры](audits/REVIEW_FIX_RESULTS.md#замеры-b-и-c)
 - [Ревью от 5 сентября 2026](audits/REVIEW_2026-09-05.md)
   и [повторная проверка с исправлениями](audits/REVIEW_2026-09-05_VERIFICATION.md)

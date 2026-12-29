@@ -8,13 +8,7 @@ real network), so the test suite is fully hermetic.
 The contracts being tested (R1.6 / R1.7 — see
 ``docs/archive/updates/update1/VERIFICATION.md`` §5.3):
 
-* :class:`PushCommand` / :class:`FetchCommand` carry ``is_noop = True``
-  and are therefore NOT pushed onto the undo stack by
-  :class:`CommandProcessor` (the action-history panel still records
-  them). A client-side undo of a push/fetch is either impossible or
-  meaningless, so we surface that explicitly via
-  ``proc.can_undo == False`` rather than letting the toolbar silently
-  "succeed" by doing nothing.
+* :class:`PushCommand` and :class:`FetchCommand` have no supported inverse.
 * :class:`PullCommand` undo captures the pre-pull HEAD SHA and rewinds
   via ``reset --hard``; on an up-to-date pull the undo is a no-op. A
   pull that raises :class:`MergeConflictError` STAYS on the undo
@@ -37,6 +31,7 @@ from src.core.repository import RepositoryManager
 from src.viewmodels.commands import (
     AddRemoteCommand,
     CommandProcessor,
+    CreateBranchCommand,
     FetchCommand,
     PullCommand,
     PushCommand,
@@ -131,26 +126,7 @@ def test_push_command_unknown_remote_raises(committed_repo: RepositoryManager) -
 def test_push_command_via_processor_records_but_does_not_push_to_undo(
     origin_and_clone,
 ) -> None:
-    """Push is a no-op for undo and is NOT pushed onto the undo stack.
-
-    New contract (R1.7 — ``PushCommand`` / ``FetchCommand`` carry
-    ``is_noop = True`` so :class:`CommandProcessor` does not put
-    them on the undo stack).  The action-history panel still
-    records the push via the separate history mechanism, but the
-    toolbar ``Undo`` button must not "succeed" by doing nothing on
-    a push.  Pin that contract here so a regression that removes
-    ``is_noop`` from :class:`PushCommand` (and re-enables the
-    silently-succeeding undo) fails this test.
-
-    The previous version of this test
-    (``test_push_command_via_processor_can_be_redone``) asserted
-    that ``proc.can_undo`` was True after a push and that
-    ``proc.redo()`` re-ran the execute.  Both assumptions are now
-    wrong: the command is excluded from the undo stack entirely
-    (so neither ``can_undo`` nor ``can_redo`` reflects a pushed
-    push), and ``redo()`` would not re-issue a command that was
-    never on either stack.
-    """
+    """Push is logged without creating an Undo step."""
     _ensure_app()
     _origin, clone = origin_and_clone
     assert clone.path is not None
@@ -331,23 +307,17 @@ def test_fetch_command_brings_remote_branches(origin_and_clone) -> None:
 
 
 def test_fetch_command_undo_is_noop(origin_and_clone) -> None:
-    """Fetch carries ``is_noop = True`` and never enters the undo stack.
-
-    Fetch only mutates ``refs/remotes/<name>/*`` and there is no
-    useful client-side rollback for that, so the command is
-    marked ``is_noop`` (R1.7) — :class:`CommandProcessor` does
-    not put it on the undo stack. ``undo()`` is therefore a no-op
-    here.  The previous version of this test asserted
-    ``proc.can_undo`` after the fetch, which contradicted the
-    updated contract; this version pins the new contract.
-    """
+    """A successful Fetch clears Redo without creating an Undo step."""
     _ensure_app()
     _origin, clone = origin_and_clone
     branch = next(b.name for b in clone.branches if b.is_head)
     proc = CommandProcessor()
-    proc.execute(FetchCommand(clone, "origin"))
-    # Fetch is excluded from the undo stack.
-    assert not proc.can_undo
+    proc.execute(CreateBranchCommand(clone, "temporary"))
+    assert proc.undo() and proc.can_redo
+    fetch = FetchCommand(clone, "origin")
+    proc.execute(fetch)
+    assert not fetch.is_noop and not fetch.undoable
+    assert not proc.can_undo and not proc.can_redo
     # ``undo()`` against an empty stack is a no-op (must not raise).
     proc.undo()
     # The remote branch we just fetched is still there.

@@ -369,8 +369,10 @@ tag creation.
   to hide the whole panel and **↑** in the status bar to restore it. You can also
   toggle it with **View → Bottom Panel**.
 
-Undo and Redo depend on the operation. Undo cannot reverse a push or fetch. Resetting
-to a remote branch cannot recover uncommitted changes you explicitly discarded.
+Undo cannot reverse a push or fetch. After a reset to a remote branch, Undo
+restores local branch positions and upstream settings. It cannot recover
+uncommitted changes you explicitly discarded. If you edit tracked files during
+Fetch or after Undo, the reset stops. Review your changes before trying again.
 
 ## Requirements
 

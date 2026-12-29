@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 from difflib import unified_diff
 
-from src.core.conflict_resolution import ConflictSnapshot, compare_three_way, decode_text
+from src.core.conflict_resolution import ConflictSnapshot
 from src.utils.ai_client import AIClient, AIError
 from src.utils.ai_config import AISettings
 
@@ -12,9 +12,7 @@ from src.utils.ai_config import AISettings
 def resolve_with_ai(snapshot: ConflictSnapshot, settings: AISettings) -> str:
     if snapshot.binary:
         raise AIError("AI resolution is available for text files only.")
-    base, ours, theirs = (decode_text(data)[0]
-                          for data in (snapshot.base, snapshot.ours, snapshot.theirs))
-    regions = compare_three_way(base, ours, theirs)
+    regions = snapshot.text_regions()
     conflicts = []
     for i, region in enumerate(regions):
         if region.automatic is not None:

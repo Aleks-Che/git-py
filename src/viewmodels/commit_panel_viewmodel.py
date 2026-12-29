@@ -45,7 +45,7 @@ from src.core.partial_patch import (
     capture_selection_snapshot,
     read_selection_diff,
 )
-from src.core.repository import RepositoryManager
+from src.core.repository import ReferenceSnapshot, RepositoryManager
 from src.core.staged_diff import read_staged_snapshot, staged_identity
 from src.core.status import STAGED_FLAGS, UNSTAGED_FLAGS
 from src.utils.ai_client import AIClient, AIError, CommitMessage
@@ -523,7 +523,7 @@ class CommitPanelViewModel(QObject):
         self._generation_worker = None
         self.generation_busy_changed.emit(False)
 
-    def refresh_status(self) -> None:
+    def refresh_status(self, *, references: ReferenceSnapshot | None = None) -> None:
         """Re-read the working-tree status and rebuild the staged set.
 
         Translates :class:`GitError` into :attr:`error_occurred` —
@@ -557,7 +557,8 @@ class CommitPanelViewModel(QObject):
                 from pathlib import Path as _Path
 
                 index_path = _Path(self._repo.storage.path) / "index"
-                if not self._repo.is_bare and self._repo.head_info()[0] and not index_path.exists():
+                head = references.head if references else self._repo.head_info()
+                if not self._repo.is_bare and head[0] and not index_path.exists():
                     raise OSError(f"Git index does not exist: {index_path}")
                 raw_status = self._repo.get_raw_status()
                 self._raw_status = dict(raw_status)

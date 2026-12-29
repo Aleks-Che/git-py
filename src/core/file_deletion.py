@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import mkdtemp
@@ -124,7 +126,14 @@ def _restore(target: Path, backup: Path) -> None:
 
 
 def delete_files(manager: RepositoryManager, selection: Deletion) -> None:
-    """Hold the selected files privately until every move has succeeded."""
+    """Delete the reviewed files without changing the index."""
+    with pending_deletion(manager, selection):
+        pass
+
+
+@contextmanager
+def pending_deletion(manager: RepositoryManager, selection: Deletion) -> Iterator[None]:
+    """Keep the original files recoverable until the caller commits its index change."""
     root = selection.root
     paths = [entry.path for entry in selection.files]
     if review_deletion(manager, paths) != selection:
@@ -157,7 +166,8 @@ def delete_files(manager: RepositoryManager, selection: Deletion) -> None:
         for (source, backup), snapshot in zip(attempted, moved, strict=True):
             if os.path.lexists(source) or _inspect(temp, backup.name) != snapshot:
                 raise GitError(f"File changed during deletion: {source!s}.")
-    except (GitError, OSError) as exc:
+        yield
+    except Exception as exc:
         for target, backup in reversed(attempted):
             try:
                 _restore(target, backup)

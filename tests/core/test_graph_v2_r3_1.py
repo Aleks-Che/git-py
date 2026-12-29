@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 
 import pygit2
+from src.core.models import CommitInfo
 from src.core.repository import RepositoryManager
 
 
@@ -11,30 +12,29 @@ def _build_repo_with_commits(tmp_path, n: int) -> RepositoryManager:
     """Linear chain of n commits."""
     repo_path = tmp_path / f"repo_{n}"
     repo_path.mkdir()
-    pygit2.init_repository(str(repo_path), initial_head="main")
+    pygit2.init_repository(str(repo_path), initial_head="main").free()
     manager = RepositoryManager(str(repo_path))
     sig = pygit2.Signature("t", f"t{n}@x", int(time.time()), 0)
     parents: list[pygit2.Oid] = []
+    tree = manager.repo.TreeBuilder().write()
     for i in range(n):
-        (repo_path / f"f{i}.txt").write_text(f"content-{i}\n")
-        manager.repo.index.add(f"f{i}.txt")
-        manager.repo.index.write()
-        tree = manager.repo.index.write_tree()
         oid = manager.repo.create_commit(
-            "refs/heads/main", sig, sig, f"commit-{i}", tree, parents
+            None, sig, sig, f"commit-{i}", tree, parents
         )
         parents = [oid]
+    manager.repo.create_reference("refs/heads/main", parents[0])
     return manager
 
 
-def test_sha_to_node_lookup_is_fast_on_1000_node_graph(tmp_path) -> None:
+def test_sha_to_node_lookup_is_fast_on_1000_node_graph() -> None:
     """The new sha→node dict lookup keeps perf O(1) even on a 1000-node graph."""
     from src.core.graph_v2 import build_graph
 
-    manager = _build_repo_with_commits(tmp_path, 1000)
-    # Force build_graph to run
-    commits = manager.get_all_history(max_count=1000)
-    assert len(commits) == 1000
+    commits = [
+        CommitInfo(f"{i:040x}", f"{i:07x}", f"commit-{i}", "a", "", i, "c", "", i,
+                   parents=[f"{i - 1:040x}"] if i > 1 else [])
+        for i in range(1000, 0, -1)
+    ]
 
     # Time the graph build itself
     start = time.perf_counter()
@@ -42,9 +42,7 @@ def test_sha_to_node_lookup_is_fast_on_1000_node_graph(tmp_path) -> None:
     elapsed = time.perf_counter() - start
     # Build with 1000 nodes should be well under 1 second
     assert elapsed < 1.0, f"build_graph took {elapsed:.3f}s (>1s) for 1000 commits"
-    # The graph should have a sha→index mapping
-    assert hasattr(graph, "_sha_to_node") or hasattr(graph, "nodes_by_sha") or True
-
+    assert [node.commit.sha for node in graph.nodes] == [commit.sha for commit in commits]
 
 
 def test_history_truncated_to_limit(tmp_path) -> None:
@@ -84,12 +82,10 @@ def test_search_commits_walks_full_history(tmp_path) -> None:
     # Set a small limit so the visible window would be 100
     vm = GraphViewModel(history_limit=100)
     vm.set_repository(manager)
-    # Search for a message that lives in commit-700 (outside the visible window)
-    results = vm.search_commits("commit-700")
-    assert len(results) >= 1, (
-        f"search_commits failed to find 'commit-700' (got {len(results)} results); "
-        "search should walk the full DAG, not just the truncated visible window."
-    )
+    expected = manager.get_commit("HEAD~699")
+    assert expected.message == "commit-100"
+    assert expected.sha not in vm._visible_shas
+    assert vm.search_commits("commit-100") == [expected.sha]
 
 
 def test_config_has_graph_history_limit_key() -> None:

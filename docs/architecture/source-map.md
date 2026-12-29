@@ -2,9 +2,13 @@
 
 [Архитектура](ARCHITECTURE.md) описывает взаимодействие слоёв.
 [Справочник разработчика](../PROJECT_GUIDE.md) связывает типовые изменения с проверками.
-Ниже приведены ссылки на реализацию.
 
-[Core](#core) · [SSH](#ssh) · [ViewModel](#viewmodel) · [UI](#ui) · [Диалоги](#диалоги) · [Инфраструктура](#инфраструктура) · [Проверки](#проверки)
+| Слой | Перейти к модулям |
+|---|---|
+| [Core](#core) | [Репозиторий и worktree](#репозиторий-и-рабочие-папки) · [Файлы и индекс](#файлы-и-индекс) · [Ветки и история](#ветки-и-история) · [Многошаговые операции и подмодули](#многошаговые-операции-и-подмодули) · [SSH](#ssh) |
+| [ViewModel](#viewmodel) | [Сессия и команды](#сессия-и-команды) · [Модели панелей](#модели-панелей) · [История и подмодули](#история-и-подмодули) · [Клонирование и SSH](#клонирование-и-ssh) |
+| [UI](#ui) | [Общие элементы](#общие-элементы) · [Страница вкладки](#страница-вкладки) · [Изменения и конфликты](#изменения-и-конфликты) · [Настройки и нижняя панель](#настройки-и-нижняя-панель) · [Диалоги](#диалоги) |
+| Сервисные модули | [Инфраструктура](#инфраструктура) · [Проверки и замеры](#проверки) |
 
 Точка входа [src/main.py](../../src/main.py) создаёт приложение Qt,
 применяет тему и открывает главное окно. Установка описана в [README](../../README.ru.md).
@@ -16,9 +20,12 @@
 
 [src/core/](../../src/core/)
 
-| Модуль | Доступ к репозиторию и рабочим папкам |
+### Репозиторий и рабочие папки
+
+| Модуль | Назначение |
 |---|---|
-| [repository.py](../../src/core/repository.py) | RepositoryManager, выбор способа доступа к Git, чтение состояния и истории |
+| [repository.py](../../src/core/repository.py) | RepositoryManager, выбор способа доступа к Git, общий снимок ссылок ReferenceSnapshot, состояние и история |
+| [history_count.py](../../src/core/history_count.py) | кэш точного числа коммитов для неизменных корней обхода |
 | [sha256_repository.py](../../src/core/sha256_repository.py) | системный Git для репозиториев SHA-256 |
 | [models.py](../../src/core/models.py) | CommitInfo, BranchInfo, FileChange и другие данные |
 | [exceptions.py](../../src/core/exceptions.py) | GitError и специализированные ошибки |
@@ -29,12 +36,15 @@
 | [worktree_inventory.py](../../src/core/worktree_inventory.py) | перечень рабочих папок и их состояние |
 | [worktree_operations.py](../../src/core/worktree_operations.py) | создание, блокировка, удаление и общая синхронизация |
 
-| Модуль | Файлы, изменения и индекс |
+### Файлы и индекс
+
+| Модуль | Назначение |
 |---|---|
 | [file_deletion.py](../../src/core/file_deletion.py) | проверка типа и версии, удаление группы с откатом |
 | [index_batch.py](../../src/core/index_batch.py) | Stage и Unstage целых файлов через временный индекс и index.lock |
 | [index_repair.py](../../src/core/index_repair.py) | исправление ложного статуса без изменения staging |
 | [tracking.py](../../src/core/tracking.py) | снятие отслеживания ignored-файлов, снимок индекса |
+| [ignore.py](../../src/core/ignore.py) | изменение и восстановление точной версии .gitignore |
 | [discard.py](../../src/core/discard.py) | резервная копия группы и восстановление индекса |
 | [file_edit.py](../../src/core/file_edit.py) | текстовые снимки и защищённая запись рабочих файлов |
 | [line_stats.py](../../src/core/line_stats.py) | счётчики строк по файлам и группам Staged и Unstaged |
@@ -49,10 +59,15 @@
 | [file_history.py](../../src/core/file_history.py) | страницы log --follow, пути ревизий, просмотр без редактирования |
 | [blame.py](../../src/core/blame.py) | структурированный blame зафиксированной версии |
 
-| Модуль | Ссылки, история и команды |
+### Ветки и история
+
+| Модуль | Назначение |
 |---|---|
 | [head_state.py](../../src/core/head_state.py) | проверка HEAD и незавершённых операций, транзакция update-ref для коммита и rebase |
 | [checkout.py](../../src/core/checkout.py) | обе вершины перехода и откат частично записанного дерева |
+| [branch_transition.py](../../src/core/branch_transition.py) | проверка и смена локальной ссылки, HEAD и upstream при Fetch и Merge, восстановление исходной ветки |
+| [remote_checkout.py](../../src/core/remote_checkout.py) | проверка FETCH_HEAD после Fetch и подтверждённых версий файлов при Reset |
+| [pick.py](../../src/core/pick.py) | одиночный cherry-pick и Revert, проверка маркера, индекса и ссылки |
 | [branch_publication.py](../../src/core/branch_publication.py) | создание одной отсутствующей ветки на сервере |
 | [branch_deletion.py](../../src/core/branch_deletion.py) | проверка ссылок, занятости и удалённой вершины |
 | [remote_targets.py](../../src/core/remote_targets.py) | назначение Fetch, Pull и Push |
@@ -69,7 +84,9 @@
 | [merge_context.py](../../src/core/merge_context.py) | рабочая копия, цель и родители активного слияния |
 | [conflict_resolution.py](../../src/core/conflict_resolution.py) | трёхстороннее сравнение, снимки и запись решения |
 
-| Модуль | Многошаговые операции и подмодули |
+### Многошаговые операции и подмодули
+
+| Модуль | Назначение |
 |---|---|
 | [rebase_plan.py](../../src/core/rebase_plan.py) | диапазон, сообщения, проверка рабочей папки |
 | [rebase_editor.py](../../src/core/rebase_editor.py) | изолированный редактор todo и сообщений |
@@ -120,12 +137,15 @@
 
 [src/viewmodels/](../../src/viewmodels/)
 
-| Модуль | Сессия и исполнение команд |
+### Сессия и команды
+
+| Модуль | Назначение |
 |---|---|
 | [repo_tabs_viewmodel.py](../../src/viewmodels/repo_tabs_viewmodel.py) | локальные и серверные вкладки, их порядок и доступность закрытия |
 | [repo_session.py](../../src/viewmodels/repo_session.py) | RepoSession, реестр, закрытие с фоновыми задачами |
 | [main_viewmodel.py](../../src/viewmodels/main_viewmodel.py) | MainViewModel, состояние сессии, сигналы и запуск команд |
 | [session_refresh.py](../../src/viewmodels/session_refresh.py) | SnapshotRequest, SessionSnapshot, обновление панелей и мониторинг |
+| [snapshot_coordinator.py](../../src/viewmodels/snapshot_coordinator.py) | ревизия снимка, запрос страницы, продолжения и кэш числа коммитов |
 | [session_branches.py](../../src/viewmodels/session_branches.py) | ветки, checkout, Reset to remote, merge и rebase |
 | [session_conflicts.py](../../src/viewmodels/session_conflicts.py) | редакторы, Resolve, Continue, Abort |
 | [session_sync.py](../../src/viewmodels/session_sync.py) | Fetch, Pull, Push, публикация и клонирование |
@@ -134,7 +154,9 @@
 | [mutation_guard.py](../../src/viewmodels/mutation_guard.py) | проверка занятости, bisect и активного редактора перед записью |
 | [command_execution.py](../../src/viewmodels/command_execution.py) | SessionExecutor, заявка CommandRequest и однократное принятие CommandResult |
 
-| Модуль | Панели и локальные команды |
+### Модели панелей
+
+| Модуль | Назначение |
 |---|---|
 | [graph_viewmodel.py](../../src/viewmodels/graph_viewmodel.py) | история, stash, граф, поиск, подгрузка |
 | [branch_panel_viewmodel.py](../../src/viewmodels/branch_panel_viewmodel.py) | локальные/удалённые ветки, теги, stash |
@@ -145,7 +167,7 @@
 | [selection_commands.py](../../src/viewmodels/selection_commands.py) | Stage, Unstage и Discard выделенных строк и блоков патча |
 | [stash_commands.py](../../src/viewmodels/stash_commands.py) | Apply, Pop, Drop и выбор отдельных файлов |
 | [merge_commands.py](../../src/viewmodels/merge_commands.py) | завершение и прерывание конкретного merge |
-| [conflict_editor_viewmodel.py](../../src/viewmodels/conflict_editor_viewmodel.py) | порядок строк, результат, фоновый AI |
+| [conflict_editor_viewmodel.py](../../src/viewmodels/conflict_editor_viewmodel.py) | порядок строк, выбор удаления или сохранения файла, ручная правка и фоновый запрос к AI |
 | [diff_preferences_viewmodel.py](../../src/viewmodels/diff_preferences_viewmodel.py) | режимы просмотра и блокировка действий в WIP |
 | [image_diff_viewmodel.py](../../src/viewmodels/image_diff_viewmodel.py) | фоновое чтение и декодирование пары изображений |
 | [file_editor_viewmodel.py](../../src/viewmodels/file_editor_viewmodel.py) | черновик, Save/Cancel и автосохранение перед переходом |
@@ -155,10 +177,13 @@
 | [worktree_viewmodel.py](../../src/viewmodels/worktree_viewmodel.py) | список рабочих папок и выбор изменений |
 | [worktree_commands.py](../../src/viewmodels/worktree_commands.py) | создание, удаление и блокировка рабочих папок |
 
-| Модуль | Операции с историей и подмодулями |
+### История и подмодули
+
+| Модуль | Назначение |
 |---|---|
 | [reflog_viewmodel.py](../../src/viewmodels/reflog_viewmodel.py) | журнал, выбор SHA и переход в граф |
 | [reflog_commands.py](../../src/viewmodels/reflog_commands.py) | восстановление ветки, Undo и Redo |
+| [pick_commands.py](../../src/viewmodels/pick_commands.py) | команды cherry-pick и подготовки Revert, Undo и Redo |
 | [interactive_rebase_viewmodel.py](../../src/viewmodels/interactive_rebase_viewmodel.py) | перестановка, действия и предпросмотр |
 | [interactive_rebase_command.py](../../src/viewmodels/interactive_rebase_command.py) | одна команда истории на весь rebase |
 | [patch_viewmodel.py](../../src/viewmodels/patch_viewmodel.py) | выбор источника, проверка и подтверждение |
@@ -168,7 +193,9 @@
 | [submodule_viewmodel.py](../../src/viewmodels/submodule_viewmodel.py) | каталог, выбор подмодуля и пар коммитов |
 | [submodule_commands.py](../../src/viewmodels/submodule_commands.py) | Init и Update через CommandProcessor |
 
-| Модуль | Клонирование и SSH |
+### Клонирование и SSH
+
+| Модуль | Назначение |
 |---|---|
 | [clone_viewmodel.py](../../src/viewmodels/clone_viewmodel.py) | SshCommentViewModel, фоновое чтение комментария SSH-ключа |
 | [local_clone_command.py](../../src/viewmodels/local_clone_command.py) | независимый локальный клон |
@@ -185,13 +212,17 @@
 
 [src/ui/](../../src/ui/)
 
-| Модуль | Общие элементы |
+### Общие элементы
+
+| Модуль | Назначение |
 |---|---|
 | [main_window.py](../../src/ui/main_window.py) | вкладки, стек страниц и меню, общая раскладка |
 | [diff_preferences.py](../../src/ui/diff_preferences.py) | общая компоновка diff и сравнения ревизий |
 | [icons.py](../../src/ui/icons.py) | иконки интерфейса |
 
-| Модуль | Страница вкладки и навигация |
+### Страница вкладки
+
+| Модуль | Назначение |
 |---|---|
 | [repo_bar_widget.py](../../src/ui/widgets/repo_bar_widget.py) | вкладки репозиториев |
 | [repository_page.py](../../src/ui/widgets/repository_page.py) | панели, меню и сигналы одной сессии |
@@ -212,7 +243,9 @@
 | [bisect_panel.py](../../src/ui/widgets/bisect_panel.py) | шаг, журнал и подтверждения запуска и возврата |
 | [submodule_panel.py](../../src/ui/widgets/submodule_panel.py) | диспетчер подмодулей и подтверждения |
 
-| Модуль | Изменения и конфликты |
+### Изменения и конфликты
+
+| Модуль | Назначение |
 |---|---|
 | [commit_panel.py](../../src/ui/widgets/commit_panel.py) | интерфейс подготовки коммита |
 | [commit_controls.py](../../src/ui/widgets/commit_controls.py) | заголовки групп, счётчики изменений и кнопка коммита |
@@ -230,7 +263,9 @@
 | [conflict_editor_widget.py](../../src/ui/widgets/conflict_editor_widget.py) | встроенный редактор вместо diff |
 | [conflict_text_widget.py](../../src/ui/widgets/conflict_text_widget.py) | подсветка и отметки добавленных и удалённых строк в редакторе конфликтов |
 
-| Модуль | Настройки и нижняя панель |
+### Настройки и нижняя панель
+
+| Модуль | Назначение |
 |---|---|
 | [commit_hooks_settings_panel.py](../../src/ui/widgets/commit_hooks_settings_panel.py) | доверие к пути и общий таймаут |
 | [ai_settings_panel.py](../../src/ui/widgets/ai_settings_panel.py) | URL, ключ, провайдер и выбор модели |
@@ -297,7 +332,7 @@
 
 | Модуль | Диагностика и замеры |
 |---|---|
-| [profile_review.py](../../tools/profile_review.py) | пять замеров для ревью, явный запуск через pytest |
+| [profile_review.py](../../tools/profile_review.py) | замеры раскладки графа, обновления после Fetch и Unstage All через pytest |
 | [dump_graph_cells.py](../../tools/dump_graph_cells.py) | дамп ячеек возле указанных коммитов |
 | [profile_worktree_status.py](../../tools/profile_worktree_status.py) | замеры статуса и задержек в рабочих папках |
 | [reproduce_31b22352_bug.py](../../tools/reproduce_31b22352_bug.py) | воспроизведение конкретной регрессии цвета |

@@ -5,7 +5,7 @@ import os
 import subprocess
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from tempfile import TemporaryFile
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Timer
 from typing import NamedTuple
 
@@ -59,11 +59,28 @@ def read_head(storage: _Storage) -> HeadState:
         raise GitError(f"Cannot read HEAD: {exc}") from exc
 
 
-def require_idle(storage: _Storage) -> None:
+def restore_head_tip(storage: _Storage, expected: HeadState, target: str, message: str) -> None:
+    """Undo a ref-only rewrite while preserving index and worktree contents."""
+    if not expected.oid:
+        raise GitError("Cannot restore an unborn HEAD.")
+    try:
+        with TemporaryDirectory(dir=storage.path) as hooks:
+            with prepared_head_update(
+                storage, expected.oid, target, message, options=["-c", f"core.hooksPath={hooks}"],
+            ):
+                require_idle(storage)
+                if read_head(storage) != expected:
+                    raise GitError("HEAD changed while restoring the previous branch tip.")
+    except OSError as exc:
+        raise GitError(f"Cannot restore the original tip: {exc}") from exc
+
+
+def require_idle(storage: _Storage, *, owned_marker: str | None = None) -> None:
+    """Only a verified single-operation completion can allow its own marker."""
     if any((Path(storage.path) / marker).exists() for marker in (
         "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer", "rebase-apply",
         "rebase-merge", "BISECT_LOG", "BISECT_START",
-    )):
+    ) if marker != owned_marker):
         raise GitError("Finish the current Git operation before changing HEAD.")
 
 

@@ -136,6 +136,7 @@ class LeftPanel(QTreeWidget):
         self._bar.create_requested.connect(self._create_branch)
         self._bar.fold_requested.connect(self._toggle_groups)
         self._main_vm.busy_changed.connect(self._update_bar)
+        self._main_vm.reset_review_ready.connect(self._confirm_remote_reset)
         self._chevrons = {}
         self._branch_view_mode = "folders"
         self._folders: dict[str, QTreeWidgetItem] = {}
@@ -604,21 +605,26 @@ class LeftPanel(QTreeWidget):
             # No local work to lose — just create it.
             self._main_vm.fetch_and_checkout_remote_branch(remote_branch_name)
             return
+        self._main_vm.request_remote_reset(remote_branch_name)
+
+    def _confirm_remote_reset(self, generation: int, review) -> None:
         from PySide6.QtWidgets import QMessageBox
+
+        changes = len(review.discard.status) if review.discard else 0
         confirm = QMessageBox.question(
             self,
             "Reset Local Branch",
-            f"Reset local '{local_name}' to match the remote?\n\n"
-            f"This will discard any unpushed commits on '{local_name}' "
-            f"(including the merge that is not yet on the remote). "
-            f"Working-tree changes will also be lost.\n\n"
+            f"Reset local '{review.branch}' to '{review.source}'?\n\n"
+            f"Unpushed commits on '{review.branch}' will be removed from this branch. "
+            f"Staged and working changes in {changes} tracked file(s) in "
+            f"'{review.directory}' will be lost, even after Undo.\n\n"
             f"Continue?",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if confirm != QMessageBox.StandardButton.Yes:
             return
-        self._main_vm.reset_local_branch_to_remote(remote_branch_name)
+        self._main_vm.confirm_remote_reset(generation, review)
 
     def _local_branch_exists(self, name: str) -> bool:
         """Return ``True`` if a local branch named ``name`` exists.
@@ -982,9 +988,7 @@ class LeftPanel(QTreeWidget):
 
         # ``Merge into…`` / ``Rebase onto…`` submenus so the user can
         # merge a remote-tracking tip straight into any local branch
-        # without first checking it out. :meth:`_merge_drop` /
-        # :meth:`_rebase_drop` transparently run fetch+checkout for
-        # the remote source before the actual merge/rebase.
+        # without checking out the source. Rebase still needs the local branch.
         merge_into = self._merge_into_submenu(name, _KIND_REMOTE_BRANCH)
         if merge_into is not None:
             actions.append(merge_into)
@@ -1311,36 +1315,16 @@ class LeftPanel(QTreeWidget):
         return actions
 
     def _merge_drop(self, source: str, target: str, source_kind: str) -> None:
-        """Run a drop-initiated merge, normalising a remote source first.
-
-        The actual ``merge_branch(source, target)`` call needs a local
-        branch — merging ``origin/main`` directly into ``main`` is not
-        a meaningful ref in pygit2's terms (remote-tracking refs are
-        read-only mirrors). For a remote source we first fetch+create
-        a local tracking branch via
-        :meth:`MainViewModel.fetch_and_checkout_remote_branch` and
-        only then merge with ``no_ff=True``. Failures bubble up
-        through ``error_occurred`` as usual; we don't gate this on a
-        dialog because dropping a remote branch is an explicit
-        ``"merge this remote tip into my local branch"`` action.
-        """
-        local_source = source
+        """Preserve the selected ref kind even when a local branch has the same name."""
         if source_kind == _KIND_REMOTE_BRANCH:
-            local_source = source.split("/", 1)[1]
-            self._main_vm.fetch_and_checkout_remote_branch(
-                source,
-                on_success=lambda: self._main_vm.merge_branch(
-                    local_source, target=target, no_ff=True,
-                ),
-            )
+            self._main_vm.merge_remote_branch(source, target)
             return
-        self._main_vm.merge_branch(local_source, target=target, no_ff=True)
+        self._main_vm.merge_branch(source, target=target, no_ff=True)
 
     def _rebase_drop(self, source: str, target: str, source_kind: str) -> None:
         """Run a drop-initiated rebase, normalising a remote source first.
 
-        Same normalisation logic as :meth:`_merge_drop` — for a
-        remote source we fetch and create the local tracking branch
+        For a remote source we fetch and create the local tracking branch
         first. After that the existing
         :meth:`_rebase_source_onto_target` helper does the
         checkout + rebase sequence as a two-step undo stack.

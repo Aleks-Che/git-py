@@ -365,6 +365,10 @@ class GraphTableWidget(QWidget, GraphActionsMixin):
         self._cfg = self._configure_graph(self._theme)
 
         self._rows: list[dict] = []
+        self._widths_key: tuple | None = None
+        self._column_widths = (0, 0, 0)
+        self._subject_widths: dict[str, int] = {}
+        self._font_key: tuple | None = None
         self._selected_sha: str | None = None
         # Multi-selection for range verbs (Squash N commits). Built by
         # Shift+click: ``_selection_anchor`` is the first clicked row,
@@ -553,6 +557,8 @@ class GraphTableWidget(QWidget, GraphActionsMixin):
         font_changed = self._theme.graph_font_size != theme.graph_font_size
         self._theme = theme
         self._cfg = self._configure_graph(theme)
+        self._widths_key = None
+        self._subject_widths.clear()
         self._truncation_label.setFont(self.font())
         self._truncation_label.setStyleSheet(f"color: {theme.text_dim}; padding: 0 8px;")
         if font_changed:
@@ -730,6 +736,7 @@ class GraphTableWidget(QWidget, GraphActionsMixin):
 
     def _on_graph_updated(self, rows: list[dict]) -> None:
         self._rows = rows
+        self._widths_key = None
         # The chip rect cache is repopulated by ``_draw_branch_chips``
         # during the next paint; the old entries are stale because
         # the row count, lane order and the chips themselves change
@@ -869,10 +876,12 @@ class GraphTableWidget(QWidget, GraphActionsMixin):
         ordering for every branch.
         """
         self._recently_created_branches = set(names or set())
+        self._widths_key = None
         # Hide any hover-popup we were showing — branches inside
         # may have moved in the priority ordering and the popup
         # contents would now be stale.
         self._hide_branch_popup()
+        self._update_scrollbar()
         self.update()
 
     # ------------------------------------------------------------------
@@ -913,11 +922,25 @@ class GraphTableWidget(QWidget, GraphActionsMixin):
         bar_h: int,
     ) -> list[int]:
         del bar_h
+        font_key = (self.font().key(), self.logicalDpiX(), self.logicalDpiY(),
+                    self.devicePixelRatioF())
+        if self._font_key != font_key:
+            self._subject_widths.clear()
+            self._font_key = font_key
+        key = (id(self._rows), len(self._rows), font_key)
+        if self._widths_key != key:
+            self._column_widths = self._measure_columns()
+            self._widths_key = key
+        return [
+            max(0, width - (right - left))
+            for width, (left, right) in zip(self._column_widths, ranges, strict=True)
+        ]
+
+    def _measure_columns(self) -> tuple[int, int, int]:
+        """Measure content once per snapshot, independent of divider positions."""
         nr = self._cfg.node_radius
         lane_w = nr * 2 + 8
         pad = self._cfg.graph_left_padding
-        col1_left, col1_right = ranges[1]
-        col1_width = col1_right - col1_left
 
         # Graph rows omit trailing empty cells, even on the WIP path.
         # Older snapshots and synthetic rows may lack layout metadata.
@@ -930,6 +953,7 @@ class GraphTableWidget(QWidget, GraphActionsMixin):
         graph_needed = max_lane * lane_w + nr * 2 + pad
 
         fm = self.fontMetrics()
+        subjects: dict[str, int] = {}
         max_branch_w = 0
         max_text_w = 0
         for row in self._rows:
@@ -953,18 +977,15 @@ class GraphTableWidget(QWidget, GraphActionsMixin):
             commit = row.get("commit")
             if commit is not None:
                 subject = commit.get("subject", "") or ""
-                w = fm.horizontalAdvance(subject)
+                w = self._subject_widths.get(subject)
+                if w is None:
+                    w = fm.horizontalAdvance(subject)
+                subjects[subject] = w
                 if w > max_text_w:
                     max_text_w = w
-        col0_left, col0_right = ranges[0]
-        col0_width = col0_right - col0_left
-        col2_left, col2_right = ranges[2]
-        col2_width = col2_right - col2_left
-        branch_overflow = max_branch_w - (col0_width - 10)
-        graph_overflow = graph_needed - (col1_width - pad)
-        text_overflow = max_text_w - (col2_width - 24)
-
-        return [max(0, branch_overflow), max(0, graph_overflow), max(0, text_overflow)]
+        # Bound reuse across refreshes to subjects in the latest snapshot.
+        self._subject_widths = subjects
+        return max_branch_w + 10, graph_needed + pad, max_text_w + 24
 
     def _measure_branch_row(self, branch_refs: list, fm) -> int:
         """Width of the branch column content *as rendered*.

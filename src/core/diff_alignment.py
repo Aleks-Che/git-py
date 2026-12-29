@@ -64,10 +64,39 @@ class DiffAlignment:
 
 
 @dataclass
-class _Budget:
+class InlineBudget:
+    """Bound character comparisons and highlighting across a whole preview."""
+
     cost: int = _MAX_MATCH_COST
     ranges: int = _MAX_INLINE_RANGES
     pairing: int = _MAX_MATCH_COST
+
+    def compare(
+        self, old: str, new: str, *, patch_prefix: bool = False, ignore_whitespace: bool = False,
+    ) -> tuple[tuple[Span, ...], tuple[Span, ...]]:
+        cost = len(old) * len(new)
+        if (max(len(old), len(new)) > _MAX_INLINE_LENGTH or self.cost < cost
+                or self.ranges <= 0):
+            return (), ()
+        self.cost -= cost
+        if patch_prefix:
+            old, new = old[1:], new[1:]
+        if ignore_whitespace:
+            old, new = "".join(old.split()), "".join(new.split())
+        matcher = SequenceMatcher(None, old, new, autojunk=False)
+        left, right = [], []
+        for kind, a1, a2, b1, b2 in matcher.get_opcodes():
+            if kind == "equal":
+                continue
+            if a1 != a2:
+                left.append((a1, a2))
+            if b1 != b2:
+                right.append((b1, b2))
+        count = len(left) + len(right)
+        if count > min(32, self.ranges):
+            return (), ()
+        self.ranges -= count
+        return tuple(left), tuple(right)
 
 
 def _key(cell: DiffCell, ignore: bool) -> str:
@@ -76,30 +105,15 @@ def _key(cell: DiffCell, ignore: bool) -> str:
 
 
 def _inline(
-    left: DiffCell, right: DiffCell, ignore: bool, budget: _Budget,
+    left: DiffCell, right: DiffCell, ignore: bool, budget: InlineBudget,
 ) -> tuple[DiffCell, DiffCell]:
-    a, b = left.line.text, right.line.text
-    cost = len(a) * len(b)
-    if (max(len(a), len(b)) > _MAX_INLINE_LENGTH or budget.cost < cost
-            or budget.ranges <= 0):
+    spans = budget.compare(
+        left.line.text, right.line.text, patch_prefix=True, ignore_whitespace=ignore,
+    )
+    if not any(spans):
         return left, right
-    budget.cost -= cost
-    old, new = _key(left, ignore), _key(right, ignore)
-    matcher = SequenceMatcher(None, old, new, autojunk=False)
-    spans: tuple[list[Span], list[Span]] = ([], [])
-    for kind, a1, a2, b1, b2 in matcher.get_opcodes():
-        if kind == "equal":
-            continue
-        if a1 != a2:
-            spans[0].append((a1, a2))
-        if b1 != b2:
-            spans[1].append((b1, b2))
-    count = sum(map(len, spans))
-    if count > min(32, budget.ranges):
-        return left, right
-    budget.ranges -= count
 
-    def marked(cell: DiffCell, ranges: list[Span]) -> DiffCell:
+    def marked(cell: DiffCell, ranges: tuple[Span, ...]) -> DiffCell:
         if ignore:
             offsets = [i for i, c in enumerate(cell.line.text[1:], 1) if not c.isspace()]
             mapped = tuple((offsets[i], offsets[j - 1] + 1) for i, j in ranges)
@@ -117,7 +131,7 @@ class _Entry:
 
 
 def _pairs(
-    old: list[_Entry], new: list[_Entry], budget: _Budget,
+    old: list[_Entry], new: list[_Entry], budget: InlineBudget,
 ) -> Iterator[tuple[_Entry | None, _Entry | None]]:
     """Find ordered counterparts for a small replacement with extra lines.
 
@@ -174,7 +188,7 @@ def align_diff(
     unified: list[DiffCell] = []
     rows: list[AlignedRow] = []
     ignored = 0
-    budget = _Budget()
+    budget = InlineBudget()
     i = 0
     while i < len(lines):
         cell = DiffCell(i, lines[i])

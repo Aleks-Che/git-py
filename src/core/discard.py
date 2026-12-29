@@ -19,6 +19,7 @@ from src.core.repository import RepositoryManager, unwrap
 from src.core.status import read_status, read_status_git
 
 _Version = tuple[int, bytes]  # permissions and digest of the actual worktree bytes
+TrackedVersions = tuple[tuple[str, str, int, _Version | None], ...]
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,7 @@ class DiscardScope:
 
     branch: str
     status: tuple[tuple[str, int], ...]
+    versions: TrackedVersions | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +122,20 @@ def _version(path: Path) -> _Version | None:
         for chunk in iter(lambda: stream.read(65536), b""):
             digest.update(chunk)
     return mode, digest.digest()
+
+
+def tracked_versions(repo: pygit2.Repository, paths: tuple[str, ...]) -> TrackedVersions:
+    """Fingerprint a destructive selection without retaining working files across a fetch."""
+    root = Path(repo.workdir).resolve()
+    index = repo.index
+    result = []
+    for path in paths:
+        entry = index[path] if path in index else None
+        result.append((
+            path, str(entry.id) if entry else "", entry.mode if entry else 0,
+            _version(_target(root, path)),
+        ))
+    return tuple(result)
 
 
 def _capture_selection(
@@ -219,6 +235,13 @@ def _capture(
                 )
             remaining -= len(data)
         files.append(_File(path, entry, head, mode, data))
+    if scope is not None and scope.versions is not None:
+        saved = tuple(
+            (f.path, str(f.index.id) if f.index else "", f.index.mode if f.index else 0, f.before)
+            for f in files
+        )
+        if saved != scope.versions:
+            raise GitError("Index or working files changed. Review the selection again.")
     return tuple(files)
 
 

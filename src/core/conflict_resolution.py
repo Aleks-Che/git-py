@@ -1,6 +1,7 @@
 """Three-way text comparison and immutable index snapshots; no UI dependencies."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
@@ -9,6 +10,7 @@ from tempfile import TemporaryDirectory
 import pygit2
 
 from src.core.exceptions import GitError
+from src.core.file_deletion import pending_deletion, review_deletion
 from src.core.file_edit import replace_text_file
 from src.core.repository import RepositoryManager
 
@@ -44,10 +46,23 @@ class ConflictSnapshot:
     theirs_label: str = "Incoming"
     identity: tuple[str, ...] = ()
     worktree: bytes | None = None
+    ours_missing: bool = False
+    theirs_missing: bool = False
+    base_missing: bool = False
 
     @property
     def binary(self) -> bool:
         return any(is_binary_blob(data) for data in (self.base, self.ours, self.theirs))
+
+    def text_regions(self) -> list[MergeRegion]:
+        base, ours, theirs = (decode_text(data)[0] for data in (self.base, self.ours, self.theirs))
+        if self.ours_missing or self.theirs_missing:
+            # Deleting a path is a whole-file choice, even with an empty merge base.
+            return [MergeRegion(
+                tuple(ours.splitlines(keepends=True)), tuple(theirs.splitlines(keepends=True)),
+                tuple(base.splitlines(keepends=True)), None,
+            )]
+        return compare_three_way(base, ours, theirs)
 
     def encode(self, text: str) -> bytes:
         original = self.ours or self.theirs or self.base
@@ -95,7 +110,11 @@ def load_conflict(repo: RepositoryManager, path: str) -> ConflictSnapshot:
                 break
         identity = (str(Path(r.path).resolve()), r.head.name, str(r.head.target), operation,
                     *(f"{e.id}:{e.mode}:{e.path}" if e else "" for e in entries))
-        return ConflictSnapshot(path, *data, ours_label, theirs_label, identity, worktree)
+        return ConflictSnapshot(
+            path, *data, ours_label, theirs_label, identity, worktree,
+            ours_missing=entries[1] is None, theirs_missing=entries[2] is None,
+            base_missing=entries[0] is None,
+        )
     except (pygit2.GitError, KeyError, ValueError, OSError) as exc:
         raise GitError(f"Cannot read conflict {path!r}: {exc}") from exc
 
@@ -135,6 +154,7 @@ def _load_cli_conflict(repo: RepositoryManager, path: str) -> ConflictSnapshot:
         path, *stages, f"{branch or 'HEAD'} · {(head or '')[:12]}",
         f"Incoming · {incoming[:12]}" if incoming else "Incoming", identity,
         target.read_bytes() if target.exists() else None,
+        ours_missing=not ids[1], theirs_missing=not ids[2], base_missing=not ids[0],
     )
 
 
@@ -162,12 +182,46 @@ def _conflict_path(repo: RepositoryManager, path: str) -> Path:
     return target
 
 
-def write_resolution(repo: RepositoryManager, snapshot: ConflictSnapshot, data: bytes) -> None:
-    """Guard against external edits while a manual or AI draft was being prepared."""
+def _stage_deletion(repo: RepositoryManager, snapshot: ConflictSnapshot) -> None:
+    """Drop all unmerged stages of exactly one path, with no stage-zero blob."""
+    path = snapshot.path
+    current = load_conflict(repo, path)
+    if current.identity != snapshot.identity or current.worktree is not None:
+        raise GitError("The conflict changed during deletion. Reopen the file.")
+    if repo.cli:
+        from src.core.index_batch import run_index_git
+
+        run_index_git(repo.cli, Path(repo.cli.path) / "index",
+                      ["update-index", "--force-remove", "--", path])
+        return
+    index = repo.repo.index
+    try:
+        conflicts = index.conflicts
+        if conflicts is None:
+            raise GitError("The file is no longer conflicted.")
+        del conflicts[path]
+        index.write()
+    except (pygit2.GitError, KeyError, ValueError, OSError) as exc:
+        index.read(force=True)
+        raise GitError(f"Cannot stage deletion of {path!r}: {exc}") from exc
+
+
+def write_resolution(
+    repo: RepositoryManager, snapshot: ConflictSnapshot, data: bytes | None,
+) -> None:
+    """None explicitly selects a missing stage. Empty bytes keep an empty file."""
+    deletion = (review_deletion(repo, [snapshot.path])
+                if data is None and snapshot.worktree is not None else None)
     current = load_conflict(repo, snapshot.path)
     if current.identity != snapshot.identity or current.worktree != snapshot.worktree:
         raise GitError("Конфликт или файл изменился на диске. "
                        "Откройте его заново; черновик сохранён.")
+    if data is None:
+        if not (current.ours_missing or current.theirs_missing):
+            raise GitError("Neither side of this conflict deleted the file.")
+        with pending_deletion(repo, deletion) if deletion else nullcontext():
+            _stage_deletion(repo, snapshot)
+        return
     target = _conflict_path(repo, snapshot.path)
     created = False
     try:

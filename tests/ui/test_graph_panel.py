@@ -48,6 +48,30 @@ def _make_panel(
     return panel, vm
 
 
+def test_divider_reuses_measurements_until_content_or_font_changes(qtbot, monkeypatch):
+    vm = GraphViewModel()
+    panel = GraphTableWidget(vm)
+    qtbot.addWidget(panel)
+    panel.resize(900, 400)
+    measure = MagicMock(wraps=panel._measure_columns)
+    monkeypatch.setattr(panel, "_measure_columns", measure)
+    vm.graph_updated.emit([{"commit": {"subject": "wide " * 200}}])
+    assert panel._h_scrollbars[2].maximum() > 0
+    for x in range(165, 190):
+        panel._move_divider(0, x)
+    assert measure.call_count == 1
+    vm.graph_updated.emit([{"commit": {"subject": "short"}}])
+    assert measure.call_count == 2
+    assert panel._h_scrollbars[2].maximum() == 0
+    assert set(panel._subject_widths) == {"short"}
+    font = panel.font()
+    font.setPixelSize(36)
+    panel.setFont(font)
+    panel._update_scrollbar()
+    assert measure.call_count == 3
+    assert panel._subject_widths["short"] == panel.fontMetrics().horizontalAdvance("short")
+
+
 def test_scroll_to_bottom_loads_next_page(qtbot, tmp_git_repo: Path) -> None:
     panel, vm = _make_panel(qtbot, tmp_git_repo)
     assert len(panel._rows) == 10

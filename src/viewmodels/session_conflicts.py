@@ -121,8 +121,10 @@ class SessionConflicts:
         self.resolve_conflict_bytes(path, resolution.encode("utf-8"))
 
     @_guard_mutation
-    def resolve_conflict_bytes(self, path: str, resolution: bytes, *, snapshot=None) -> bool:
-        """Stage exact bytes through a command, retaining encoding and line endings.
+    def resolve_conflict_bytes(
+        self, path: str, resolution: bytes | None, *, snapshot=None,
+    ) -> bool:
+        """Stage exact bytes or a deletion (None) through a command.
 
         The editor passes its original snapshot to reject external changes made
         while the draft was open. A failed save leaves that draft in the dialog.
@@ -134,6 +136,9 @@ class SessionConflicts:
             return False
         if self._conflict_state is None:
             self.error_occurred.emit("No conflict in progress.")
+            return False
+        if resolution is None and snapshot is None:
+            self.error_occurred.emit("Review the file before confirming deletion.")
             return False
         if self._repo_manager.path is None:
             self.error_occurred.emit("Repository has no working directory.")
@@ -163,6 +168,8 @@ class SessionConflicts:
 
                 if read_interactive_rebase(self._repo_manager) != expected:
                     raise GitError("The rebase step changed. Refresh the repository.")
+            if pending := self._conflict_state.get("pending_pick"):
+                pending.check(self._repo_manager)
             snapshot = snapshot or load_conflict(self._repo_manager, path)
             if snapshot.path != path:
                 raise GitError("The resolution belongs to a different file.")
@@ -235,9 +242,24 @@ class SessionConflicts:
             ))
             return
         if operation in ("cherry-pick", "revert"):
-            self._clear_conflict_state()
-            self._commit_panel_view_model.refresh_status()
-            self._log(operation, f"{operation} conflict resolved — staged, ready for commit")
+            from src.viewmodels.pick_commands import CherryPickCommand, RevertCommand
+
+            pending = self._conflict_state.get("pending_pick")
+            if pending is None:
+                self.error_occurred.emit(
+                    "This operation was started outside this session. Finish it in Git.",
+                )
+                return
+            command = RevertCommand if pending.inverse else CherryPickCommand
+
+            def resolved() -> None:
+                self._clear_conflict_state()
+                self._commit_panel_view_model.refresh_status()
+                self._log(operation, f"{operation} conflict resolved — staged, ready for commit")
+
+            self._execute_wip_command(
+                command(self._repo_manager, pending.source, pending=pending), resolved, operation,
+            )
             return
         self._clear_conflict_state()
         self._refresh_all_views()
@@ -253,7 +275,7 @@ class SessionConflicts:
         if self._repo_load_worker is None:
             self.continue_operation()
             return
-        if self._continue_after_repo_load is not None:
+        if self._snapshots.pending_continue is not None:
             return
         manager = self._repo_manager
         state = self._conflict_state
@@ -294,7 +316,7 @@ class SessionConflicts:
                 return
             self.continue_operation()
 
-        self._continue_after_repo_load = continue_after_load
+        self._snapshots.pending_continue = continue_after_load
         self._log("conflict", "Continue queued until repository refresh completes")
 
     @_guard_mutation
@@ -380,13 +402,17 @@ class SessionConflicts:
             if editor is None:
                 editor = ConflictEditorViewModel(self, self._config_path)
                 self._conflict_editors[path] = editor
-            editor.load(self._repo_manager, path)
+            editor.load(
+                self._repo_manager, path, background=self._async_enabled,
+                identity=self._conflict_state.get("identity"),
+            )
         return editor
 
     def _discard_conflict_editors(self, keep: list[str] | tuple[str, ...] = ()) -> None:
         for path in list(self._conflict_editors):
             if path not in keep:
                 editor = self._conflict_editors.pop(path)
+                editor.cancel_load()
                 editor.cancel_ai()
                 if not self._session_disposed:
                     editor.deleteLater()
@@ -463,7 +489,7 @@ class SessionConflicts:
         op = self._conflict_state.get("operation", "unknown")
         self._discard_conflict_editors()
         self._conflict_state = None
-        self._continue_after_repo_load = None
+        self._snapshots.pending_continue = None
         self._log(op, "Conflict state cleared")
         self.conflict_state_changed.emit(
             {

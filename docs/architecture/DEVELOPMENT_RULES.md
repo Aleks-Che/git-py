@@ -38,15 +38,21 @@
   локальной ветки к удалённой `FetchAndCheckoutCommand(force=True)`
   позволяет вернуть ссылки, но отброшенные незакоммиченные правки
   утрачиваются. См. [ADR-0001](decisions/0001-reset-to-remote.md).
-- При слиянии веток через перетаскивание и контекстные меню графа
+- При слиянии локальных веток через перетаскивание и контекстные меню графа
   и `LeftPanel` передавайте `no_ff=True`, чтобы показать слияние в истории.
-  Вызов `merge_branch()` по умолчанию допускает fast-forward.
+  Вызов `merge_branch()` по умолчанию допускает fast-forward. Для удалённой
+  ветки в локальной вкладке используйте
+  [merge_remote_branch](../../src/viewmodels/session_branches.py). Команда
+  получает ветку через Fetch и сливает проверенный OID, даже если локальная
+  ветка с тем же именем указывает на другой коммит.
 
 ### Команды с особыми правилами истории
 
 Для новой команды явно выберите поведение обоих стеков и закрепите его тестом.
-Флаг `is_noop` исключает команду из Undo, даже если Git выполнил запись.
-Для такой команды `preserve_redo=True` сохраняет Redo. Отдельные случаи,
+Задайте `undoable=False`, если запись не имеет обратного действия.
+Выставляйте `is_noop=True`, когда выполнение не изменило данные.
+В обоих случаях команда не попадает в Undo. Для сохранения Redo при
+выполнении такой команды задайте `preserve_redo=True`. Отдельные случаи,
 включая паузу многошаговой операции, обрабатывает
 [CommandProcessor.record_success](../../src/viewmodels/commands.py).
 Для локальной вкладки используйте следующие реализации.
@@ -56,6 +62,8 @@
 | Stage и Unstage целых файлов, включая All | [ChangeIndexCommand](../../src/viewmodels/file_commands.py) | Без шага Undo, сохраняет Redo. |
 | Stage, Unstage и Discard выделенных строк или блоков | [StageSelectionCommand, UnstageSelectionCommand и DiscardSelectionCommand](../../src/viewmodels/selection_commands.py) | Один отменяемый шаг на выделение. |
 | Delete File с подтверждением | [DeleteFilesCommand](../../src/viewmodels/file_commands.py) | Без шага Undo. Успешное удаление очищает Redo. |
+| Локальный Ignore | [IgnoreCommand](../../src/viewmodels/commands.py) | Новое правило создаёт шаг Undo и очищает Redo. Повтор существующего правила сохраняет оба стека. |
+| Обычный Fetch | [FetchCommand](../../src/viewmodels/commands.py) | Без шага Undo. Успешный Fetch очищает Redo. |
 | Выбранные файлы stash | [ApplyStashFilesCommand](../../src/viewmodels/stash_commands.py) | Один шаг при изменении группы. Если изменений нет, сохраняет Redo. |
 | Завершение или отмена слияния | [CompleteMergeCommand и AbortMergeCommand](../../src/viewmodels/merge_commands.py) | Continue заменяет запись приостановленного слияния. Abort убирает только её. |
 | Независимое клонирование | [LocalCloneCommand](../../src/viewmodels/local_clone_command.py) и [RemoteCloneCommand](../../src/viewmodels/remote_clone_command.py) | Сохраняет оба стека исходной вкладки. |
@@ -70,12 +78,13 @@
 ## 3. Асинхронность
 
 - Сетевые и долгие операции, включая push, pull, fetch, clone, rebase
-  и большие merge, выполняйте в рабочем потоке Qt. Приложение передаёт
+  и все слияния, выполняйте в рабочем потоке Qt. Приложение передаёт
   `AsyncWorker` в `QThreadPool`. В потоке GUI допускаются только быстрые
   локальные обращения к диску.
-- Фоновую запись передавайте через `SessionExecutor.start` в очередь сессии
-  (`_mutation_pool`, один поток). В рабочем потоке открывайте отдельный
-  `RepositoryManager` или SSH-транспорт.
+- Получите запрос через `SessionExecutor.start` и передайте задачу в
+  [очередь сессии](background-tasks.md#выполнение-команды) (`_mutation_pool`,
+  один поток). В рабочем потоке открывайте отдельный `RepositoryManager`
+  или SSH-транспорт.
 - В потоке GUI передайте результат в `SessionExecutor.finish` один раз.
   Процессор регистрирует только актуальный ответ. Устаревшие результаты
   и ошибки после смены репозитория или закрытия вкладки отбрасывайте.

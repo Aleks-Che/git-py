@@ -11,6 +11,8 @@ from src.core.exceptions import (
     MergeConflictError,
     RebaseConflictError,
 )
+from src.core.remote_checkout import CheckoutReview, review_checkout
+from src.core.repository import RepositoryManager
 from src.utils.config import (
     default_config_path,
     load_config,
@@ -202,9 +204,48 @@ class SessionBranches:
         """Fetch, update and check out a tracking branch on the mutation worker.
 
         ``on_success`` runs on the GUI thread after checkout finishes. Remote
-        drag/drop uses this continuation to start a merge/rebase only on success.
+        drag/drop uses this continuation to start a rebase only on success.
         """
         self._run_remote_checkout(remote_branch_name, force=False, on_success=on_success)
+
+    @_guard_mutation
+    def request_remote_reset(self, source: str) -> None:
+        """Gather the exact local state before asking for destructive confirmation."""
+        if self._repo_manager is None or not self._repo_manager.is_open:
+            self.error_occurred.emit("No repository open.")
+            return
+        generation = self._async_generation
+        path = self._repo_manager.path
+
+        def read() -> CheckoutReview:
+            manager = RepositoryManager(path)
+            try:
+                return review_checkout(manager, source, force=True)
+            finally:
+                manager.close()
+
+        if self._async_enabled:
+            self._reset_loader.submit(generation, read)
+            return
+        try:
+            self._on_reset_reviewed(generation, read())
+        except GitError as exc:
+            self._on_reset_review_failed(generation, exc)
+
+    def _on_reset_reviewed(self, generation: int, review: CheckoutReview) -> None:
+        if generation == self._async_generation and not self._session_disposed:
+            self.reset_review_ready.emit(generation, review)
+
+    def _on_reset_review_failed(self, generation: int, error: Exception) -> None:
+        if generation == self._async_generation and not self._session_disposed:
+            self.error_occurred.emit(str(error))
+
+    @_guard_mutation
+    def confirm_remote_reset(self, generation: int, review: CheckoutReview) -> None:
+        if generation != self._async_generation:
+            self.error_occurred.emit("The repository changed. Review the reset again.")
+            return
+        self._run_remote_checkout(review.source, force=True, review=review)
 
     def reset_local_branch_to_remote(self, remote_branch_name: str) -> None:
         """Fetch and reset the requested local branch after the UI confirmation.
@@ -217,6 +258,7 @@ class SessionBranches:
     def _run_remote_checkout(
         self, remote_branch_name: str, *, force: bool,
         on_success: Callable[[], None] | None = None,
+        review: CheckoutReview | None = None,
     ) -> None:
         if self._repo_manager is None or not self._repo_manager.is_open:
             self.error_occurred.emit("No repository open.")
@@ -231,7 +273,7 @@ class SessionBranches:
 
         command = FetchAndCheckoutCommand(
             self._repo_manager, remote_branch_name, force=force,
-            ssh_key_path=self._ssh_key_path(),
+            ssh_key_path=self._ssh_key_path(), review=review,
         )
         tag = "reset" if force else "checkout"
 
@@ -256,23 +298,6 @@ class SessionBranches:
             self._is_busy = False
             self.busy_changed.emit(False)
         finished()
-
-    def _is_fast_forward(self, old_sha: str, new_sha: str) -> bool:
-        """Return ``True`` if ``new_sha`` is a descendant of ``old_sha``.
-
-        Used to decide whether a remote tracking tip can be applied to
-        a local branch as a fast-forward. ``False`` on any error
-        (missing commit, repo closed, …) so the caller falls back to
-        the safe "leave the local ref alone" path.
-        """
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return False
-        try:
-            return bool(
-                self._repo_manager.repo.descendant_of(new_sha, old_sha),
-            )
-        except (KeyError, ValueError, GitError):
-            return False
 
     @_guard_mutation
     def create_branch(self, name: str, target_sha: str | None = None) -> None:
@@ -510,14 +535,32 @@ class SessionBranches:
         self._refresh_all_views()
         self._log("branch", f"Branch renamed {old_name!r} → {new_name!r}")
 
+    @_guard_mutation
+    def merge_remote_branch(self, source: str, target: str) -> None:
+        """Merge the selected remote parent without switching to its local namesake."""
+        from src.viewmodels.commands import MergeFetchedBranchCommand
+
+        if self._repo_manager is None or not self._repo_manager.is_open:
+            self.error_occurred.emit("No repository open.")
+            return
+        try:
+            command = MergeFetchedBranchCommand(
+                self._repo_manager, source, target, ssh_key_path=self._ssh_key_path(),
+            )
+        except GitError as exc:
+            self.error_occurred.emit(str(exc))
+            return
+        if self._async_enabled:
+            self._run_async(command, self._refresh_all_views, log_tag="merge")
+        else:
+            self._execute_merge_sync(command, source, target)
+
     def merge_branch(
         self, source: str, target: str | None = None, *, no_ff: bool = False,
     ) -> None:
         """Merge ``source`` into HEAD (or ``target``) via :class:`MergeCommand`.
 
-        On a conflict the command is **not** pushed onto the undo
-        stack and the VM transitions into the conflict state — the
-        UI can then drive the user through conflict resolution.
+        A conflict keeps a paused merge in history for Continue, Abort or Undo.
 
         ``no_ff=True`` forces a merge commit even when the source
         is a fast-forward of HEAD.  The UI uses this for drag-and-
@@ -525,9 +568,8 @@ class SessionBranches:
         the graph (a fast-forward would silently move the ref and
         leave the user with "no commit" on the target branch).
 
-        Large merges (more than ``merge_async_threshold`` files
-        between HEAD and ``source``) are routed through
-        :class:`AsyncWorker` so the UI stays responsive.
+        Production sessions always use the mutation worker, including
+        checkout of a different target and merges with an unknown cost.
         """
         if self.remote.tab:
             self.remote.merge_branch(source, target, no_ff=no_ff)
@@ -550,7 +592,7 @@ class SessionBranches:
         command = MergeCommand(
             self._repo_manager, source, target=target, no_ff=no_ff,
         )
-        if self._async_enabled and self._estimate_merge_size(source) > self._merge_async_threshold:
+        if self._async_enabled:
             self._run_async(
                 command,
                 on_success=lambda: self._refresh_all_views(),
@@ -650,27 +692,3 @@ class SessionBranches:
         if self._repo_manager is None or not self._repo_manager.is_open:
             return ""
         return self._repo_manager.head_info()[1] or ""
-
-    def _estimate_merge_size(self, source: str) -> int:
-        """Return the number of files that differ between HEAD and ``source``.
-
-        Used to decide whether a merge should run on a background
-        thread. Returns 0 on any failure (off-by-default means we
-        always run async as a safe default).
-        """
-        if self._repo_manager is None or not self._repo_manager.is_open:
-            return 0
-        try:
-            r = self._repo_manager.repo
-            if r.head_is_unborn:
-                return 0
-            try:
-                source_commit = r.revparse_single(source).peel(__import__("pygit2").Commit)
-            except (KeyError, GitError, ValueError):
-                return 0
-            head_tree = r[r.head.target].tree
-            source_tree = source_commit.tree
-            diff = r.diff(head_tree, source_tree)
-            return sum(1 for _ in diff.deltas)
-        except GitError:
-            return 0

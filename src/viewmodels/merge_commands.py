@@ -9,7 +9,7 @@ from src.viewmodels.git_command import GitCommand
 
 
 class AbortMergeCommand(GitCommand):
-    is_noop = True
+    undoable = False
     preserve_redo = True
     background = True
     name = "AbortMerge"

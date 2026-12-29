@@ -14,7 +14,7 @@ from threading import Event
 import pygit2
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 from src.core.exceptions import GitError
 from src.core.operations import (
     checkout_branch,
@@ -58,6 +58,13 @@ def _build_conflict(
     commit_changes(mgr, "main: hi", stage_all=False)
 
 
+def _merge_feature(qtbot, window: MainWindow) -> None:
+    vm = window._main_vm
+    vm.merge_branch("feature")
+    qtbot.waitUntil(lambda: not vm.is_busy())
+    assert vm.conflict_state() is not None
+
+
 def _head_commit(mgr: RepositoryManager) -> pygit2.Commit:
     return mgr.repo[mgr.repo.head.target]
 
@@ -77,7 +84,7 @@ def test_conflict_panel_shows_files_and_merge_completes(
     window.set_repository(committed_repo)
     vm = window._main_vm
 
-    vm.merge_branch("feature")
+    _merge_feature(qtbot, window)
 
     panel = window._conflict_panel
     assert not panel.isHidden()
@@ -108,13 +115,14 @@ def test_conflict_editor_routes_to_vm(
     window.show()
     window.set_repository(committed_repo)
     vm = window._main_vm
-    vm.merge_branch("feature")
+    _merge_feature(qtbot, window)
     assert vm.conflict_state() is not None
 
     panel = window._conflict_panel
     qtbot.mouseClick(panel._files.viewport(), Qt.MouseButton.LeftButton,
                      pos=panel._files.visualItemRect(panel._files.item(0)).center())
     editor = window._conflict_editor
+    qtbot.waitUntil(lambda: not window._conflict_editor.viewmodel.loading)
     assert window._graph_stack.currentWidget() is editor
     assert not editor.isWindow()
     assert QApplication.activeModalWidget() is None
@@ -142,7 +150,7 @@ def test_single_click_opens_editor_with_multiple_conflicts(
     qtbot.addWidget(window)
     window.show()
     window.set_repository(committed_repo)
-    window._main_vm.merge_branch("feature")
+    _merge_feature(qtbot, window)
     panel = window._conflict_panel
     assert panel._files.count() == 3
     if selected_row is not None:
@@ -151,6 +159,7 @@ def test_single_click_opens_editor_with_multiple_conflicts(
     item = panel._files.item(selected_row or 0)
     qtbot.mouseClick(panel._files.viewport(), Qt.MouseButton.LeftButton,
                      pos=panel._files.visualItemRect(item).center())
+    qtbot.waitUntil(lambda: not window._conflict_editor.viewmodel.loading)
     assert window._conflict_editor.viewmodel.snapshot.path == expected_path
     assert window._graph_stack.currentWidget() is window._conflict_editor
     assert window._right_panel._stack.currentWidget() is panel
@@ -224,7 +233,7 @@ def test_conflict_abort_rolls_back_merge(
     window.show()
     window.set_repository(committed_repo)
     vm = window._main_vm
-    vm.merge_branch("feature")
+    _merge_feature(qtbot, window)
     assert vm.conflict_state() is not None
 
     window._on_conflict_abort("merge")
@@ -395,7 +404,7 @@ def test_continue_click_during_repository_refresh(
         qtbot.waitUntil(lambda: not vm.is_busy() and not vm._active_workers, timeout=6000)
         assert vm.conflict_state()["operation"] == "rebase"
     else:
-        vm.merge_branch("feature")
+        _merge_feature(qtbot, window)
     vm.stop_worktree_refresh()
     qtbot.waitUntil(lambda: vm._worktree_refresh_worker is None)
     panel = window._conflict_panel
@@ -510,7 +519,7 @@ def test_continue_button_during_mutating_operation_remains_guarded(qtbot, commit
     qtbot.addWidget(window)
     window.set_repository(committed_repo)
     vm = window._main_vm
-    vm.merge_branch("feature")
+    _merge_feature(qtbot, window)
     vm.stop_worktree_refresh()
     qtbot.waitUntil(lambda: vm._worktree_refresh_worker is None)
     original_head = committed_repo.head_commit.sha
@@ -682,6 +691,7 @@ def test_external_merge_is_detected_and_resolved_inline(qtbot, committed_repo, d
     qtbot.mouseClick(panel._files.viewport(), Qt.MouseButton.LeftButton,
                      pos=panel._files.visualItemRect(panel._files.item(0)).center())
     editor = window._conflict_editor
+    qtbot.waitUntil(lambda: not window._conflict_editor.viewmodel.loading)
     assert editor.isVisible() and not editor.isWindow()
     assert QApplication.activeModalWidget() is None
     editor.theirs_check.click()
@@ -703,13 +713,15 @@ def test_inline_drafts_survive_file_switch_refresh_and_back(qtbot, committed_rep
     window.show()
     window.set_repository(committed_repo)
     vm = window._main_vm
-    vm.merge_branch("feature")
+    _merge_feature(qtbot, window)
     window._on_conflict_resolve("hello.txt")
     editor = window._conflict_editor
+    qtbot.waitUntil(lambda: not window._conflict_editor.viewmodel.loading)
     first_vm = editor.viewmodel
     editor.ours_check.click()
     editor.set_result_text("first draft\n")
     window._on_conflict_resolve("second.txt")
+    qtbot.waitUntil(lambda: not window._conflict_editor.viewmodel.loading)
     editor.theirs_check.click()
     assert editor.result_text() == "feature hi\n"
     window._on_conflict_resolve("hello.txt")
@@ -744,8 +756,9 @@ def test_inline_editor_closes_when_operation_disappears(qtbot, committed_repo, e
     window.show()
     window.set_repository(committed_repo)
     vm = window._main_vm
-    vm.merge_branch("feature")
+    _merge_feature(qtbot, window)
     window._on_conflict_resolve("hello.txt")
+    qtbot.waitUntil(lambda: not window._conflict_editor.viewmodel.loading)
     window._conflict_editor.set_result_text("draft\n")
     if external_action == "switch":
         vm.set_repository(None)
@@ -774,9 +787,10 @@ def test_inline_failed_save_preserves_draft_and_external_file(qtbot, committed_r
     window.show()
     window.set_repository(committed_repo)
     vm = window._main_vm
-    vm.merge_branch("feature")
+    _merge_feature(qtbot, window)
     window._on_conflict_resolve("hello.txt")
     editor = window._conflict_editor
+    qtbot.waitUntil(lambda: not window._conflict_editor.viewmodel.loading)
     editor.set_result_text("my draft\n")
     path = Path(committed_repo.path) / "hello.txt"
     path.write_bytes(b"external edit\n")
@@ -796,7 +810,7 @@ def test_inline_load_error_is_visible_and_repository_switch_clears_it(
     qtbot.addWidget(window)
     window.show()
     window.set_repository(committed_repo)
-    window._main_vm.merge_branch("feature")
+    _merge_feature(qtbot, window)
 
     def fail_load(*args):
         raise GitError("This conflict requires an external editor")
@@ -804,6 +818,7 @@ def test_inline_load_error_is_visible_and_repository_switch_clears_it(
     monkeypatch.setattr("src.viewmodels.conflict_editor_viewmodel.load_conflict", fail_load)
     window._on_conflict_resolve("hello.txt")
     editor = window._conflict_editor
+    qtbot.waitUntil(lambda: not window._conflict_editor.viewmodel.loading)
     assert editor.isVisible() and not editor._message.isHidden()
     assert "external editor" in editor._message.text()
     assert not editor.viewmodel.can_resolve
@@ -825,13 +840,61 @@ def test_binary_conflict_can_be_resolved_inline(qtbot, committed_repo):
     qtbot.addWidget(window)
     window.show()
     window.set_repository(committed_repo)
-    window._main_vm.merge_branch("feature")
+    _merge_feature(qtbot, window)
     window._on_conflict_resolve("hello.txt")
     editor = window._conflict_editor
+    qtbot.waitUntil(lambda: not window._conflict_editor.viewmodel.loading)
     assert editor.is_binary()
     editor._accept_theirs_btn.click()
     editor._on_mark_resolved()
     qtbot.waitUntil(lambda: not window._main_vm.is_busy())
     assert window._main_vm.conflict_state() is None
     assert (Path(committed_repo.path) / "hello.txt").read_bytes() == b"\x00feature"
+    window.close()
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_modify_delete_is_different_from_empty_blob(
+    qtbot, ssh_diverged, tmp_path, monkeypatch, deleted,
+):
+    file, git = ssh_diverged
+    git("checkout", "-qb", "ours", "main^")
+    if deleted:
+        git("rm", file.name)
+    else:
+        file.write_bytes(b"")
+    git("commit", "-qam", "our choice")
+    repo = RepositoryManager(str(file.parent))
+    window = MainWindow(config_path=tmp_path / "settings.json")
+    qtbot.addWidget(window)
+    window.show()
+    window.set_repository(repo)
+    _merge_feature(qtbot, window)
+    window._on_conflict_resolve(file.name)
+    editor = window._conflict_editor
+    qtbot.waitUntil(lambda: not editor.viewmodel.loading)
+    editor.ours_check.click()
+    assert editor.viewmodel.deleting == deleted
+    if deleted:
+        assert "удалён" in editor.ours_check.text()
+        answers = iter([QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes])
+
+        def answer(dialog):
+            assert dialog.defaultButton() == dialog.button(QMessageBox.StandardButton.No)
+            assert file.name in dialog.text()
+            return next(answers)
+
+        monkeypatch.setattr(QMessageBox, "exec", answer)
+        editor._on_mark_resolved()
+        assert git("ls-files", "-u") and file.exists()
+        assert editor._message.isHidden()
+        assert editor.viewmodel.deleting
+    editor._on_mark_resolved()
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
+    assert window._main_vm.conflict_state() is None
+    assert not git("ls-files", "-u")
+    assert git("ls-tree", "--name-only", "HEAD", "--", file.name) == ("" if deleted else file.name)
+    assert file.exists() != deleted
+    if not deleted:
+        assert file.read_bytes() == b""
     window.close()

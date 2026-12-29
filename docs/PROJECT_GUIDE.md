@@ -1,6 +1,8 @@
 # Справочник разработчика
 
-[Оглавление](README.md) · [Карта кода](architecture/source-map.md) · [Проверки](testing/TEST_PLAN.md) · [Текущая работа](planning/IMPLEMENTATION_PLAN.md#текущая-работа)
+[Оглавление](README.md) · [Карта кода](architecture/source-map.md) · [Текущая работа](planning/IMPLEMENTATION_PLAN.md#текущая-работа)
+
+[Запуск](#стек-импорты-и-сборка) · [Путь команды](#как-проходит-команда) · [Модули и тесты](#где-менять-и-что-проверять) · [Команды проверок](#команды-проверок)
 
 ## Начало новой сессии
 
@@ -65,7 +67,8 @@ python -m src.main
   индекс и затронутые файлы перед записью и восстановлением.
 - Различайте индикатор чтения и запрет записи. Детали коммита можно читать
   параллельно со Stage. Вторую запись в занятой сессии отклоняйте.
-  Для фонового результата проверяйте поколение сессии.
+  Для фонового результата проверяйте поколение сессии. Для страниц графа,
+  навигации и мониторинга сверяйте также [ревизию снимка](../src/viewmodels/snapshot_coordinator.py).
 - Настройки проходят через [config.py](../src/utils/config.py).
   Сохраняйте неизвестные ключи, сверяйтесь с [таблицей параметров](specs/configuration.md#ключи-и-значения).
 
@@ -76,12 +79,14 @@ python -m src.main
 
 | Задача | Реализация | Ближайшие проверки |
 |---|---|---|
-| Открытие, Fetch и обновление панелей | [SessionRefresh и SnapshotRequest](../src/viewmodels/session_refresh.py), [SessionSync](../src/viewmodels/session_sync.py) | [Опрос статуса](../tests/viewmodels/test_status_performance.py), [сессии](../tests/ui/test_repo_sessions.py) |
+| Открытие, Fetch и обновление панелей | [SessionRefresh и SnapshotRequest](../src/viewmodels/session_refresh.py), [ревизия снимка](../src/viewmodels/snapshot_coordinator.py), [SessionSync](../src/viewmodels/session_sync.py) | [Одно чтение статуса](../tests/viewmodels/test_status_performance.py), [смена HEAD и старые ответы](../tests/viewmodels/test_snapshot_consistency.py), [сессии](../tests/ui/test_repo_sessions.py) |
 | Выполнение команды, Undo и Redo | [GitCommand](../src/viewmodels/git_command.py), [CommandProcessor](../src/viewmodels/commands.py) | [Регистрация результата](../tests/viewmodels/test_command_execution.py), [границы отмены](testing/TEST_PLAN.md#undo-и-redo) |
 | Файлы, staging и коммит | [Индекс](../src/core/index_batch.py), [модель панели](../src/viewmodels/commit_panel_viewmodel.py), [панель](../src/ui/widgets/commit_panel.py) | [Групповые операции](../tests/core/test_index_batch.py), [списки WIP](../tests/viewmodels/test_commit_panel_viewmodel.py), [коммит](../tests/viewmodels/test_commit_command.py), [хуки](../tests/viewmodels/test_commit_hooks.py) |
 | Выбор коммита и diff | [MainViewModel](../src/viewmodels/main_viewmodel.py), [текст](../src/core/diff_alignment.py), [изображения](../src/core/image_diff.py) | [Асинхронная загрузка](../tests/viewmodels/test_commit_detail_async.py), [разбор патча](../tests/core/test_diff_parser.py), [виджет](../tests/ui/test_diff_view_widget.py), [просмотр diff](../tests/ui/test_diff_review.py) |
-| История и граф | [Вершины истории](../src/core/repository.py), [раскладка](../src/core/graph_v2.py), [GraphTableWidget](../src/ui/widgets/graph_panel.py) | [Reflog](../tests/viewmodels/test_reflog.py), [цвета](../tests/core/test_visual_feat_regression.py), [отрисовка](testing/scenarios/graph.md), [производительность](testing/performance.md) |
-| Ветки, worktree и конфликт | [SessionBranches](../src/viewmodels/session_branches.py), [checkout](../src/core/checkout.py), [SessionConflicts](../src/viewmodels/session_conflicts.py) | [Upstream](../tests/viewmodels/test_branch_tracking_phase3.py), [занятая ветка](../tests/viewmodels/test_branch_worktree_checkout.py), [продолжение merge](../tests/ui/test_conflict_workflow.py) |
+| История и граф | [Вершины истории](../src/core/repository.py), [расчёт общего числа](../src/core/history_count.py), [раскладка](../src/core/graph_v2.py), [таблица](../src/ui/widgets/graph_panel.py) | [Границы обхода](../tests/core/test_history_count.py), [Reflog](../tests/viewmodels/test_reflog.py), [цвета](../tests/core/test_visual_feat_regression.py), [отрисовка](testing/scenarios/graph.md), [замеры](testing/performance.md) |
+| Ветки и worktree | [SessionBranches](../src/viewmodels/session_branches.py), [checkout](../src/core/checkout.py), [смена ссылки и HEAD](../src/core/branch_transition.py), [переход после Fetch](../src/core/remote_checkout.py) | [Upstream](../tests/viewmodels/test_branch_tracking_phase3.py), [занятая ветка](../tests/viewmodels/test_branch_worktree_checkout.py), [Reset и Merge](../tests/viewmodels/test_fetched_branch.py) |
+| Cherry-pick и Revert | [Команды](../src/viewmodels/pick_commands.py), [состояние операции и индекс](../src/core/pick.py) | [Отмена и повтор](../tests/viewmodels/test_pick_history.py), [Revert commit из графа](../tests/ui/test_revert_commit.py) |
+| Конфликты | [SessionConflicts](../src/viewmodels/session_conflicts.py), [модель редактора](../src/viewmodels/conflict_editor_viewmodel.py), [запись результата](../src/core/conflict_resolution.py) | [Выбор строк](../tests/viewmodels/test_conflict_editor.py), [индекс и рабочие файлы](../tests/core/test_conflict_resolution.py), [продолжение операции](../tests/ui/test_conflict_workflow.py) |
 | Вкладка SSH | [Транспорт](../src/core/remote/transport.py), [удалённая модель](../src/viewmodels/remote_repository_viewmodel.py) | [Возможности вкладок](specs/remote-repositories.md#что-доступно-в-каждой-вкладке), [сценарии R0–R9](testing/scenarios/remote-repositories.md) |
 | Настройки и тема | [Импорт и экспорт](../src/utils/settings_transfer.py), [тема](../src/utils/theme.py) | [Перенос настроек](../tests/utils/test_settings_transfer.py), [состояние окна](../tests/ui/test_window_persistence.py) |
 
@@ -91,15 +96,18 @@ python -m src.main
   Передавайте полный OID строкой. Для общего кода используйте `manager.head_info()`
   и `manager.storage`. Свойство `manager.repo` требует нативного репозитория.
   См. [поддерживаемые операции](../README.ru.md#репозитории-sha-256).
-- **Merge.** Меню и перетаскивание передают `no_ff=True`. При возможном
+- **Merge.** В приложении все слияния идут через очередь записи.
+  Для удалённой ветки [проверяйте второго родителя после Fetch](../tests/viewmodels/test_fetched_branch.py).
+  Меню и перетаскивание передают `no_ff=True`. При возможном
   fast-forward сначала обновите индекс и рабочие файлы через SAFE checkout,
   затем создайте коммит. Обратный порядок может оставить старые версии
   в индексе. Проверьте [оба варианта](../tests/core/test_merge_no_ff.py)
   и [состояние незавершённого слияния](../tests/core/test_r1_1_merge_mid_state.py).
 - **Синхронизация.** У `FetchCommand`, `PushCommand` и `PublishBranchCommand`
   нет шага Undo. Отдельно проверяйте [влияние на Redo](specs/undo-redo.md#undo-006-сеть-и-локальные-ссылки).
-- **Сброс к удалённой ветке.** После явного подтверждения Undo восстанавливает
-  ссылки. Отброшенные правки утрачиваются. См. [ADR-0001](architecture/decisions/0001-reset-to-remote.md).
+- **Сброс к удалённой ветке.** Подтверждение относится к проверенным версиям
+  файлов и индекса. Undo возвращает локальные ссылки и upstream. Отброшенные
+  правки утрачиваются. См. [ADR-0001](architecture/decisions/0001-reset-to-remote.md).
 - **Worktree.** Отдельно проверяйте активную папку, соседнюю папку и другую
   вкладку. Внешнее переключение ветки должно обновлять её метку и при чистом
   рабочем дереве. См. [сценарии worktree](testing/scenarios/worktrees.md).

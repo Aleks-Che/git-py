@@ -9,6 +9,7 @@ from shiboken6 import isValid
 
 from src.core.bisect import BisectState, has_bisect, read_bisect_state
 from src.core.exceptions import GitError
+from src.core.history_count import HistoryCountCache
 from src.core.models import FileChange
 from src.core.repository import RepositoryManager
 from src.core.worktree_operations import common_worktree_lock
@@ -54,21 +55,25 @@ class SnapshotRequest:
     path: str
     history_limit: int
     navigation_tip: str | None
+    counts: HistoryCountCache | None = None
 
     def read(self) -> SessionSnapshot:
         """A single worker-owned handle and status scan for every panel."""
         manager = RepositoryManager(self.path)
         try:
             changes, staged, raw = CommitPanelViewModel._compute_status_data(manager)
+            references = manager.reference_snapshot()
             rows, error = GraphViewModel._compute_graph(
                 manager, history_limit=self.history_limit, raw_status=raw,
-                navigation_tip=self.navigation_tip,
+                navigation_tip=self.navigation_tip, references=references, counts=self.counts,
             )
             if error is not None:
                 raise GitError(str(error))
             return SessionSnapshot(
-                rows, changes, staged, raw, BranchPanelViewModel._compute_branch_data(manager),
-                read_conflict_state(manager), _read_bisect_session(manager),
+                rows, changes, staged, raw,
+                BranchPanelViewModel._compute_branch_data(manager, references),
+                read_conflict_state(manager, head_info=references.head),
+                _read_bisect_session(manager),
             )
         finally:
             manager.close()
@@ -144,7 +149,10 @@ class SessionRefresh:
         self._refresh_pending = False
         generation = self._async_generation
         graph = self._graph_view_model
-        request = SnapshotRequest(path, graph.history_limit, graph.navigation_tip)
+        revision = self._snapshots.begin()
+        request = SnapshotRequest(
+            path, graph.history_limit, graph.navigation_tip, self._snapshots.counts,
+        )
         load_succeeded = False
 
         def current() -> bool:
@@ -153,7 +161,7 @@ class SessionRefresh:
 
         def _on_result(data: SessionSnapshot) -> None:
             nonlocal load_succeeded
-            if not current():
+            if not current() or revision != self._snapshots.revision:
                 return
             graph.graph_updated.emit(data.rows)
             if not current():
@@ -172,7 +180,7 @@ class SessionRefresh:
             self._on_repo_load_finished()
 
         def _on_failure(exc: object) -> None:
-            if not isValid(self) or generation != self._async_generation:
+            if not current() or revision != self._snapshots.revision:
                 # Stale failure — same logic as ``_on_result``.
                 return
             self._on_repo_load_failed(str(exc))
@@ -188,17 +196,19 @@ class SessionRefresh:
                 self._active_workers.discard(worker)
                 return
             pending_continue = after_snapshot = None
+            page_requested = False
             if self._repo_load_worker is worker:
-                after_snapshot, self._after_snapshot = self._after_snapshot, None
                 self._repo_load_worker = None
-                pending_continue = self._continue_after_repo_load
-                self._continue_after_repo_load = None
+                if generation == self._async_generation:
+                    after_snapshot, pending_continue, page_requested = self._snapshots.finish()
             self._on_async_finished(worker)
             if load_succeeded and generation == self._async_generation:
                 if after_snapshot:
                     after_snapshot()
                 if pending_continue and generation == self._async_generation:
                     pending_continue()
+                if page_requested and generation == self._async_generation:
+                    graph.load_more_commits()
 
         worker.signals.lifespan_finished.connect(_on_load_stopped)
         self._update_worker_busy()
@@ -219,6 +229,7 @@ class SessionRefresh:
             return
         busy = (
             self._history_busy or self.worktrees.opening or self._deletion_loader.busy
+            or self._reset_loader.busy
             or self._repo_load_worker is not None or self._mutation_worker is not None
         )
         if busy != self._is_busy:
@@ -324,6 +335,10 @@ class SessionRefresh:
         previous_count = len(panel.file_changes())
         previous_worktrees = self._graph_view_model.other_worktrees()
         previous_branch_worktrees = self._graph_view_model.branch_worktrees()
+        branch_panel = self._branch_panel_view_model
+        previous_head = branch_panel.head_sha, branch_panel.current_branch_name()
+        snapshot_revision = self._snapshots.revision
+        counts = self._snapshots.counts
         previous_bisect = self.bisect.state
         history_limit = self._graph_view_model.history_limit
         navigation_tip = self._graph_view_model.navigation_tip
@@ -341,38 +356,56 @@ class SessionRefresh:
                     branch_worktrees = read_branch_worktrees(worker_manager)
                 rows = None
                 error = None
+                branches = None
+                head_changed = snapshot.head != previous_head
                 # Rebuild only when a WIP count, checkout, branch or HEAD changes.
                 # Ordinary saves and idle ticks must not walk the entire history.
                 if (
-                    len(changes) != previous_count or other_worktrees != previous_worktrees
+                    head_changed or len(changes) != previous_count
+                    or other_worktrees != previous_worktrees
                     or branch_worktrees != previous_branch_worktrees
                 ):
+                    references = worker_manager.reference_snapshot(snapshot.head)
                     rows, error = GraphViewModel._compute_graph(
                         worker_manager, history_limit=history_limit,
                         other_worktrees=other_worktrees,
                         raw_status=snapshot.raw_status,
                         branch_worktrees=branch_worktrees,
                         navigation_tip=navigation_tip,
+                        references=references, counts=counts,
                     )
+                    if head_changed and error is None:
+                        branches = BranchPanelViewModel._compute_branch_data(
+                            worker_manager, references,
+                        )
                 return (
-                    snapshot, changes, staged, rows, error,
-                    read_conflict_state(worker_manager),
+                    snapshot, changes, staged, rows, error, branches,
+                    read_conflict_state(worker_manager, head_info=snapshot.head),
                     _read_bisect_session(worker_manager, previous_bisect),
                 )
             finally:
                 worker_manager.close()
 
+        def current():
+            return (isValid(self) and revision == self._worktree_refresh_revision
+                    and snapshot_revision == self._snapshots.revision)
+
         def apply(result):
-            if not isValid(self) or revision != self._worktree_refresh_revision:
+            if not current():
                 return
             self._worktree_refresh_error = ""
-            snapshot, changes, staged, rows, graph_error, conflict_state, bisect_session = result
+            (snapshot, changes, staged, rows, graph_error, branches,
+             conflict_state, bisect_session) = result
             changed = snapshot.raw_status != panel._raw_status
             if changed:
                 panel.apply_status_data(changes, staged, snapshot.raw_status)
             elif snapshot.line_stats_version != self._worktree_line_stats_version:
                 panel.refresh_line_stats()
             self._worktree_line_stats_version = snapshot.line_stats_version
+            if branches is not None:
+                branch_panel._apply_branch_data(branches)
+            if not current():
+                return
             if rows is not None:
                 self._graph_view_model.graph_updated.emit(rows)
             if graph_error is not None:
@@ -387,7 +420,7 @@ class SessionRefresh:
                     panel.recompute_selected_diff()
 
         def fail(error):
-            if not isValid(self) or revision != self._worktree_refresh_revision:
+            if not current():
                 return
             message = f"Working-tree refresh failed: {error}"
             if message != self._worktree_refresh_error:
@@ -414,18 +447,31 @@ class SessionRefresh:
         """Run dependent actions only after this session accepts the refreshed snapshot."""
         if self._async_enabled:
             if on_ready is not None:
-                self._after_snapshot = on_ready
+                self._snapshots.after_refresh = on_ready
             if self._is_busy:
                 self._refresh_pending = True
             else:
                 self._refresh_pending = False
                 self.load_repository_data()
             return
-        self._graph_view_model.refresh_graph()
-        self._commit_panel_view_model.refresh_status()
-        self._branch_panel_view_model.refresh()
+        self._refresh_bound_views()
         if on_ready is not None:
             on_ready()
+
+    def _refresh_bound_views(self) -> None:
+        """Share one status and one set of refs for a synchronous refresh too."""
+        manager = self._repo_manager
+        references = None
+        if manager and manager.is_open:
+            try:
+                references = manager.reference_snapshot()
+            except GitError:
+                # Let each panel expose its own error and keep other data visible.
+                pass
+        panel = self._commit_panel_view_model
+        panel.refresh_status(references=references)
+        self._graph_view_model.refresh_graph(references=references, raw_status=panel._raw_status)
+        self._branch_panel_view_model.refresh(references=references)
 
     def _on_repo_load_finished(self) -> None:
         """Called on the UI thread after the background repo data load succeeds."""

@@ -19,6 +19,7 @@ class WorktreeStatus:
     raw_status: dict[str, int]
     selected_version: tuple | None
     line_stats_version: tuple | None = None
+    head: tuple[str | None, str | None] = (None, None)
 
 
 @dataclass(frozen=True)
@@ -160,7 +161,9 @@ def read_other_worktree_changes(
     return sorted(result, key=lambda entry: entry.path)
 
 
-def read_conflict_state(manager: RepositoryManager) -> dict | None:
+def read_conflict_state(
+    manager: RepositoryManager, *, head_info: tuple[str | None, str | None] | None = None,
+) -> dict | None:
     """Read operation context and index conflicts, including external Git work."""
     from src.core.operations import conflicting_paths, is_rebase_in_progress
 
@@ -174,9 +177,6 @@ def read_conflict_state(manager: RepositoryManager) -> dict | None:
             except FileNotFoundError:
                 pass
         paths = conflicting_paths(manager)
-        head, target = manager.head_info()
-        if target == "HEAD":
-            target = None
         context = {}
         if (git_dir / "rebase-apply").is_dir():
             from src.core.patch_series import read_patch_series
@@ -210,7 +210,7 @@ def read_conflict_state(manager: RepositoryManager) -> dict | None:
                 context["interactive_rebase_error"] = str(exc)
         elif markers.get("MERGE_HEAD"):
             operation = "merge"
-            context = {"source": markers["MERGE_HEAD"].splitlines()[0], "target": target}
+            context["source"] = markers["MERGE_HEAD"].splitlines()[0]
         elif markers.get("REVERT_HEAD"):
             operation = "revert"
             context = {"sha": markers["REVERT_HEAD"], "auto_commit": True}
@@ -220,6 +220,11 @@ def read_conflict_state(manager: RepositoryManager) -> dict | None:
             operation = "conflict"
         else:
             return None
+        head, target = head_info or manager.head_info()
+        if target == "HEAD":
+            target = None
+        if operation == "merge":
+            context["target"] = target
         return {
             "operation": operation, "conflicting_paths": paths, "in_progress": True,
             "identity": (head, target, tuple(sorted(markers.items()))), **context,
@@ -243,7 +248,7 @@ def read_worktree_status(
     """Read status and the selected file's version without changing staged content."""
     try:
         repo = manager.storage
-        head, _ = manager.head_info()
+        head, branch = manager.head_info()
         if head and not (Path(repo.path) / "index").exists():
             raise GitError("Git index does not exist.")
         if not manager.cli:
@@ -276,6 +281,6 @@ def read_worktree_status(
                 for path, flag in raw_status.items() if flag & UNSTAGED_FLAGS
             )
             line_version = (head, _file_version(Path(repo.path) / "index"), files)
-        return WorktreeStatus(raw_status, version, line_version)
+        return WorktreeStatus(raw_status, version, line_version, (head, branch))
     except (pygit2.GitError, OSError, KeyError, ValueError) as exc:
         raise GitError(f"Cannot read working-tree status: {exc}") from exc

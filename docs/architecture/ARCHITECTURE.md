@@ -15,21 +15,18 @@ git-py использует MVVM и паттерн Command. Одна вклад�
    [GitCommand](../../src/viewmodels/git_command.py) с выбранными путями,
    ссылками и другими входными данными. Перед записью Core проверяет их
    актуальность. Границы проверки определяет [ADR-0002](decisions/0002-session-commands.md).
-3. [CommandProcessor](../../src/viewmodels/commands.py) выполняет короткие
-   команды через `execute`. Для фоновой работы
+3. [CommandProcessor](../../src/viewmodels/commands.py) выполняет синхронные
+   команды через `execute` и владеет стеками Undo и Redo. Для фоновой команды
    [SessionExecutor](../../src/viewmodels/command_execution.py) проверяет
-   допуск через процессор, передаёт запрос в очередь сессии и принимает ответ
-   в потоке GUI. Только процессор меняет стеки Undo и Redo.
+   допуск через процессор и создаёт запрос. `MainViewModel` ставит задачу
+   в очередь сессии и передаёт ответ исполнителю в потоке GUI.
 4. После регистрации результата ViewModel обновляет панели через сигналы.
    `stack_changed` сообщает об изменении доступности Undo и Redo.
    Ошибка последующего чтения не приводит к повторной записи.
 
-Например, при локальном Stage нескольких файлов `CommitPanel` передаёт список путей
-в `MainViewModel.stage_files`. [ChangeIndexCommand](../../src/viewmodels/file_commands.py)
-готовит [временный индекс](../../src/core/index_batch.py), публикует его
-под блокировкой и один раз запрашивает статус. Панель получает списки
-Staged и Unstaged. Для [выбранных строк патча](../../src/viewmodels/selection_commands.py)
-действуют отдельные команды со своими снимками для отмены.
+[Пример Stage нескольких файлов](../PROJECT_GUIDE.md#как-проходит-команда) ·
+[Выполнение фоновой команды](background-tasks.md#выполнение-команды) ·
+[Правила истории для целых файлов и строк патча](DEVELOPMENT_RULES.md#команды-с-особыми-правилами-истории)
 
 ## Слои приложения (снизу вверх)
 
@@ -58,7 +55,9 @@ pygit2/libgit2 и системный Git. [RepositoryManager](../../src/core/rep
 операций Git. Проверки отдельных операций находятся рядом с их реализацией,
 например в [checkout.py](../../src/core/checkout.py),
 [merge_context.py](../../src/core/merge_context.py) и
-[stash_changes.py](../../src/core/stash_changes.py).
+[stash_changes.py](../../src/core/stash_changes.py). Переход на ветку после
+Fetch и восстановление после Merge используют общие проверки и обновление
+ссылок из [branch_transition.py](../../src/core/branch_transition.py).
 Явный сброс локальной ветки к удалённой имеет особые
 [границы восстановления](decisions/0001-reset-to-remote.md).
 
@@ -84,9 +83,8 @@ pygit2/libgit2 и системный Git. [RepositoryManager](../../src/core/rep
 ### 2. ViewModel
 
 [MainViewModel](../../src/viewmodels/main_viewmodel.py) объединяет модели
-панелей, владеет процессором команд и публикует сигналы. Часть методов
-реализована в четырёх классах, от которых наследуется `MainViewModel`.
-Все четыре используют состояние одной сессии.
+панелей, владеет процессором команд и публикует сигналы. Его базовые классы
+работают с состоянием одной сессии.
 
 | Реализация | Зона ответственности |
 |---|---|
@@ -95,7 +93,12 @@ pygit2/libgit2 и системный Git. [RepositoryManager](../../src/core/rep
 | [SessionConflicts](../../src/viewmodels/session_conflicts.py) | Контекст операции, редакторы, разрешение конфликтов, Continue и Abort |
 | [SessionSync](../../src/viewmodels/session_sync.py) | Fetch, Pull, Push, публикация, настройка remote и клонирование |
 
-[Модели панелей](source-map.md#viewmodel) используют общие данные снимка.
+[SnapshotCoordinator](../../src/viewmodels/snapshot_coordinator.py) хранит
+ревизию данных вкладки, запрос следующей страницы и продолжения после записи.
+Правила [проверки актуальности снимка](background-tasks.md#актуальность-снимка)
+действуют и при повторном чтении того же репозитория.
+
+[Модели панелей](source-map.md#модели-панелей) используют общие данные снимка.
 `GraphViewModel` отвечает за историю и подгрузку, `BranchPanelViewModel`
 готовит ссылки и сведения об upstream, `CommitPanelViewModel` хранит списки
 изменений, выбор и сообщение коммита. Работа с отдельным редактором,

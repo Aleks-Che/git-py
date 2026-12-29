@@ -78,6 +78,7 @@ def test_dialog_loads_two_sides_from_index(qtbot, tmp_path: Path) -> None:
     dialog = ConflictEditorWidget(mgr, "hello.txt")
     qtbot.addWidget(dialog)
     dialog.show()
+    qtbot.waitUntil(lambda: not dialog.viewmodel.loading)
     assert dialog.ours_view.toPlainText() == "main says hi"
     assert dialog.viewmodel.snapshot.base == b"common\n"
     assert dialog.theirs_view.toPlainText() == "feature says hi"
@@ -92,6 +93,7 @@ def test_dialog_set_conflict_via_method(qtbot, tmp_path: Path) -> None:
     qtbot.addWidget(dialog)
     dialog.show()
     dialog.set_conflict(mgr, "hello.txt")
+    qtbot.waitUntil(lambda: not dialog.viewmodel.loading)
     assert dialog.ours_view.toPlainText() == "main says hi"
     assert dialog.theirs_view.toPlainText() == "feature says hi"
 
@@ -101,6 +103,7 @@ def test_dialog_path_label_updates(qtbot, tmp_path: Path) -> None:
     _trigger_conflict(mgr)
     dialog = ConflictEditorWidget(mgr, "hello.txt")
     qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: not dialog.viewmodel.loading)
     assert dialog._path_label.text() == "hello.txt"  # noqa: SLF001
 
 
@@ -112,6 +115,7 @@ def test_accept_ours_copies_to_result(qtbot, tmp_path: Path) -> None:
     _trigger_conflict(mgr)
     dialog = ConflictEditorWidget(mgr, "hello.txt")
     qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: not dialog.viewmodel.loading)
     dialog.ours_check.click()
     assert dialog.result_text() == "main says hi\n"
 
@@ -121,6 +125,7 @@ def test_accept_theirs_copies_to_result(qtbot, tmp_path: Path) -> None:
     _trigger_conflict(mgr)
     dialog = ConflictEditorWidget(mgr, "hello.txt")
     qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: not dialog.viewmodel.loading)
     dialog.theirs_check.click()
     assert dialog.result_text() == "feature says hi\n"
 
@@ -130,6 +135,7 @@ def test_accept_both_concatenates(qtbot, tmp_path: Path) -> None:
     _trigger_conflict(mgr)
     dialog = ConflictEditorWidget(mgr, "hello.txt")
     qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: not dialog.viewmodel.loading)
     dialog.ours_check.click()
     dialog.theirs_check.click()
     assert dialog.result_text() == "main says hi\nfeature says hi\n"
@@ -140,6 +146,7 @@ def test_result_view_is_editable(qtbot, tmp_path: Path) -> None:
     _trigger_conflict(mgr)
     dialog = ConflictEditorWidget(mgr, "hello.txt")
     qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: not dialog.viewmodel.loading)
     dialog.set_result_text("custom merge result\n")
     assert dialog.result_text() == "custom merge result\n"
 
@@ -152,6 +159,7 @@ def test_mark_resolved_emits_resolved_signal(qtbot, tmp_path: Path) -> None:
     _trigger_conflict(mgr)
     dialog = ConflictEditorWidget(mgr, "hello.txt")
     qtbot.addWidget(dialog)
+    qtbot.waitUntil(lambda: not dialog.viewmodel.loading)
     dialog.set_result_text("final result\n")
 
     captured: list[str] = []

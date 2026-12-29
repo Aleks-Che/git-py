@@ -9,21 +9,22 @@ from src.viewmodels.graph_viewmodel import GraphViewModel
 from src.viewmodels.main_viewmodel import MainViewModel
 
 
-def test_merge_estimation_does_not_generate_file_patches(qtbot, committed_repo, monkeypatch):
-    class MetadataOnlyDiff:
-        deltas = [object(), object()]
-
-        def __iter__(self):
-            raise AssertionError("Counting merge files must not materialize patches")
-
-    monkeypatch.setattr(committed_repo.repo, "diff", lambda *args: MetadataOnlyDiff())
-    vm = MainViewModel()
-    vm.set_repository(committed_repo, refresh=False)
+def test_merge_never_estimates_the_tree_diff_in_gui(qtbot, committed_repo, monkeypatch):
+    repo = committed_repo.repo
+    head = repo.head.peel()
+    repo.create_branch("older", head.parents[0])
+    vm = MainViewModel(async_enabled=True, auto_fetch_enabled=False)
+    vm.set_repository(committed_repo)
+    vm.stop_worktree_refresh()
+    calls = []
+    monkeypatch.setattr(repo, "diff", lambda *args: calls.append(get_ident()))
     try:
-        assert vm._estimate_merge_size("main") == 2
+        vm.merge_branch("main", target="older", no_ff=True)
+        qtbot.waitUntil(lambda: not vm.session_workers_running())
+        assert repo.head.peel().parent_ids == [head.parent_ids[0], head.id]
+        assert calls == []
     finally:
-        vm.stop_worktree_refresh()
-        vm.deleteLater()
+        vm.dispose_session()
 
 
 def test_graph_uses_supplied_status_even_when_empty(committed_repo, monkeypatch):
