@@ -64,6 +64,7 @@ class BranchPanelViewModel(QObject):
         self._session_settings: dict = {}
         self._favorites: set[str] = set()
         self._repo: RepositoryManager | RemoteRepositoryManager | None = None
+        self._binding_generation = 0
         self._local_branches: list[BranchInfo] = []
         self._remote_branches: list[BranchInfo] = []
         self._branch_tips: dict[str, str] = {}
@@ -74,6 +75,34 @@ class BranchPanelViewModel(QObject):
         self._head_sha: str | None = None
 
     # ----- read-only state (properties) --------------------------------
+
+    @property
+    def binding_generation(self) -> int:
+        """Identify the repository for menu callbacks crossing a nested event loop."""
+        return self._binding_generation
+
+    @property
+    def is_open(self) -> bool:
+        return bool(self._repo and self._repo.is_open)
+
+    @property
+    def is_bare(self) -> bool:
+        return bool(self._repo and self._repo.is_bare)
+
+    @property
+    def uses_system_git(self) -> bool:
+        return isinstance(self._repo, RepositoryManager) and self._repo.cli is not None
+
+    @property
+    def repository_path(self) -> str | None:
+        return self._repo.path if self._repo else None
+
+    def upstream_remote_name(self, local_name: str) -> str | None:
+        branch = next((b for b in self._local_branches if b.name == local_name), None)
+        ref = branch.upstream_ref if branch else None
+        if ref and ref.startswith("refs/remotes/"):
+            return ref.removeprefix("refs/remotes/")
+        return None
 
     def local_branches(self) -> list[BranchInfo]:
         return list(self._local_branches)
@@ -99,6 +128,16 @@ class BranchPanelViewModel(QObject):
 
     def stash_list(self) -> list[StashInfo]:
         return list(self._stash_list)
+
+    def resolve_stash_index(self, sha: str) -> int:
+        """Revalidate an action by OID if a different client reordered the stash."""
+        if not self.is_open:
+            return -1
+        try:
+            return next((entry.index for entry in self._repo.stash_list if entry.sha == sha), -1)
+        except GitError as exc:
+            self.error_occurred.emit(str(exc))
+            return -1
 
     def remotes(self) -> list[RemoteInfo]:
         """List of configured remotes (``origin``, ``upstream``, ...)."""
@@ -164,6 +203,7 @@ class BranchPanelViewModel(QObject):
         worker. The default ``refresh=True`` preserves the existing
         synchronous behaviour for tests and callers that need it.
         """
+        self._binding_generation += 1
         self._repo = manager
         self._branch_tips = {}
         self._head_sha = None

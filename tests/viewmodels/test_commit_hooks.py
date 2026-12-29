@@ -126,6 +126,47 @@ def test_veto_refreshes_index_keeps_draft_and_retry_records_once(committed_repo,
     assert (Path(repo.storage.path) / "count").read_text().splitlines() == ["once"]
 
 
+@pytest.mark.parametrize("interactive_history", ["sha1", "sha256"], indirect=True)
+@pytest.mark.parametrize("trusted", [True, False])
+def test_history_replays_exact_commit_without_replacing_later_edits(interactive_history, trusted):
+    root, git = interactive_history
+    repo = RepositoryManager(str(root))
+    try:
+        processor = CommandProcessor()
+        _hook(repo, "post-commit", "echo once >> .git/count")
+        _stage(repo)
+        hooks = HookRun(root.resolve(), 10) if trusted else None
+        cmd = CommitCommand(repo, "mine", hooks=hooks)
+        before = git("rev-parse", "HEAD")
+        processor.execute(cmd)
+        created = git("rev-parse", "HEAD")
+        assert cmd.result.ref == "refs/heads/main"
+        assert (cmd.result.previous_sha, cmd.result.sha) == (before, created)
+        assert cmd.result.workdir == str(root.resolve())
+        path = _stage(repo, b"later stage")
+        index = root / ".git" / "index"
+        saved = index.read_bytes()
+        assert processor.undo()
+        assert git("rev-parse", "HEAD") == before
+        assert index.read_bytes() == saved and path.read_bytes() == b"later local edits"
+        git("switch", "-qc", "elsewhere")
+        assert not processor.redo() and processor.can_redo
+        assert git("rev-parse", "HEAD") == git("rev-parse", "main") == before
+        git("switch", "main")
+        path = _stage(repo, b"new stage before redo")
+        saved = index.read_bytes()
+        assert processor.redo()
+        assert git("rev-parse", "HEAD") == created
+        assert index.read_bytes() == saved and path.read_bytes() == b"later local edits"
+        counter = root / ".git" / "count"
+        if trusted:
+            assert counter.read_text().splitlines() == ["once"]
+        else:
+            assert not counter.exists()
+    finally:
+        repo.close()
+
+
 def test_history_does_not_move_another_branch(committed_repo):
     repo = committed_repo
     _stage(repo)

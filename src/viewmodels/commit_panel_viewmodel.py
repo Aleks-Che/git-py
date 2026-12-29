@@ -27,6 +27,7 @@ files and prepares data. The actual commit is created by
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -54,6 +55,7 @@ from src.utils.config import default_config_path, load_config
 from src.utils.image_preview import is_image_path
 from src.utils.latest_worker import LatestWorker
 from src.viewmodels.commands import CommandProcessor
+from src.viewmodels.file_commands import ChangeIndexCommand
 from src.viewmodels.file_editor_viewmodel import FileEditorViewModel
 
 
@@ -140,10 +142,12 @@ class CommitPanelViewModel(QObject):
         self, parent: QObject | None = None, *, config_path: Path | str | None = None,
         async_enabled: bool = False,
         command_processor: CommandProcessor | None = None,
+        submit_index: Callable[[list[str], bool], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self._config_path = config_path
         self._async_enabled = async_enabled
+        self._submit_index = submit_index
         self._amend_loader = LatestWorker(self)
         self._amend_loader.finished.connect(self._amend_loaded)
         self._amend_loader.failed.connect(self._amend_failed)
@@ -189,12 +193,6 @@ class CommitPanelViewModel(QObject):
         self.selection_snapshot: SelectionSnapshot | None = None
         self._commit_summary: str = ""
         self._commit_description: str = ""
-        # R3.2 (P5): batch-mode flag for the stage_all / unstage_all
-        # verbs.  When ``True``, ``stage_file`` / ``unstage_file``
-        # skip their per-file ``refresh_status`` so the batch runs in
-        # O(n) pygit2 ops instead of O(n²).  Toggled by
-        # :meth:`set_batch_refresh`.
-        self._batch_refresh: bool = False
 
     # ----- read-only state (properties) --------------------------------
 
@@ -622,62 +620,55 @@ class CommitPanelViewModel(QObject):
         self._set_line_stats(None)
         self.error_occurred.emit(str(error))
 
-    def _index_blocked(self, *, batch: bool = False) -> bool:
+    def _index_blocked(self) -> bool:
         if self._editor_busy:
             self.error_occurred.emit("Wait for the current operation before changing the index.")
             return True
-        # MainViewModel already checked Git's live markers before the batch.
-        # A standalone click can precede the next background status refresh.
-        blocked = (
-            self._processor.bisect_active if batch
-            else self._processor.bisect_in_progress(self._repo)
-        )
+        blocked = self._processor.bisect_in_progress(self._repo)
         if blocked:
             self.error_occurred.emit("Finish or reset the active bisect first.")
         return blocked
 
     def stage_file(self, path: str) -> None:
-        """Add ``path`` to the index (``git add <path>``).
+        self._change_index(path, True)
 
-        For files deleted from the working tree the method uses
-        ``index.remove()`` instead of ``index.add()`` because libgit2's
-        ``git_index_add_bypath`` cannot stat a non-existent file.
+    def unstage_file(self, path: str) -> None:
+        self._change_index(path, False)
 
-        On success :attr:`staged_files_changed` is emitted (via
-        :meth:`refresh_status`). Errors are surfaced through
-        :attr:`error_occurred`.
-
-        R3.2 (P5): when ``_batch_refresh`` is enabled (set by
-        :meth:`set_batch_refresh` from
-        :meth:`MainViewModel.stage_all_unstaged`) the per-file
-        :meth:`refresh_status` and side-diff refresh are skipped
-        so the batch runs in O(n) pygit2 ops instead of O(n²).  The
-        batch owner is responsible for the trailing refresh.
-        """
+    def _change_index(self, path: str, stage: bool) -> None:
         if self._repo is None or not self._repo.is_open:
             return
-        if self._index_blocked(batch=self._batch_refresh):
+        if self._submit_index is not None:
+            # A bisect may have started on disk since the last status update.
+            # Report a direct panel action through the panel's own signal.
+            if self._index_blocked():
+                return
+            self._submit_index([path], stage)
             return
+        if self._editor_busy or self.file_editor.active:
+            self.error_occurred.emit("Finish the current operation before changing the index.")
+            return
+        command = ChangeIndexCommand(self._repo, [path], stage)
         try:
-            self._repo.stage_file(path)
+            self._processor.execute(command)
         except GitError as exc:
-            self.error_occurred.emit(f"Failed to stage {path!r}: {exc}")
+            self.error_occurred.emit(str(exc))
             return
-        if self._batch_refresh:
+        self.apply_index_result(command)
+
+    def apply_index_result(self, command: ChangeIndexCommand) -> None:
+        if self._repo is None or command.status is None:
+            if command.refresh_error:
+                self.error_occurred.emit(command.refresh_error)
             return
-        self.refresh_status()
-        self._refresh_selected_file_side(path, prefer_staged=True)
-
-    def set_batch_refresh(self, enabled: bool) -> None:
-        """Suppress per-file refreshes inside ``stage_file`` / ``unstage_file``.
-
-        R3.2 (P5): the batch verbs in :class:`MainViewModel` flip
-        this on while iterating, then call :meth:`refresh_status`
-        exactly once at the end.  This keeps a 1000-file batch
-        O(n) pygit2 operations instead of O(n²) (each per-file
-        call used to refresh the full status independently).
-        """
-        self._batch_refresh = bool(enabled)
+        raw = command.status
+        self.apply_status_data(
+            self._repo.get_status_from_raw(raw), self._compute_staged_files_from_raw(raw), raw,
+        )
+        if len(command.paths) == 1:
+            self._refresh_selected_file_side(command.paths[0], prefer_staged=command.stage)
+        else:
+            self.recompute_selected_diff()
 
     def recompute_selected_diff(self) -> None:
         """Refresh the selected file's diff and keep the side coherent.
@@ -724,36 +715,6 @@ class CommitPanelViewModel(QObject):
         """
         return {p for p, flag in self._raw_status.items() if flag & UNSTAGED_FLAGS}
 
-    def unstage_file(self, path: str) -> None:
-        """Reset the index entry for ``path`` back to ``HEAD``.
-
-        Wraps :func:`src.core.operations.unstage_changes` (which uses
-        ``git reset HEAD -- <path>`` under the hood) so the index entry
-        matches the HEAD tree for tracked files. For files that are in
-        the index but not in HEAD (e.g. freshly-added untracked),
-        they're dropped from the index instead.
-
-        Errors are surfaced through :attr:`error_occurred`.
-
-        R3.2 (P5): when ``_batch_refresh`` is enabled, the per-file
-        trailing refresh is skipped — see :meth:`stage_file` and
-        :meth:`set_batch_refresh` for the rationale.
-        """
-        if self._repo is None or not self._repo.is_open:
-            return
-        if self._index_blocked(batch=self._batch_refresh):
-            return
-        from src.core.operations import unstage_changes
-
-        try:
-            unstage_changes(self._repo, path)
-        except GitError as exc:
-            self.error_occurred.emit(f"Failed to unstage {path!r}: {exc}")
-            return
-        if self._batch_refresh:
-            return
-        self.refresh_status()
-        self._refresh_selected_file_side(path, prefer_staged=False)
 
     def select_file(self, path: str | None, staged: bool = False) -> bool:
         """Set the file whose diff is shown in the preview pane.

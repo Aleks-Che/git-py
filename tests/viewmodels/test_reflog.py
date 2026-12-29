@@ -2,12 +2,14 @@
 from pathlib import Path
 from threading import Event
 
+import pygit2
 import pytest
 from src.core.exceptions import GitError
 from src.core.repository import RepositoryManager
 from src.core.sha256_repository import _git
 from src.utils.config import normalize_config, save_config
 from src.viewmodels import reflog_viewmodel
+from src.viewmodels.graph_viewmodel import GraphViewModel
 from src.viewmodels.main_viewmodel import MainViewModel
 
 
@@ -22,6 +24,62 @@ def _main(repo, config, *, background=False):
 def _git_at(repo, *args):
     return _git(repo.path, ["-c", "user.name=Tester", "-c", "user.email=t@example.org",
                             *args]).decode().strip()
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("limit", [2, 500])
+def test_reflog_tip_does_not_hide_last_commit(qtbot, committed_repo, background, limit):
+    repo = committed_repo.repo
+    head = repo.head.peel()
+    root = committed_repo.get_all_history()[-1].sha
+    tip = head.id
+    for i in range(2, limit + 1):
+        tip = repo.create_commit(
+            "HEAD", head.author, head.committer, f"extra {i}", head.tree_id, [tip],
+        )
+    _git_at(committed_repo, "reset", "--soft", "HEAD~1")
+    assert committed_repo.count_all_history() == limit
+    assert committed_repo.count_all_history(extra_tips=[str(tip), str(tip)]) == limit + 1
+    graph = GraphViewModel(committed_repo, history_limit=limit, async_enabled=background)
+    snapshots = []
+    graph.graph_updated.connect(lambda rows: snapshots.append({r["sha"] for r in rows}))
+    with qtbot.waitSignal(graph.commit_revealed, timeout=10000):
+        graph.reveal_commit(str(tip), include_head=True)
+    assert graph.truncated_count == 1
+    assert str(tip) in snapshots[-1] and root not in snapshots[-1]
+    graph.refresh_graph()
+    assert graph.truncated_count == 1
+    assert str(tip) in snapshots[-1] and root not in snapshots[-1]
+    with qtbot.waitSignal(graph.graph_updated, timeout=10000):
+        graph.load_more_commits()
+    assert graph.truncated_count == 0
+    assert {root, str(tip)} <= snapshots[-1]
+
+
+def test_refresh_drops_pruned_navigation_tip_from_both_walks(committed_repo):
+    rows, error = GraphViewModel._compute_graph(
+        committed_repo, history_limit=1, navigation_tip="f" * 40,
+    )
+    assert error is None
+    assert rows[0]["truncated_count"] == 1
+    assert rows[0]["sha"] == committed_repo.head_info()[0]
+
+
+def test_newer_commits_do_not_evict_the_reflog_tip_from_the_next_page(qapp, committed_repo):
+    repo = committed_repo.repo
+    tip = repo.head.peel()
+    _git_at(committed_repo, "reset", "--soft", "HEAD~1")
+    graph = GraphViewModel(committed_repo, history_limit=2)
+    pages = []
+    graph.graph_updated.connect(lambda rows: pages.append({r["sha"] for r in rows}))
+    graph.reveal_commit(str(tip.id), include_head=True)
+    newer = pygit2.Signature("test", "t@example.org", tip.commit_time + 10, 0)
+    for msg in ("newer", "newest"):
+        repo.create_commit("HEAD", newer, newer, msg, tip.tree_id, [repo.head.target])
+    graph.refresh_graph()
+    assert str(tip.id) not in pages[-1] and graph.truncated_count == 2
+    graph.load_more_commits()
+    assert str(tip.id) in pages[-1] and graph.truncated_count == 0
 
 
 def test_paging_does_not_splice_logs_or_reuse_an_old_confirmation(qapp, committed_repo, tmp_path):

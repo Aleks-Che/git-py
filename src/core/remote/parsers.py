@@ -107,10 +107,12 @@ def parse_branches(data: bytes) -> list[BranchInfo]:
             ahead, behind = (_number(counts.get(k, "0")) for k in ("ahead", "behind"))
         # A custom fetch refspec may map an upstream to refs/mirrors/... .
         # Keep that full name even though we didn't enumerate those refs.
+        upstream_ref = upstream or None
         if upstream.startswith(("refs/heads/", "refs/remotes/")):
             upstream = _branch_name(upstream)
         branches.append(BranchInfo(
             name, head == "*", False, upstream or None, sha, tip, ahead, behind,
+            upstream_ref=upstream_ref,
         ))
     return branches
 

@@ -55,6 +55,7 @@ from src.core.exceptions import (
     StashSaveError,
 )
 from src.core.file_diff import MAX_PATCH_CONTEXT, extract_file_patch
+from src.core.merge_context import MergeContext
 from src.core.models import BranchAttribution, CommitInfo, RemoteInfo
 from src.core.pull_strategy import (
     PullPreview,
@@ -73,16 +74,8 @@ if TYPE_CHECKING:
 DEFAULT_PUSH_TIMEOUT_SECONDS = 30 * 60
 
 
-# Status flags that block a ``GIT_CHECKOUT_SAFE`` operation.  These
-# reflect the *conflicting* subset of libgit2's status flags — changes
-# that real ``git checkout`` would refuse to overwrite.  In particular
-# ``GIT_STATUS_WT_NEW`` (untracked files in the worktree) and
-# ``GIT_STATUS_IGNORED`` (gitignored files) are **not** in this mask:
-# untracked files do NOT block ``git checkout`` (the user can safely
-# ``git checkout`` between branches while leaving brand-new files in
-# place — the file would only block a later ``git clean`` /
-# ``git status`` would just report it).  Mirrors git's actual semantics
-# rather than the stricter "everything that isn't CURRENT" reading.
+# Tracked changes block SAFE checkout. Untracked and ignored paths need
+# a separate check against the destination tree in ensure_safe_tree_update.
 _CONFLICTING_STATUS_FLAGS = (
     pygit2.GIT_STATUS_INDEX_NEW
     | pygit2.GIT_STATUS_INDEX_MODIFIED
@@ -273,161 +266,51 @@ def delete_branch(
     return tip.sha
 
 
+def _checkout(
+    repo: RepositoryManager | pygit2.Repository, name: str, strategy: int, *, detached: bool,
+) -> dict | None:
+    from src.core.checkout import checkout
+
+    # Preserve the public API's tracked-file list. The command layer calls
+    # checkout directly so it can also retain the guarded history endpoints.
+    if not strategy & pygit2.GIT_CHECKOUT_FORCE:
+        if isinstance(repo, RepositoryManager) and repo.cli:
+            dirty = [
+                p for p, flags in repo.get_raw_status().items() if flags & _CONFLICTING_STATUS_FLAGS
+            ]
+        else:
+            with unwrap(repo) as storage:
+                try:
+                    storage.index.read(force=True)
+                    dirty = _dirty_paths(storage)
+                except (pygit2.GitError, OSError, ValueError) as exc:
+                    raise GitError(f"Cannot read checkout status: {exc}") from exc
+        if dirty:
+            return {"dirty_files": dirty}
+    checkout(repo, name, detached=detached, strategy=strategy)
+    return None
+
+
 def checkout_branch(
     repo: RepositoryManager | pygit2.Repository,
     name: str,
     strategy: int = pygit2.GIT_CHECKOUT_SAFE,
 ) -> dict | None:
-    """Switch ``HEAD`` to local branch ``name``.
-
-    ``strategy`` defaults to ``GIT_CHECKOUT_SAFE`` which refuses to
-    overwrite local changes; pass ``GIT_CHECKOUT_FORCE`` to override.
-
-    Returns ``None`` on success. When ``GIT_CHECKOUT_SAFE`` is used and
-    the working tree has uncommitted changes, returns a dict
-    ``{"dirty_files": [str, ...]}`` so the caller can surface the exact
-    file list to the user.
-
-    Implementation:
-    1. Pre-check: if SAFE and dirty, return dirty list without touching
-       any files.
-    2. ``set_head`` — atomically move HEAD to the target branch.
-    3. ``checkout_head`` — update the working tree to match HEAD.
-    4. Post-verify: if the working tree is still dirty after step 3,
-       HEAD is rolled back. This catches the Windows edge case where
-       ``checkout_head(FORCE)`` silently skips locked files.
-    """
-    if isinstance(repo, RepositoryManager) and repo.cli:
-        if strategy == pygit2.GIT_CHECKOUT_SAFE:
-            dirty = list(repo.get_raw_status())
-            if dirty:
-                return {"dirty_files": dirty}
-        options = ["--discard-changes"] if strategy == pygit2.GIT_CHECKOUT_FORCE else []
-        repo.cli.git("switch", "--no-guess", *options, "--", name)
-        return None
-    with unwrap(repo) as r:
-        refname = f"refs/heads/{name}"
-        try:
-            branch = r.lookup_branch(name)
-        except (KeyError, ValueError) as exc:
-            raise InvalidRefError(f"Unknown branch: {name!r}") from exc
-        if branch is None:
-            raise InvalidRefError(f"Unknown branch: {name!r}")
-
-        if strategy == pygit2.GIT_CHECKOUT_SAFE:
-            dirty = _dirty_paths(r)
-            if dirty:
-                return {"dirty_files": dirty}
-            strategy = pygit2.GIT_CHECKOUT_FORCE
-
-        # Snapshot HEAD before any movement so we can roll back both
-        # the symbolic/detached state AND the worktree on failure.
-        was_unborn, previous_symbolic, previous_oid = _capture_head_state(r)
-
-        try:
-            r.set_head(refname)
-        except pygit2.GitError as exc:
-            raise GitError(f"Cannot switch HEAD to {name!r}: {exc}") from exc
-
-        try:
-            r.checkout_head(strategy=strategy)
-        except pygit2.GitError as exc:
-            _rollback_head_state(r, was_unborn, previous_symbolic, previous_oid)
-            raise DirtyWorkTreeError(
-                f"Cannot update working tree for {name!r}: {exc}",
-            ) from exc
-
-        remaining = _dirty_paths(r)
-        if remaining:
-            _rollback_head_state(r, was_unborn, previous_symbolic, previous_oid)
-            n = len(remaining)
-            preview = ", ".join(remaining[:10])
-            suffix = f" and {n - 10} more" if n > 10 else ""
-            raise DirtyWorkTreeError(
-                f"Checkout to {name!r} did not fully update the working tree "
-                f"({n} file(s) still differ): {preview}{suffix}",
-            )
-    return None
+    """Check out a local branch or return the tracked files blocking SAFE checkout."""
+    return _checkout(repo, name, strategy, detached=False)
 
 
 def _rollback_head(
     repo: pygit2.Repository,
     previous_head: str | None,
 ) -> None:
-    """Restore HEAD to *previous_head* after a failed checkout.
-
-    *previous_head* is the symbolic refname captured *before* the
-    checkout was attempted (``r.head.name``); ``None`` means HEAD was
-    unborn and there is nothing to roll back to.  The caller is
-    responsible for also restoring the worktree (see
-    :func:`_rollback_head_state`).
-    """
+    """Restore the symbolic HEAD after a failed merge."""
     if previous_head is None:
         return
     try:
         repo.set_head(previous_head)
     except pygit2.GitError:
         pass
-
-
-def _capture_head_state(repo: pygit2.Repository) -> tuple[bool, str | None, str | None]:
-    """Snapshot the parts of HEAD we need to roll a checkout back.
-
-    Returns ``(was_unborn, symbolic_name, oid_hex)``:
-
-    - ``was_unborn``: ``True`` when HEAD points to no commit yet.
-    - ``symbolic_name``: ``r.head.name`` (e.g. ``"refs/heads/main"``) when
-      HEAD is symbolic; ``None`` when detached or unborn.
-    - ``oid_hex``: ``str(r.head.target)`` when HEAD points at a commit;
-      ``None`` when unborn.
-    """
-    if repo.head_is_unborn:
-        return True, None, None
-    symbolic = None if repo.head_is_detached else repo.head.name
-    oid_hex = str(repo.head.target)
-    return False, symbolic, oid_hex
-
-
-def _rollback_head_state(
-    repo: pygit2.Repository,
-    was_unborn: bool,
-    symbolic: str | None,
-    oid_hex: str | None,
-) -> None:
-    """Best-effort restore of HEAD **and** the worktree.
-
-    Used as the rollback for any checkout path that may have moved
-    HEAD (branch checkout, detached checkout).  Performs three
-    independent, exception-swallowing steps so a partial failure does
-    not leave the caller worse off:
-
-    1. Restore the symbolic HEAD reference (or set HEAD directly to the
-       captured OID when HEAD was detached before the move).
-    2. Re-read the index (``force=True``) so any stale in-memory state
-       is dropped.
-    3. ``checkout_head(FORCE)`` so the worktree matches the restored
-       HEAD — this is the part the original code was missing and is the
-       reason R1.2 calls for a worktree-level rollback.
-    """
-    if was_unborn:
-        return  # nothing to restore to
-    try:
-        if symbolic is not None:
-            repo.set_head(symbolic)
-        elif oid_hex is not None:
-            # HEAD was detached (or about to become so); restore by OID
-            # rather than by refname — ``set_head`` expects a refname.
-            repo.set_head(repo[oid_hex].id)
-    except (KeyError, pygit2.GitError):
-        pass
-    try:
-        repo.index.read(force=True)
-    except (KeyError, pygit2.GitError, OSError):
-        pass
-    try:
-        repo.checkout_head(strategy=pygit2.GIT_CHECKOUT_FORCE)
-    except (KeyError, pygit2.GitError, OSError):
-        pass  # best-effort — at worst the worktree lags HEAD
 
 
 def _dirty_paths(repo: pygit2.Repository) -> list[str]:
@@ -453,69 +336,8 @@ def checkout_commit(
     sha: str,
     strategy: int = pygit2.GIT_CHECKOUT_SAFE,
 ) -> dict | None:
-    """Switch ``HEAD`` to a specific commit (detached HEAD mode).
-
-    Resolves ``sha`` to a commit and switches ``HEAD`` to it directly,
-    leaving the repository in detached-HEAD state. ``strategy`` defaults
-    to ``GIT_CHECKOUT_SAFE`` which refuses to overwrite local changes;
-    pass ``GIT_CHECKOUT_FORCE`` to override.
-
-    Returns ``None`` on success. When ``GIT_CHECKOUT_SAFE`` is used and
-    the working tree has uncommitted changes, returns a dict
-    ``{"dirty_files": [str, ...]}`` so the caller can surface the exact
-    file list to the user.
-    """
-    if isinstance(repo, RepositoryManager) and repo.cli:
-        if strategy == pygit2.GIT_CHECKOUT_SAFE:
-            dirty = list(repo.get_raw_status())
-            if dirty:
-                return {"dirty_files": dirty}
-        options = ["--discard-changes"] if strategy == pygit2.GIT_CHECKOUT_FORCE else []
-        repo.cli.git("switch", "--detach", *options, "--", repo.cli.resolve(sha))
-        return None
-    with unwrap(repo) as r:
-        try:
-            commit = r.revparse_single(sha).peel(pygit2.Commit)
-        except (KeyError, pygit2.GitError, ValueError) as exc:
-            raise InvalidRefError(f"Unknown revision: {sha!r}") from exc
-
-        if strategy == pygit2.GIT_CHECKOUT_SAFE:
-            dirty = _dirty_paths(r)
-            if dirty:
-                return {"dirty_files": dirty}
-            strategy = pygit2.GIT_CHECKOUT_FORCE
-
-        # Snapshot HEAD before any movement.  ``_capture_head_state``
-        # records *both* the symbolic refname and the underlying OID so
-        # the rollback can restore a detached HEAD too (the previous
-        # code only restored by refname, which silently did nothing
-        # when HEAD was detached or unborn — see R1.2 finding C2).
-        was_unborn, previous_symbolic, previous_oid = _capture_head_state(r)
-
-        try:
-            r.create_reference_direct('HEAD', commit.id, force=True)
-        except pygit2.GitError as exc:
-            raise GitError(f"Cannot switch HEAD to {sha[:7]!r}: {exc}") from exc
-
-        try:
-            r.checkout_head(strategy=strategy)
-        except pygit2.GitError as exc:
-            _rollback_head_state(r, was_unborn, previous_symbolic, previous_oid)
-            raise DirtyWorkTreeError(
-                f"Cannot update working tree for {sha[:7]!r}: {exc}",
-            ) from exc
-
-        remaining = _dirty_paths(r)
-        if remaining:
-            _rollback_head_state(r, was_unborn, previous_symbolic, previous_oid)
-            n = len(remaining)
-            preview = ", ".join(remaining[:10])
-            suffix = f" and {n - 10} more" if n > 10 else ""
-            raise DirtyWorkTreeError(
-                f"Checkout to {sha[:7]!r} did not fully update the working tree "
-                f"({n} file(s) still differ): {preview}{suffix}",
-            )
-    return None
+    """Detach HEAD at a commit or return the tracked files blocking SAFE checkout."""
+    return _checkout(repo, sha, strategy, detached=True)
 
 
 def checkout_fetched_branch(
@@ -858,7 +680,7 @@ def _untracked_tree_collision(
     ``untracked_files='all'``. Existing directories may contain unrelated files;
     inspect only destination paths and their ancestors, without following links.
     """
-    normalized = os.path.normcase(path).replace("\\", "/").rstrip("/")
+    normalized = os.path.normcase(path).replace(os.sep, "/").rstrip("/")
     ancestors = {normalized[:i] for i, char in enumerate(normalized) if char == "/"}
     if normalized in destinations or ancestors & destinations:
         return path
@@ -888,40 +710,53 @@ def _untracked_tree_collision(
 def _ensure_safe_tree_update(
     repo: RepositoryManager | pygit2.Repository, target: str, action: str,
 ) -> None:
-    with unwrap(repo) as r:
-        r.index.read(force=True)
-        dirty = _dirty_paths(r)
-        tree = r.revparse_single(target).peel(pygit2.Commit).tree
-        destinations: set[str] = set()
+    storage = repo.storage if isinstance(repo, RepositoryManager) else repo
+    if isinstance(repo, RepositoryManager) and repo.cli:
+        status = repo.get_raw_status()
+        # With no --exclude-standard, --others includes ignored files too.
+        others = repo.cli.git("ls-files", "--others", "-z")
+        local = [os.fsdecode(p) for p in others.split(b"\0") if p]
+        files = repo.cli.git("ls-tree", "-r", "--name-only", "-z", repo.cli.resolve(target))
+        destinations = {
+            os.path.normcase(os.fsdecode(path)).replace(os.sep, "/")
+            for path in files.split(b"\0") if path
+        }
+    else:
+        storage.index.read(force=True)
+        status = storage.status(untracked_files="all", ignored=True)
+        local = [
+            path for path, flags in status.items()
+            if flags & (pygit2.GIT_STATUS_WT_NEW | pygit2.GIT_STATUS_IGNORED)
+        ]
+        tree = storage.revparse_single(target).peel(pygit2.Commit).tree
+        destinations = set()
 
         def collect(node: pygit2.Tree, prefix: str = "") -> None:
             for entry in node:
                 path = prefix + entry.name
                 if entry.type == pygit2.GIT_OBJECT_TREE:
-                    collect(r[entry.id], path + "/")
+                    collect(storage[entry.id], path + "/")
                 else:
-                    destinations.add(os.path.normcase(path).replace("\\", "/"))
+                    destinations.add(os.path.normcase(path).replace(os.sep, "/"))
 
-        collect(tree)
-        directories = {
-            path[:i]
-            for path in destinations
-            for i, char in enumerate(path)
-            if char == "/"
-        }
-        for path, flags in r.status(untracked_files="all", ignored=True).items():
-            if flags & (pygit2.GIT_STATUS_CONFLICTED | pygit2.GIT_STATUS_WT_UNREADABLE):
-                dirty.append(path)
-            if not flags & (pygit2.GIT_STATUS_WT_NEW | pygit2.GIT_STATUS_IGNORED):
-                continue
-            collision = _untracked_tree_collision(r, path, destinations, directories)
-            if collision is not None:
-                dirty.append(collision)
-        if dirty:
-            raise DirtyWorkTreeError(
-                f"Cannot {action}: uncommitted changes or untracked/ignored files "
-                f"would be lost. Commit, stash or move them first: {', '.join(sorted(set(dirty)))}",
-            )
+        if local:
+            collect(tree)
+    blocked = (
+        _CONFLICTING_STATUS_FLAGS | pygit2.GIT_STATUS_CONFLICTED | pygit2.GIT_STATUS_WT_UNREADABLE
+    )
+    dirty = [path for path, flags in status.items() if flags & blocked]
+    directories = {
+        path[:i] for path in destinations for i, char in enumerate(path) if char == "/"
+    }
+    for path in local:
+        collision = _untracked_tree_collision(storage, path, destinations, directories)
+        if collision is not None:
+            dirty.append(collision)
+    if dirty:
+        raise DirtyWorkTreeError(
+            f"Cannot {action}: uncommitted changes or untracked/ignored files "
+            f"would be lost. Commit, stash or move them first: {', '.join(sorted(set(dirty)))}",
+        )
 
 
 def _clear_merge_state(repo: pygit2.Repository) -> None:
@@ -1088,7 +923,9 @@ def _run_git_in_workdir(
         raise GitError(f"Failed to spawn git: {exc}") from exc
 
 
-def abort_merge(repo: RepositoryManager | pygit2.Repository) -> None:
+def abort_merge(
+    repo: RepositoryManager | pygit2.Repository, *, expected: MergeContext | None = None,
+) -> None:
     """Abort the in-progress merge via ``git merge --abort``.
 
     Raises :class:`GitError` if there is no merge in progress or the
@@ -1099,6 +936,8 @@ def abort_merge(repo: RepositoryManager | pygit2.Repository) -> None:
     with unwrap(repo) as r:
         if not is_merge_in_progress(r):
             raise GitError("No merge in progress.")
+        if expected is not None:
+            expected.verify(r)
         completed = _run_git_in_workdir(r, ["merge", "--abort"])
     if completed.returncode != 0:
         raise GitError(
@@ -1146,6 +985,8 @@ def complete_merge(
     source: str,
     target: str | None = None,
     message: str | None = None,
+    *,
+    expected: MergeContext | None = None,
 ) -> str:
     """Finalize a resolved merge by creating the merge commit.
 
@@ -1176,7 +1017,14 @@ def complete_merge(
                 f"If this is a remote branch, fetch it first "
                 f"(Push/Pull toolbar → Fetch, or right-click the remote branch in the left panel).",
             ) from exc
-        conflicts = _collect_conflicts(r)
+        branch = None if r.head_is_detached else r.head.shorthand
+        current = MergeContext(r.path, r.workdir, branch, str(r.head.target), str(source_oid))
+        if (target is not None and target != branch) or (
+            expected is not None and current != expected
+        ):
+            raise GitError("The merge changed. Review the current operation.")
+        current.verify(r)
+        conflicts = conflicting_paths(r)
         if conflicts:
             raise MergeConflictError(
                 f"Cannot complete merge: conflicts remain in {len(conflicts)} file(s).",
@@ -1187,6 +1035,7 @@ def complete_merge(
             tree_oid = r.index.write_tree()
             target_name = target or r.head.shorthand
             merge_msg = message or f"Merge {source} into {target_name}"
+            current.verify(r)
             merge_oid = r.create_commit(
                 "HEAD",
                 _now_signature(),
@@ -1195,12 +1044,7 @@ def complete_merge(
                 tree_oid,
                 [head_oid, source_oid],
             )
-            ref = r.lookup_reference(f"refs/heads/{target_name}")
-            ref.set_target(merge_oid)
-            r.checkout_head(
-                strategy=pygit2.GIT_CHECKOUT_SAFE | pygit2.GIT_CHECKOUT_RECREATE_MISSING,
-            )
-        except pygit2.GitError as exc:
+        except (KeyError, ValueError, pygit2.GitError) as exc:
             raise GitError(f"Failed to create merge commit: {exc}") from exc
         # Clear in-progress state so is_merge_in_progress() returns False
         # and the worktree / status refreshes to "clean".
@@ -2275,49 +2119,10 @@ def unstage_changes(
     repo: RepositoryManager | pygit2.Repository,
     path: str,
 ) -> None:
-    """Reset the index entry for ``path`` to match ``HEAD`` (``git reset HEAD -- <path>``).
+    """Reset just one literal path in the current on-disk index."""
+    from src.core.index_batch import change_index
 
-    libgit2's :meth:`pygit2.Index.remove` drops a path from the index
-    without restoring the ``HEAD`` entry, so a previously-modified
-    file becomes "intent-to-delete" (``INDEX_DELETED``) — the opposite
-    of what the UI wants. We shell out to ``git reset`` because
-    pygit2 1.x has no high-level per-path "reset to HEAD" primitive.
-
-    For files staged for deletion (``INDEX_DELETED`` — in HEAD but not
-    in index) the function restores the HEAD entry back into the index,
-    moving the file back to the unstaged list.
-
-    On an unborn HEAD (or when the path is not in HEAD at all), the
-    call is a no-op so callers can blindly "unstage" anything.
-    """
-    if isinstance(repo, RepositoryManager) and repo.cli:
-        repo.cli.git("reset", "--", path)
-        return
-    with unwrap(repo) as r:
-        if path in r.index:
-            if r.head_is_unborn:
-                # No HEAD to reset to; just drop the staged entry.
-                r.index.remove(path)
-                r.index.write()
-                return
-        else:
-            # Path is not in the index — could be INDEX_DELETED
-            # (staged for deletion, in HEAD but not in index).
-            if r.head_is_unborn:
-                return  # No HEAD to restore from.
-            try:
-                r.revparse_single(f"HEAD:{path}")
-            except (KeyError, pygit2.GitError, ValueError):
-                return  # Not in HEAD either — nothing to unstage.
-        workdir = r.workdir
-    if workdir is None:
-        raise GitError("Cannot unstage in a bare repository.")
-    completed = _run_git_in_workdir(r, ["reset", "HEAD", "--", path], timeout=30.0)
-    if completed.returncode != 0:
-        raise GitError(
-            f"Failed to unstage {path!r}: "
-            f"{completed.stderr.strip() or completed.stdout.strip()}",
-        )
+    change_index(repo, [path], stage=False)
 
 
 def reset(
@@ -2605,154 +2410,6 @@ def find_stash_index_by_oid(
         except (pygit2.GitError, KeyError) as exc:
             raise GitError(f"Stash lookup failed: {exc}") from exc
     return None
-
-
-def snapshot_stash_apply_state(
-    repo: RepositoryManager | pygit2.Repository,
-    index: int,
-) -> tuple[dict[str, bytes], set[str], dict[str, str]]:
-    """Capture worktree and index paths that applying a stash may change.
-
-    The returned tuple contains existing worktree file contents, paths that
-    are currently absent, and serialised index entries. Limiting the
-    snapshot to paths represented by the stash is important: undoing an
-    apply must not overwrite unrelated dirty files that existed beforehand.
-    An empty index-entry string records that a path was absent from the
-    pre-apply index.
-    """
-    with unwrap(repo) as r:
-        workdir = r.workdir
-        if workdir is None:
-            raise GitError("Cannot apply a stash in a bare repository.")
-        try:
-            oid = stash_oid_at(r, index)
-            if oid is None:
-                raise GitError(f"Stash apply failed: stash index {index} was not found.")
-            stash_commit = r[pygit2.Oid(hex=oid)].peel(pygit2.Commit)
-            if not stash_commit.parents:
-                raise GitError(f"Stash apply failed: {oid} is not a valid stash commit.")
-
-            paths: set[str] = set()
-            for patch in r.diff(stash_commit.parents[0].tree, stash_commit.tree):
-                old_path = patch.delta.old_file.path
-                new_path = patch.delta.new_file.path
-                if old_path:
-                    paths.add(old_path)
-                if new_path:
-                    paths.add(new_path)
-
-            # The stash's second parent is the pre-stash index. Include
-            # those paths as well: staged-only changes can be identical in
-            # the base-to-worktree diff and would otherwise be missed.
-            if len(stash_commit.parents) >= 2:
-                for patch in r.diff(
-                    stash_commit.parents[0].tree,
-                    stash_commit.parents[1].tree,
-                ):
-                    old_path = patch.delta.old_file.path
-                    new_path = patch.delta.new_file.path
-                    if old_path:
-                        paths.add(old_path)
-                    if new_path:
-                        paths.add(new_path)
-
-            # A stash made with include_untracked=True stores untracked files
-            # in the third parent rather than in the stash commit's own tree.
-            if len(stash_commit.parents) >= 3:
-                _collect_tree_paths(r, stash_commit.parents[2].tree, paths)
-
-            root = Path(workdir)
-            path_contents: dict[str, bytes] = {}
-            missing_paths: set[str] = set()
-            index_entries: dict[str, str] = {}
-            r.index.read(force=True)
-            for path in paths:
-                full_path = root / path
-                if full_path.exists() or full_path.is_symlink():
-                    path_contents[path] = full_path.read_bytes()
-                else:
-                    missing_paths.add(path)
-                try:
-                    entry = r.index[path]
-                except KeyError:
-                    index_entries[path] = ""
-                else:
-                    index_entries[path] = f"{entry.id}:{int(entry.mode)}"
-        except GitError:
-            raise
-        except (pygit2.GitError, KeyError, ValueError, OSError) as exc:
-            raise GitError(f"Failed to snapshot stash apply state: {exc}") from exc
-    return path_contents, missing_paths, index_entries
-
-
-def _collect_tree_paths(
-    repo: pygit2.Repository,
-    tree: pygit2.Tree,
-    paths: set[str],
-    prefix: str = "",
-) -> None:
-    """Add every non-tree path below ``tree`` to ``paths``."""
-    for entry in tree:
-        path = f"{prefix}/{entry.name}" if prefix else entry.name
-        obj = repo[entry.id]
-        if isinstance(obj, pygit2.Tree):
-            _collect_tree_paths(repo, obj, paths, path)
-        else:
-            paths.add(path)
-
-
-def restore_stash_apply_state(
-    repo: RepositoryManager | pygit2.Repository,
-    path_contents: dict[str, bytes],
-    missing_paths: set[str],
-    index_entries: dict[str, str],
-) -> None:
-    """Restore a snapshot returned by :func:`snapshot_stash_apply_state`."""
-    with unwrap(repo) as r:
-        workdir = r.workdir
-        if workdir is None:
-            raise GitError("Cannot restore stash state in a bare repository.")
-        root = Path(workdir)
-        try:
-            for path, content in path_contents.items():
-                full_path = root / path
-                if full_path.is_dir() and not full_path.is_symlink():
-                    raise GitError(
-                        f"Cannot restore {path!r}: a directory now exists at that path."
-                    )
-                if full_path.is_symlink():
-                    full_path.unlink()
-                full_path.parent.mkdir(parents=True, exist_ok=True)
-                full_path.write_bytes(content)
-
-            for path in missing_paths:
-                full_path = root / path
-                if full_path.is_dir() and not full_path.is_symlink():
-                    raise GitError(
-                        f"Cannot remove applied path {path!r}: it is now a directory."
-                    )
-                if full_path.exists() or full_path.is_symlink():
-                    full_path.unlink()
-
-            r.index.read(force=True)
-            for path, serialised_entry in index_entries.items():
-                if not serialised_entry:
-                    if path in r.index:
-                        r.index.remove(path)
-                    continue
-                oid, mode = serialised_entry.rsplit(":", 1)
-                r.index.add(
-                    pygit2.IndexEntry(
-                        path,
-                        pygit2.Oid(hex=oid),
-                        pygit2.enums.FileMode(int(mode)),
-                    )
-                )
-            r.index.write()
-        except GitError:
-            raise
-        except (pygit2.GitError, KeyError, ValueError, OSError) as exc:
-            raise GitError(f"Failed to restore pre-stash worktree state: {exc}") from exc
 
 
 def restore_stash(
@@ -3369,24 +3026,19 @@ def delete_file_from_disk(
     repo: RepositoryManager | pygit2.Repository,
     path: str,
 ) -> None:
-    """Delete a file from disk. Does not stage the deletion.
+    """Compatibility entry point for one regular file. Never remove a directory."""
+    from src.core.file_deletion import delete_files, review_deletion
 
-    Raises :class:`GitError` on I/O errors or if the file does not exist.
-    """
-    with unwrap(repo) as r:
-        workdir = r.workdir
-        if workdir is None:
-            raise GitError("Cannot delete a file in a bare repository.")
-    full_path = Path(workdir) / path
-    if not full_path.exists():
-        raise GitError(f"File not found: {path!r}")
+    if isinstance(repo, RepositoryManager):
+        delete_files(repo, review_deletion(repo, [path]))
+        return
+    if not repo.workdir:
+        raise GitError("Cannot delete a file in a bare repository.")
+    manager = RepositoryManager(repo.workdir)
     try:
-        if full_path.is_dir():
-            shutil.rmtree(full_path)
-        else:
-            full_path.unlink()
-    except OSError as exc:
-        raise GitError(f"Failed to delete {path!r}: {exc}") from exc
+        delete_files(manager, review_deletion(manager, [path]))
+    finally:
+        manager.close()
 
 
 def apply_file_from_stash(
@@ -3394,44 +3046,10 @@ def apply_file_from_stash(
     stash_sha: str,
     path: str,
 ) -> None:
-    """Apply a single file from a stash commit to the working tree and index.
+    """Apply one stash path through the same transaction used by batch selections."""
+    from src.core.stash_changes import apply_stash_files
 
-    Reads the blob for ``path`` from the stash commit's tree, writes it
-    to disk, and stages it. Raises :class:`GitError` on failure.
-    """
-    with unwrap(repo) as r:
-        if r.is_bare:
-            raise GitError("Cannot apply stash file in a bare repository.")
-        workdir = r.workdir
-        if workdir is None:
-            raise GitError("Cannot apply stash file: no working directory.")
-        try:
-            oid = pygit2.Oid(hex=stash_sha)
-            commit = r.get(oid)
-            if commit is None:
-                raise GitError(f"Unknown stash commit: {stash_sha[:8]!r}")
-        except (KeyError, pygit2.GitError, ValueError) as exc:
-            raise GitError(f"Unknown stash commit: {stash_sha[:8]!r}") from exc
-        tree = commit.tree
-        try:
-            entry = tree[path]
-        except KeyError as exc:
-            raise GitError(f"Path {path!r} not found in stash {stash_sha[:8]!r}") from exc
-        blob = r.get(entry.id)
-        if blob is None:
-            raise GitError(f"Cannot read blob for {path!r} in stash")
-    full_path = Path(workdir) / path
-    try:
-        full_path.parent.mkdir(parents=True, exist_ok=True)
-        full_path.write_bytes(blob.data)
-    except OSError as exc:
-        raise GitError(f"Failed to write {path!r}: {exc}") from exc
-    with unwrap(repo) as r:
-        try:
-            r.index.add(path)
-            r.index.write()
-        except (pygit2.GitError, KeyError) as exc:
-            raise GitError(f"Failed to stage {path!r} after apply: {exc}") from exc
+    apply_stash_files(repo, stash_sha, (path,))
 
 
 __all__ = [

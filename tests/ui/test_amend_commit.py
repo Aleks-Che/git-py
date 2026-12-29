@@ -56,6 +56,7 @@ def test_staged_partial_amend_dialog_preserves_author_worktree_and_draft(
     # Stage after entering amend, then make an extra unstaged edit.
     path.write_bytes(b"selected\n")
     vm.stage_file(path.name)
+    qtbot.waitUntil(lambda: not vm.is_busy())
     path.write_bytes(b"selected\nnot in this commit\n")
     panel._summary.setText("Reviewed title")
     panel._description.setPlainText("Body")

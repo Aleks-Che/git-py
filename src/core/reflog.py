@@ -216,9 +216,12 @@ def _available(manager: RepositoryManager, entries: list[ReflogEntry]) -> set[st
                 if line == f"{oid} commit".encode("ascii")}
     available = set()
     odb = manager.repo.odb
+    # The pygit2 series available on Python 3.10 has no Odb.read_header.
+    # Stay on the local ODB and discard the payload immediately on that API.
+    read_object = getattr(odb, "read_header", None) or odb.read
     for oid in ids:
         try:
-            kind, _ = odb.read_header(pygit2.Oid(hex=oid))
+            kind = read_object(pygit2.Oid(hex=oid))[0]
         except KeyError:
             continue
         if kind == pygit2.GIT_OBJECT_COMMIT:

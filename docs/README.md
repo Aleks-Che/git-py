@@ -1,9 +1,13 @@
 # Документация git-py
 
-Для установки и первого запуска откройте [README на русском](../README.ru.md)
-или [на английском](../README.md). Для работы с кодом начните со
-[справочника разработчика](PROJECT_GUIDE.md). Правила для агентов действуют
-на весь репозиторий и находятся в [AGENTS.md](../AGENTS.md).
+| Задача | С чего начать |
+|---|---|
+| Установить и запустить клиент | [Установка](../README.ru.md#установка) · [Первые шаги](../README.ru.md#первые-шаги) · [English README](../README.md) |
+| Проверить, доступна ли операция | [Локальная и SSH-вкладки](specs/remote-repositories.md#что-доступно-в-каждой-вкладке) · [Репозитории SHA-256](../README.ru.md#репозитории-sha-256) |
+| Изменить функцию | [Справочник разработчика](PROJECT_GUIDE.md) · [Карта кода](architecture/source-map.md) · [Спецификации и сценарии](#поведение-приложения) |
+| Проверить изменение | [Запуск тестов](testing/TEST_PLAN.md#запуск) · [Матрица CI](testing/TEST_PLAN.md#что-запускается-в-ci) · [Замеры](testing/performance.md) |
+| Найти решение или этап | [Архитектура и ADR](#устройство-приложения) · [Планы и история](#планы-и-история) |
+| Обновить документы | [Порядок работы](#как-обновлять-документацию) · [Шаблон спецификации](specs/TEMPLATE.md) · [Инструкции для агентов](../AGENTS.md) |
 
 ## Устройство приложения
 
@@ -15,28 +19,32 @@
   мониторинг, потоки и освобождение файлов.
 - [ADR-0001](architecture/decisions/0001-reset-to-remote.md) объясняет границы
   отмены при сбросе локальной ветки к удалённой.
+- [ADR-0002](architecture/decisions/0002-session-commands.md) описывает проверку
+  состояния перед записью и регистрацию результата в истории сессии.
 
 ## Поведение приложения
 
 | Тема | Действующая спецификация | Как проверить |
 |---|---|---|
-| Окно и вкладки | [Меню и сессии](specs/interface.md) | [Окно и клавиши](testing/scenarios/settings.md) |
+| Окно и вкладки | [Меню и сессии](specs/interface.md) | [Окно и клавиши](testing/scenarios/settings.md#главное-меню-и-горячие-клавиши) |
+| Фоновые задачи | [Доступность команд](specs/interface.md#фоновые-чтения-и-доступность-команд) | [Очередь и закрытие вкладки](testing/TEST_PLAN.md#фоновые-операции-и-закрытие-сессии) |
 | Настройки | [Ключи, темы и диагностика](specs/configuration.md) | [Темы и перенос настроек](testing/scenarios/settings.md#темы-сочетания-клавиш-и-перенос-настроек-f14) |
 | Граф | [Связи, цвета, WIP и stash](specs/graph.md) | [Сценарии графа](testing/scenarios/graph.md) |
 | История | [Поиск, сравнение, Revert, Reflog и rebase](specs/history.md) | [История и восстановление](testing/scenarios/history.md) |
-| Ветки | [Ветки, теги и синхронизация](specs/branches.md) | [Ветки](testing/scenarios/branches.md), [теги](testing/scenarios/history.md) |
+| Ветки | [Ветки, теги и синхронизация](specs/branches.md) | [Ветки](testing/scenarios/branches.md), [теги](testing/scenarios/history.md#создание-тегов-из-контекстного-меню-графа) |
 | Файлы | [Изменения, diff, редактирование и staging](specs/changes.md) | [Сценарии файлов](testing/scenarios/changes.md) |
-| Коммиты | [Коммит, Amend, хуки и stash](specs/commits.md) | [Коммиты](testing/scenarios/changes.md), [stash](testing/scenarios/branches.md) |
+| Коммиты | [Коммит, Amend, хуки и stash](specs/commits.md) | [Коммит и отмена](testing/scenarios/changes.md#undo-и-redo-обычного-коммита), [Amend](testing/scenarios/changes.md#исправление-последнего-коммита-f07), [хуки](testing/scenarios/changes.md#хуки-git-при-commit-и-amend-f15), [stash](testing/scenarios/branches.md#восстановление-файлов-и-записей-stash) |
 | ИИ | [Создание сообщения коммита](specs/ai-commit-messages.md) | [Генерация](testing/scenarios/changes.md#ии-сообщения-коммитов) |
 | Конфликты | [Встроенный редактор и ИИ](specs/conflicts.md) | [Конфликты и продолжение](testing/scenarios/conflicts.md) |
-| Отмена | [Гарантии Undo и Redo](specs/undo-redo.md) | [План тестирования](testing/TEST_PLAN.md) |
+| Отмена | [Гарантии Undo и Redo](specs/undo-redo.md) | [История и защита внешних правок](testing/TEST_PLAN.md#undo-и-redo) |
 | Рабочие папки | [Управление worktree](specs/worktrees.md) | [Связанные папки](testing/scenarios/worktrees.md) |
 | Сервер | [Доступные операции по SSH](specs/remote-repositories.md) | [Проверки R0–R9](testing/scenarios/remote-repositories.md) |
-| Инструменты Git | [Подмодули, bisect и патчи](specs/git-tools.md) | [Подмодули](testing/scenarios/branches.md#подмодули-git-f13), [bisect и патчи](testing/scenarios/history.md) |
+| Инструменты Git | [Подмодули, bisect и патчи](specs/git-tools.md) | [Подмодули](testing/scenarios/branches.md#подмодули-git-f13), [bisect](testing/scenarios/history.md#пошаговый-bisect-f12), [патчи](testing/scenarios/history.md#патчи-и-серии-f11) |
 
-Команды запуска и общие проверки приведены в [плане тестирования](testing/TEST_PLAN.md).
-Отдельно описаны [замеры производительности](testing/performance.md)
-и [регрессии по итогам аудита](testing/scenarios/regressions.md).
+Если изменение затрагивает несколько панелей, проверьте
+[сквозные сценарии](testing/scenarios/regressions.md). Для сравнения
+скорости и памяти используйте [контрольные замеры](testing/performance.md#контрольные-замеры-ревью)
+и [проверку открытия SSH-вкладки](testing/performance.md#граф-и-ssh-вкладка).
 
 ## Планы и история
 
@@ -45,6 +53,7 @@
 | Какие этапы завершены и что в работе? | [План реализации](planning/IMPLEMENTATION_PLAN.md) |
 | Что планируется дальше? | [Дорожная карта](planning/ROADMAP.md) |
 | Какие идеи ещё предстоит оценить? | [Резерв задач](planning/BACKLOG.md) |
+| Чем завершилось ревью `ccf7597`? | [План исправлений](archive/plans/REVIEW_FIX_PLAN.md) · [Результаты и CI](archive/audits/REVIEW_FIX_RESULTS.md) · [Открытые вопросы](planning/BACKLOG.md#технические-вопросы) |
 | Как выглядели прежние решения и результаты проверок? | [Архив](archive/README.md) |
 
 ## Как обновлять документацию

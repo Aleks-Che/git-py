@@ -46,6 +46,7 @@ def test_graph_menu_creates_tag_at_clicked_target(
     assert action.isEnabled()
 
     action.trigger()
+    qtbot.waitUntil(lambda: not tag_window._main_vm.is_busy(), timeout=5000)
 
     assert repo.lookup_reference("refs/tags/release/v1").target == pygit2.Oid(hex=target)
     assert repo.head.target == head

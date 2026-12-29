@@ -5,10 +5,15 @@ from pathlib import Path
 
 import pygit2
 import pytest
-from PySide6.QtCore import QItemSelectionModel, Qt, QTimer
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+from PySide6.QtCore import QEventLoop, QItemSelectionModel, Qt, QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QVBoxLayout, QWidget
+from src.core.line_stats import PanelLineStats
 from src.ui.main_window import MainWindow
+from src.ui.widgets.commit_controls import ChangeHeaderWidget
+from src.utils.theme import current_theme
 from src.viewmodels.graph_viewmodel import WIP_SHA
+
+from tests.ui import displayed_label_text
 
 
 @pytest.fixture
@@ -512,7 +517,7 @@ def test_close_or_reopen_during_async_discard_preserves_undo(
     if not reopen:
         assert "Wait for the operation" in window.statusBar().currentMessage()
     assert vm.repository_manager() is committed_repo
-    assert window._repo_manager is committed_repo
+    assert window.active_page._branches.repository_path == committed_repo.path
     qtbot.waitUntil(lambda: not vm.is_busy())
     assert (root / "hello.txt").read_text() == "hello, world\n"
     assert vm.command_processor().can_undo
@@ -535,34 +540,86 @@ def test_create_branch_from_unlabelled_commit(qtbot, dirty_window, committed_rep
     assert editor is not None
     editor.setText("review/old")
     qtbot.keyClick(editor, Qt.Key.Key_Return)
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
     assert committed_repo.repo.branches.local["review/old"].target == ancestor
     assert committed_repo.head_info() == head
     assert (root / "hello.txt").read_bytes() == b"working"
     window._main_vm.undo()
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
     assert "review/old" not in committed_repo.repo.branches.local
 
 
-def test_compact_layout_preserves_preferred_widths(qtbot, dirty_window):
+def test_compact_layout_preserves_preferred_widths(qtbot, dirty_window, monkeypatch):
     window, panel, _ = dirty_window
     graph = window._graph_table
     graph.set_divider_positions([185, 516])
-    for stats in (panel._unstaged_line_stats, panel._staged_line_stats):
-        stats.setText("+1234 | -5678")
-        stats.show()
+    # Await the real async delivery. A pending result could otherwise replace
+    # a synthetic label during resize, exposing raw HTML to font measurement.
+    counts = PanelLineStats(unstaged=(1234, 5678), staged=(1234, 5678))
+    monkeypatch.setattr(
+        "src.viewmodels.commit_panel_viewmodel.read_panel_line_stats", lambda *_: counts,
+    )
+    window._main_vm.commit_panel_view_model().refresh_line_stats()
+    labels = (panel._unstaged_line_stats, panel._staged_line_stats)
+
+    def assert_totals():
+        assert [displayed_label_text(label) for label in labels] == ["+1234 −5678"] * 2
+
+    qtbot.waitUntil(assert_totals)
     for width, height in ((960, 650), (1440, 840)):
+        # Resizing the toolbar posts more LayoutRequests for both change headers.
+        # Drain nested requests before Qt clamps the target height to a stale minimum.
+        window.resize(width, window.height())
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 100)
+        assert window.minimumSizeHint().height() <= height
+        assert window.minimumHeight() <= height
         window.resize(width, height)
-        # Let both toolbars and the stacked workspace recompute their size hints.
-        QApplication.processEvents()
-        qtbot.waitUntil(lambda h=height: window.height() == h)
+        QApplication.processEvents(QEventLoop.ProcessEventsFlag.AllEvents, 100)
+        assert (window.width(), window.height()) == (width, height)
         assert window.minimumSizeHint().height() <= height
         assert panel._description.height() >= panel._description.fontMetrics().lineSpacing()
         for view in (panel._staged_list, panel._unstaged_list):
             assert view.viewport().height() >= view.sizeHintForRow(0)
         assert graph.width() - graph._dividers[1] >= 150
         assert graph.divider_positions() == [185, 516]
-        for stats in (panel._unstaged_line_stats, panel._staged_line_stats):
-            assert stats.width() >= stats.fontMetrics().horizontalAdvance(stats.text())
+        for stats in labels:
+            text = displayed_label_text(stats)
+            assert text == "+1234 −5678"
+            assert stats.width() >= stats.fontMetrics().horizontalAdvance(text)
         for button in (panel._stage_all_button, panel._unstage_all_button):
+            assert button.toolButtonStyle() != Qt.ToolButtonStyle.ToolButtonIconOnly
             assert button.width() >= button.fontMetrics().horizontalAdvance(button.text()) + 20
             assert "All Changes" in button.accessibleName()
     assert graph._dividers == [185, 516]
+
+
+@pytest.mark.parametrize(("title", "verb"), [("Unstaged", "Stage"), ("Staged", "Unstage")])
+def test_large_line_totals_use_the_full_row_when_wrapped(qtbot, title, verb):
+    panel = QWidget()
+    qtbot.addWidget(panel)
+    layout = QVBoxLayout(panel)
+    layout.setContentsMargins(0, 0, 0, 0)
+    header = ChangeHeaderWidget(title, verb, panel)
+    layout.addWidget(header)
+    layout.addStretch()
+    header.setStyleSheet("""
+        QToolButton { font-size: 14px; font-weight: bold; }
+        QToolButton#stageGroup { font-size: 13px; font-weight: normal; }
+        QLabel { font-size: 18px; }
+    """)
+    header.action.setText(f"{verb} all")
+    header.apply_theme(current_theme(), "plus" if verb == "Stage" else "minus")
+    header.set_totals((123456, 56789))
+    panel.resize(230, 70)
+    panel.show()
+    qtbot.waitExposed(panel)
+    stats, button = header.stats, header.action
+    for width in (230, 520, 230):
+        panel.resize(width, 70)
+        qtbot.waitUntil(lambda w=width: (stats.y() > button.geometry().bottom()) == (w == 230))
+        assert header.width() == width
+        assert header.rect().contains(stats.geometry())
+        assert not button.geometry().intersects(stats.geometry())
+        assert stats.width() >= stats.fontMetrics().horizontalAdvance(displayed_label_text(stats))
+        assert button.toolButtonStyle() != Qt.ToolButtonStyle.ToolButtonIconOnly
+        assert button.width() >= button.fontMetrics().horizontalAdvance(button.text()) + 20

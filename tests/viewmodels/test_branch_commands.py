@@ -106,6 +106,51 @@ def test_checkout_command_unknown_branch_raises(
         CheckoutCommand(committed_repo, "nope").execute()
 
 
+@pytest.mark.parametrize("flag", ["--skip-worktree", "--assume-unchanged"])
+def test_checkout_undo_refuses_hidden_edits(interactive_history, flag):
+    root, git = interactive_history
+    git("branch", "topic", "HEAD~1")
+    manager = RepositoryManager(str(root))
+    try:
+        proc = CommandProcessor()
+        proc.execute(CheckoutCommand(manager, "topic"))
+        git("update-index", flag, "two")
+        (root / "two").write_bytes(b"hidden edit\n")
+        assert not proc.undo() and proc.can_undo
+        assert git("branch", "--show-current") == "topic"
+        assert (root / "two").read_bytes() == b"hidden edit\n"
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize("action", ["execute", "undo", "redo"])
+def test_checkout_refuses_occupied_branch_in_both_directions(committed_repo, tmp_path, action):
+    repo = committed_repo.repo
+    create_branch(committed_repo, "topic", committed_repo.head_commit.parents[0])
+    cmd = CheckoutCommand(committed_repo, "topic")
+    proc = CommandProcessor()
+    if action != "execute":
+        proc.execute(cmd)
+    if action == "redo":
+        assert proc.undo()
+    target = repo.lookup_branch("main" if action == "undo" else "topic")
+    linked = tmp_path / "linked"
+    repo.add_worktree("linked", str(linked), target)
+    before = committed_repo.head_info()
+    other = (linked / "hello.txt").read_bytes()
+    if action == "execute":
+        with pytest.raises(GitError, match="another worktree"):
+            proc.execute(cmd)
+        assert not proc.can_undo
+    elif action == "undo":
+        assert not proc.undo() and proc.can_undo
+    else:
+        assert not proc.redo() and proc.can_redo
+    assert committed_repo.head_info() == before
+    assert not repo.status()
+    assert (linked / "hello.txt").read_bytes() == other
+
+
 def test_checkout_command_via_processor_can_be_undone(
     committed_repo: RepositoryManager,
 ) -> None:

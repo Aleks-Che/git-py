@@ -108,6 +108,41 @@ def test_detached_unreferenced_commit_is_in_graph(committed_repo, linked_worktre
     assert next(row for row in rows if row["sha"] == "WIP")["parents"] == [str(tip)]
 
 
+@pytest.mark.parametrize("background", [False, True])
+def test_detached_sibling_is_counted_on_open_refresh_and_load_more(
+    qtbot, committed_repo, linked_worktree, tmp_path, background,
+):
+    root = committed_repo.get_all_history()[-1].sha
+    repo = linked_worktree.repo
+    repo.set_head(repo.head.target)
+    head = repo.head.peel()
+    tip = repo.create_commit("HEAD", head.author, head.committer, "tip", head.tree_id, [head.id])
+    (Path(linked_worktree.path) / "hello.txt").write_text("dirty\n")
+    main = MainViewModel(
+        config_path=tmp_path / "cfg.json", async_enabled=background, auto_fetch_enabled=False,
+    )
+    graph = main.graph_view_model()
+    graph.history_limit = 2
+    snapshots = []
+    graph.graph_updated.connect(
+        lambda rows: snapshots.append({r["sha"] for r in rows if r["kind"] == "commit"}),
+    )
+    with qtbot.waitSignal(graph.graph_updated, timeout=10000):
+        main.set_repository(committed_repo, refresh=not background)
+        main.stop_worktree_refresh()
+        if background:
+            main.load_repository_data()
+    qtbot.waitUntil(lambda: not main.is_busy())
+    assert snapshots[-1] == {str(head.id), str(tip)}
+    assert graph.truncated_count == 1
+    graph.refresh_graph()
+    assert graph.truncated_count == 1
+    with qtbot.waitSignal(graph.graph_updated, timeout=10000):
+        graph.load_more_commits()
+    assert snapshots[-1] == {root, str(head.id), str(tip)}
+    assert graph.truncated_count == 0
+
+
 def test_multiple_worktrees_at_same_head_have_distinct_nodes(
     committed_repo, linked_worktree, tmp_path,
 ):

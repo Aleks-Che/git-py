@@ -4,26 +4,22 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
-from threading import Timer
+from tempfile import TemporaryDirectory
 
 import pygit2
 
 from src.core.exceptions import GitError
+from src.core.head_state import prepared_head_update
 from src.core.rebase_plan import (
-    _FLAGS,
     _STALE,
     _check_branch,
     _check_id,
     _clean,
-    _command,
     _errors,
     _head,
     _run,
-    rebase_git_env,
     rebase_git_options,
 )
 from src.core.reflog import _snapshot
@@ -33,37 +29,11 @@ from src.core.worktree_operations import _windows_delete_check, common_worktree_
 _LOG = logging.getLogger(__name__)
 
 
-@contextmanager
 def _prepared(repo: RepositoryManager, options: list[str], expected: str, target: str):
-    """Git locks both HEAD and the resolved branch until the checkout is ready."""
-    command = _command(
-        repo, *options, "update-ref", "--stdin", "-m", "interactive rebase: restore snapshot",
+    return prepared_head_update(
+        repo.storage, expected, target, "interactive rebase: restore snapshot",
+        options=options, timeout=180,
     )
-    with TemporaryFile() as errors, subprocess.Popen(
-        command, cwd=repo.storage.workdir, env=rebase_git_env(), creationflags=_FLAGS,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
-    ) as process:
-        timeout = Timer(180, process.kill)
-        timeout.start()
-        try:
-            process.stdin.write(f"start\nupdate HEAD {target} {expected}\nprepare\n".encode())
-            process.stdin.flush()
-            if (process.stdout.readline() != b"start: ok\n"
-                    or process.stdout.readline() != b"prepare: ok\n"):
-                errors.seek(0)
-                raise GitError(errors.read(8192).decode("utf-8", "replace").strip() or _STALE)
-            yield
-            process.stdin.write(b"commit\n")
-            process.stdin.flush()
-            if process.stdout.readline() != b"commit: ok\n":
-                raise GitError("Git could not finish the rebase snapshot transaction.")
-        finally:
-            # EOF without commit aborts a prepared transaction.
-            with suppress(BrokenPipeError):
-                process.stdin.close()
-            process.wait()
-            timeout.cancel()
-            timeout.join()
 
 
 def _version(index: Path) -> tuple:

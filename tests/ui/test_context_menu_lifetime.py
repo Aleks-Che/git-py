@@ -1,6 +1,4 @@
 """Temporary graph and tree actions must not outlive their menus."""
-from types import SimpleNamespace
-
 from PySide6.QtCore import QEvent, QPoint, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QMenu
@@ -16,8 +14,8 @@ def test_repeated_context_menus_release_actions_and_preserve_shared_ones(qapp, q
     shared = QAction("Shared", tree)
     permanent = QMenu(window)
     permanent.addAction(shared)
-    repo = SimpleNamespace(branches=[BranchInfo("main"), BranchInfo("topic")])
-    monkeypatch.setattr(tree, "_main_vm", SimpleNamespace(repository_manager=lambda: repo))
+    branches = [BranchInfo("main"), BranchInfo("topic")]
+    monkeypatch.setattr(tree._vm, "local_branches", lambda: branches)
     monkeypatch.setattr(tree, "itemAt", lambda pos: tree.topLevelItem(0))
     monkeypatch.setattr(tree, "_context_menu_actions", lambda item: [
         shared, tree._merge_into_submenu("main"), *tree._drop_actions("main", "topic"),

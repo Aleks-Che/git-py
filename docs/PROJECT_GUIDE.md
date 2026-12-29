@@ -1,195 +1,132 @@
 # Справочник разработчика
 
-[Оглавление](README.md) · [Карта исходного кода](architecture/source-map.md) · [Спецификации](README.md#поведение-приложения) · [Сценарии тестирования](testing/TEST_PLAN.md)
+[Оглавление](README.md) · [Карта кода](architecture/source-map.md) · [Проверки](testing/TEST_PLAN.md) · [Текущая работа](planning/IMPLEMENTATION_PLAN.md#текущая-работа)
 
 ## Начало новой сессии
 
-1. Прочитайте [AGENTS.md](../AGENTS.md). Сверьте задачу с рабочей копией
-   через `git status --short`, `git diff` и `git diff --cached`. Сохраняйте
-   существующие изменения, в том числе частично добавленные в индекс.
-2. Перед изменением структуры изучите [архитектуру](architecture/ARCHITECTURE.md),
+1. Прочитайте [AGENTS.md](../AGENTS.md). Сверьте `git status --short`, `git diff`
+   и `git diff --cached`. Сохраните имеющиеся правки и состояние индекса.
+2. Найдите [спецификацию и сценарий](README.md#поведение-приложения) функции.
+   Перед изменением структуры изучите [архитектуру](architecture/ARCHITECTURE.md),
    [правила разработки](architecture/DEVELOPMENT_RULES.md),
    [план реализации](planning/IMPLEMENTATION_PLAN.md) и [план тестирования](testing/TEST_PLAN.md).
-3. Выберите спецификацию и ближайшие тесты в таблице ниже. Сопоставьте поведение
-   с кодом. В [архиве](archive/README.md) зафиксированы прежние версии проекта.
-4. Проверьте установку `.[dev]` по [русскому README](../README.ru.md).
-   Запишите, какие проверки запускались и что осталось непроверенным.
-5. При начале и завершении этапа меняйте чек-лист в плане реализации.
-   Обновляйте затронутую спецификацию и сценарий проверки в той же задаче.
-
-Основной README ведётся на английском, его русская версия и проектные документы
-в `docs/` — на русском.
+3. Выберите [модули и ближайшие тесты](#где-менять-и-что-проверять).
+   При начале и завершении этапа меняйте чек-лист. Вместе с поведением
+   обновляйте [требования и сценарии](README.md#как-обновлять-документацию).
+   В [архиве](archive/README.md) сохранены сведения о прежних версиях.
 
 ## Стек, импорты и сборка
 
-При открытии SHA-256 `RepositoryManager.open()` использует системный Git,
-если libgit2 отвергает формат. В `core/sha256_repository.py` чтение истории
-возвращает те же `CommitInfo`, что и pygit2. Полный OID проходит через модели
-как строка (64 шестнадцатеричные цифры для SHA-256). Для общей информации
-о HEAD используйте `manager.head_info()`. Доступ к `manager.repo` требует
-нативного backend. Поддерживаемые операции перечислены в [README.ru.md](../README.ru.md).
-Проверка открытия по `Ctrl+O` использует временный checkout, а при заданной
-`GIT_PY_SHA256_TEST_REPO` читает указанный существующий checkout.
+Установите Git и [окружение разработки](../README.ru.md#установка) с `.[dev]`.
+Запускайте команды из корня проекта в активированном окружении.
 
-- Python **3.10+**, PySide6 **≥ 6.5**, pygit2 **≥ 1.12**; версии и настройки
-  инструментов определены в [pyproject.toml](../pyproject.toml).
-- `src` — имя верхнеуровневого Python-пакета. Импортируйте, например,
-  `from src.core.models import FileChange`. Не смешивайте с `from core...`:
-  разные пути могут создавать разные экземпляры одного Python-модуля.
-- Запуск из корня: `python -m src.main`. В `pyproject.toml` нет console script;
-  сборка использует setuptools и **явный список пакетов**. При добавлении
-  подпакета обновляйте `[tool.setuptools].packages`.
-- В Windows [run_windows.cmd](../run_windows.cmd) запускает `python -m src.main` из папки
-  проекта через `python` из `PATH`, передаёт аргументы и сохраняет код завершения.
-  При ошибке выполняет `pause`, чтобы сообщение было видно при двойном щелчке.
-- Dev-зависимости: pytest, pytest-qt, pytest-asyncio, Ruff. В pytest заданы
-  `testpaths = ["tests"]`, `pythonpath = ["src"]`, `qt_api = "pyside6"`.
-  Editable-установка и запуск из корня сохраняют доступность пакета `src`.
-- Ruff: длина строки 100, целевой Python 3.10; набор правил — в `pyproject.toml`.
-- Git CLI необходим для чтения статуса, rebase, SSH clone/fetch/push и вспомогательных операций.
-  Обёртки находятся в `core/operations.py`. GitPython сейчас не используется
-  и не входит в зависимости.
-- [CI](../.github/workflows/ci.yml) работает на Ubuntu с Python 3.10/3.11/3.12,
-  устанавливает `libgit2-dev`, запускает Ruff и pytest с offscreen Qt.
-  Это не матрица проверки всех настольных ОС.
+```sh
+python -m src.main
+```
+
+- Версии Python, PySide6 и pygit2, параметры pytest и Ruff заданы в
+  [pyproject.toml](../pyproject.toml). Системный Git должен быть в `PATH`.
+  [Сценарий Windows](../run_windows.cmd) использует найденный там `python`,
+  передаёт аргументы и при ошибке оставляет окно открытым.
+- Импортируйте от `src`, например `from src.core.models import FileChange`.
+  Смешение с `from core...` может создать два экземпляра одного модуля.
+  При добавлении подпакета обновите явный список `[tool.setuptools].packages`.
+  Отдельной консольной команды пока нет.
 
 ## Как проходит команда
 
-```text
-Виджет → метод MainViewModel → GitCommand → core.operations → RepositoryManager / Git
-                               ↓
-                     CommandProcessor: история
-                               ↓
-               обновление ViewModel → сигналы → виджеты
-```
+[MainWindow](../src/ui/main_window.py) получает сессию из
+[RepoSessionRegistry](../src/viewmodels/repo_session.py).
+[RepositoryPageWidget](../src/ui/widgets/repository_page.py) связывает панели
+с её `MainViewModel`. При смене вкладки очередь записи, история и черновики
+остаются в исходной сессии. При замене репозитория внутри модели сбрасываются
+состояние, кэши и история.
 
-При первом открытии репозитория `MainWindow` получает сессию из
-`RepoSessionRegistry`. Каждая сессия владеет своим `MainViewModel`, очередью
-записи и историей команд. `RepositoryPageWidget` связывает панели с этой
-моделью. При переключении вкладок история и черновики остаются в своей сессии.
-При смене репозитория внутри модели сбрасываются состояние, кэши и история.
+Для примера проследите подготовку нескольких файлов к коммиту.
 
-[Модель сессий](specs/interface.md) · [Фоновые задачи](architecture/background-tasks.md) · [Undo и Redo](specs/undo-redo.md)
+1. Панель передаёт выбранные пути в `MainViewModel.stage_files`.
+   [ChangeIndexCommand](../src/viewmodels/file_commands.py) фиксирует выбор.
+2. [SessionExecutor](../src/viewmodels/command_execution.py) проверяет допуск
+   через `CommandProcessor`. В рабочем потоке открывается отдельный дескриптор.
+   [Core](../src/core/index_batch.py) готовит и публикует один индекс на группу.
+3. Поток GUI принимает только актуальный результат. Для локального Stage
+   процессор сохраняет Redo и не создаёт шаг Undo. Панель получает обновлённые
+   списки. При ошибке обновления повторно выполнять запись нельзя.
 
-| Сценарий | Где искать |
-| --- | --- |
-| Открытие и обновление репозитория | `MainViewModel.open_repository`, `set_repository`, `load_repository_data`, `refresh_state` |
-| Статус и коммит | `CommitPanelViewModel` → `MainViewModel.commit_changes` → `CommitCommand` |
-| Граф | `RepositoryManager.get_all_history` → `GraphViewModel` → `graph_v2.build_graph` → `graph_to_dicts` → `GraphTableWidget` |
-| Выбор коммита и diff | `selection_changed`, `request_commit_detail`, `request_commit_file_diff` → `RightPanel` / `DiffViewWidget` |
-| Ветки и tracking | `RepositoryManager.branches` → `BranchPanelViewModel` → `LeftPanel`; операции — в `MainViewModel` |
-| Конфликт | `MergeConflictError` или `read_conflict_state` → `conflict_state_changed` → `ConflictPanel` / `ConflictEditorWidget` |
-| Undo/Redo | `MainViewModel.undo/redo` → `CommandProcessor`; обновление UI через `stack_changed` |
+[Порядок фоновой работы](architecture/background-tasks.md) · [Правила истории](specs/undo-redo.md) · [Проверки перед записью](architecture/decisions/0002-session-commands.md)
 
 ## Правила изменения поведения
 
-- `core/` не импортирует PySide6. Модели и раскладка графа независимы от виджетов.
-  Исключения pygit2 оборачиваются в доменные типы из `exceptions.py`.
-- ViewModel использует Qt-сигналы, но не знает конкретных виджетов. Публичные
-  действия называются глаголами; ошибки передаются через `error_occurred(str)`.
-- Виджеты отображают состояние и передают действия. Новые изменяющие Git-операции
-  оформляйте как `GitCommand` с регистрацией в `CommandProcessor`.
-  Существующие исключения описаны [в правилах](architecture/DEVELOPMENT_RULES.md); не расширяйте их
-  автоматически на новые действия.
-- У команды должны быть определены результат и границы отмены.
-  `PushCommand`, `PublishBranchCommand` и `FetchCommand` имеют `is_noop=True` для истории Undo,
-  выполняют Git-операцию, но не дают пользователю фиктивный откат.
-  Ошибка Undo/Redo сохраняет команду для повторной попытки и передаётся через сигнал.
-- При переписывании истории сохраняйте проверки HEAD/ref, индекса,
-  tracked/untracked/ignored-файлов и дерева назначения. Undo не должен стирать
-  изменения, появившиеся после исходной команды. Примеры — в `commands.py`
-  и `operations.ensure_safe_tree_update`.
-- Merge из меню и drag-and-drop передаёт `no_ff=True`; программный
-  `merge_branch` сохраняет возможность fast-forward. Проверяйте оба сценария.
-  При fast-forward с `no_ff=True` индекс и рабочие файлы обновляются через SAFE
-  checkout **до** создания merge-коммита. После перемещения HEAD старые версии
-  иначе воспринимаются как staged-правки и остаются в рабочей папке.
-  Регрессии: `tests/core/test_merge_no_ff.py` (изменение/удаление/добавление,
-  другая целевая ветка, отказ при пересечении с локальными правками,
-  сохранение посторонних staged/unstaged-изменений).
-- Пути, горячие клавиши и параметры интерфейса проходят через `utils/config.py`;
-  сохраняйте неизвестные ключи при записи настроек.
+- Держите вызовы Git и обработку ошибок pygit2 в Core без Qt. ViewModel
+  сообщает об ошибке через `error_occurred(str)`. Диалоги, подтверждение
+  действий и буфер обмена остаются в UI.
+- Оформляйте изменение Git как `GitCommand`. Определите, что произойдёт
+  с обоими стеками при успехе и отказе. Сверяйте тип HEAD, ref, OID,
+  индекс и затронутые файлы перед записью и восстановлением.
+- Различайте индикатор чтения и запрет записи. Детали коммита можно читать
+  параллельно со Stage. Вторую запись в занятой сессии отклоняйте.
+  Для фонового результата проверяйте поколение сессии.
+- Настройки проходят через [config.py](../src/utils/config.py).
+  Сохраняйте неизвестные ключи, сверяйтесь с [таблицей параметров](specs/configuration.md#ключи-и-значения).
 
 ## Где менять и что проверять
 
-В [карте исходного кода](architecture/source-map.md) указаны полные пути.
-Для настроек сверяйтесь с [таблицей ключей](specs/configuration.md#ключи-и-значения).
-Для проверки различий между локальной и SSH-вкладками используйте
-[матрицу возможностей](specs/remote-repositories.md#что-доступно-в-каждой-вкладке).
+В таблице приведены начальные точки для разбора задачи.
+Все модули по слоям перечислены в [карте кода](architecture/source-map.md).
 
-Пути тестов в таблице указаны относительно `tests/`.
-
-| Задача | Основные модули | Ближайшие проверки |
-| --- | --- | --- |
-| [Git-операция и отмена](specs/undo-redo.md) | `core/operations.py`, `viewmodels/commands.py`, `main_viewmodel.py` | `core/test_operations.py`, соответствующие `viewmodels/test_*commands*.py`, `viewmodels/test_review_followup.py` |
-| [Статус, staging, diff](specs/changes.md) | `repository.py`, `diff_parser.py`, `commit_panel_viewmodel.py`, `commit_panel.py`, `diff_view_widget.py` | `core/test_diff_parser.py`, `viewmodels/test_commit_panel_viewmodel.py`, `ui/test_commit_panel.py`, `ui/test_diff_view_widget.py` |
-| [Сравнение текста и изображений](specs/changes.md) | `diff_alignment.py`, `image_diff.py`, `diff_preferences_viewmodel.py`, `split_diff_widget.py`, `image_diff_widget.py` | `core/test_diff_alignment.py`, `ui/test_split_diff.py`, `ui/test_diff_review.py`, `test_image_diff.py` в каждом слое |
-| [Линии и цвета графа](specs/graph.md) | `core/graph_v2.py`, `graph_viewmodel.py`, `ui/widgets/graph_panel.py` | `core/test_graph_v2*.py`, `core/test_visual_feat_regression.py`, `ui/test_graph_widget.py`, `ui/test_graph_corners.py` |
-| [Tracking и ветки](specs/branches.md) | `repository.py`, `branch_panel_viewmodel.py`, `main_viewmodel.py`, `left_panel.py` | `viewmodels/test_branch_tracking_phase3.py`, `viewmodels/test_main_viewmodel_remotes.py`, `ui/test_left_panel.py` |
-| [Конфликты](specs/conflicts.md) | `operations.py`, `commands.py`, `main_viewmodel.py`, `conflict_panel.py`, встроенный редактор | `core/test_r1_1_merge_mid_state.py`, `viewmodels/test_review_followup.py`, `ui/test_conflict_workflow.py` |
-| Async и Qt lifecycle | `async_worker.py`, `main_viewmodel.py`, `main_window.py` | `viewmodels/test_main_viewmodel_async_r2_2.py`, `viewmodels/test_commit_detail_async.py`, `ui/test_qt_lifecycle_r2_6.py` |
-| [Хуки Git](specs/commits.md) | `commit_execution.py`, `commit_process.py`, `commit_hooks_viewmodel.py`, `commit_hooks_panel.py` | `test_commit_hooks.py` во всех четырёх каталогах, `core/test_commit_process.py`, `ui/test_commit_hooks_settings.py` |
-| [Настройки, тема, вкладки](specs/configuration.md) | `config.py`, `theme.py`, `settings_transfer.py`, `appearance_panel.py`, `settings_dialog.py`, `repo_tabs_viewmodel.py` | `utils/test_config.py`, `utils/test_settings_transfer.py`, `ui/test_settings*.py`, `ui/test_window_persistence.py`, `ui/test_*theme.py`, `viewmodels/test_repo_tabs_viewmodel.py` |
+| Задача | Реализация | Ближайшие проверки |
+|---|---|---|
+| Открытие, Fetch и обновление панелей | [SessionRefresh и SnapshotRequest](../src/viewmodels/session_refresh.py), [SessionSync](../src/viewmodels/session_sync.py) | [Опрос статуса](../tests/viewmodels/test_status_performance.py), [сессии](../tests/ui/test_repo_sessions.py) |
+| Выполнение команды, Undo и Redo | [GitCommand](../src/viewmodels/git_command.py), [CommandProcessor](../src/viewmodels/commands.py) | [Регистрация результата](../tests/viewmodels/test_command_execution.py), [границы отмены](testing/TEST_PLAN.md#undo-и-redo) |
+| Файлы, staging и коммит | [Индекс](../src/core/index_batch.py), [модель панели](../src/viewmodels/commit_panel_viewmodel.py), [панель](../src/ui/widgets/commit_panel.py) | [Групповые операции](../tests/core/test_index_batch.py), [списки WIP](../tests/viewmodels/test_commit_panel_viewmodel.py), [коммит](../tests/viewmodels/test_commit_command.py), [хуки](../tests/viewmodels/test_commit_hooks.py) |
+| Выбор коммита и diff | [MainViewModel](../src/viewmodels/main_viewmodel.py), [текст](../src/core/diff_alignment.py), [изображения](../src/core/image_diff.py) | [Асинхронная загрузка](../tests/viewmodels/test_commit_detail_async.py), [разбор патча](../tests/core/test_diff_parser.py), [виджет](../tests/ui/test_diff_view_widget.py), [просмотр diff](../tests/ui/test_diff_review.py) |
+| История и граф | [Вершины истории](../src/core/repository.py), [раскладка](../src/core/graph_v2.py), [GraphTableWidget](../src/ui/widgets/graph_panel.py) | [Reflog](../tests/viewmodels/test_reflog.py), [цвета](../tests/core/test_visual_feat_regression.py), [отрисовка](testing/scenarios/graph.md), [производительность](testing/performance.md) |
+| Ветки, worktree и конфликт | [SessionBranches](../src/viewmodels/session_branches.py), [checkout](../src/core/checkout.py), [SessionConflicts](../src/viewmodels/session_conflicts.py) | [Upstream](../tests/viewmodels/test_branch_tracking_phase3.py), [занятая ветка](../tests/viewmodels/test_branch_worktree_checkout.py), [продолжение merge](../tests/ui/test_conflict_workflow.py) |
+| Вкладка SSH | [Транспорт](../src/core/remote/transport.py), [удалённая модель](../src/viewmodels/remote_repository_viewmodel.py) | [Возможности вкладок](specs/remote-repositories.md#что-доступно-в-каждой-вкладке), [сценарии R0–R9](testing/scenarios/remote-repositories.md) |
+| Настройки и тема | [Импорт и экспорт](../src/utils/settings_transfer.py), [тема](../src/utils/theme.py) | [Перенос настроек](../tests/utils/test_settings_transfer.py), [состояние окна](../tests/ui/test_window_persistence.py) |
 
 ### Особые случаи
 
-- [Сброс до удалённой ветки](architecture/decisions/0001-reset-to-remote.md)
-  выполняет `FetchAndCheckoutCommand(force=True)`. Undo восстанавливает ссылки.
-  Явно отброшенные изменения рабочей папки восстановить этой командой нельзя.
-- [Граф](specs/graph.md) рассчитывается в `core/graph_v2.py`.
-  Активная таблица — `ui/widgets/graph_panel.py::GraphTableWidget`.
-  Прежний `GraphWidget` сохранён для совместимости. Регрессии цветов, WIP
-  и stash собраны в [сценариях графа](testing/scenarios/graph.md).
-- При работе с [несколькими рабочими папками](specs/worktrees.md) различайте
-  активную папку, соседнюю папку и другую вкладку. Внешнее изменение ветки
-  должно обновлять её метку, даже если изменённых файлов нет.
-- Для графа на 5000 коммитах измеряйте время раскладки отдельно от получения
-  данных и отрисовки. Указывайте топологию и результат по
-  [методике измерений](testing/performance.md).
+- **SHA-256.** При отказе libgit2 чтение выполняет [системный Git](../src/core/sha256_repository.py).
+  Передавайте полный OID строкой. Для общего кода используйте `manager.head_info()`
+  и `manager.storage`. Свойство `manager.repo` требует нативного репозитория.
+  См. [поддерживаемые операции](../README.ru.md#репозитории-sha-256).
+- **Merge.** Меню и перетаскивание передают `no_ff=True`. При возможном
+  fast-forward сначала обновите индекс и рабочие файлы через SAFE checkout,
+  затем создайте коммит. Обратный порядок может оставить старые версии
+  в индексе. Проверьте [оба варианта](../tests/core/test_merge_no_ff.py)
+  и [состояние незавершённого слияния](../tests/core/test_r1_1_merge_mid_state.py).
+- **Синхронизация.** У `FetchCommand`, `PushCommand` и `PublishBranchCommand`
+  нет шага Undo. Отдельно проверяйте [влияние на Redo](specs/undo-redo.md#undo-006-сеть-и-локальные-ссылки).
+- **Сброс к удалённой ветке.** После явного подтверждения Undo восстанавливает
+  ссылки. Отброшенные правки утрачиваются. См. [ADR-0001](architecture/decisions/0001-reset-to-remote.md).
+- **Worktree.** Отдельно проверяйте активную папку, соседнюю папку и другую
+  вкладку. Внешнее переключение ветки должно обновлять её метку и при чистом
+  рабочем дереве. См. [сценарии worktree](testing/scenarios/worktrees.md).
 
 ### Команды проверок
 
-Примеры предполагают активированное окружение с `.[dev]` и рабочий каталог
-в корне проекта. Без активации заменяйте `python` на `.\.venv\Scripts\python.exe`
-в PowerShell или `.venv/bin/python` в Bash.
+В PowerShell начните с небольшой группы. Каждый раз выбирайте новый путь
+для `--basetemp`, поскольку pytest очищает этот каталог.
 
 ```powershell
 $env:QT_QPA_PLATFORM = "offscreen"
-python -m pytest tests/core/ tests/viewmodels/ tests/utils/
-python -m pytest tests/ui/test_conflict_workflow.py
-python -m pytest tests/core/test_graph_v2.py tests/ui/test_graph_widget.py
+$base = Join-Path ([IO.Path]::GetTempPath()) ('gp-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+python -m pytest -q --basetemp $base tests/core/test_index_batch.py tests/viewmodels/test_command_execution.py
 python -m ruff check src/ tests/
 git diff --check
 Remove-Item Env:QT_QPA_PLATFORM
 ```
 
-Полный набор: `python -m pytest` с тем же offscreen-окружением.
-Просмотр сценариев без запуска: `python -m pytest --collect-only -q`.
-В Bash: `QT_QPA_PLATFORM=offscreen python -m pytest`.
-На Windows для Git CLI выбирайте короткий уникальный `--basetemp` вне репозитория:
-длинные пути тестовых папок могут ломать rebase/fetch с `Filename too long`.
-Например, в PowerShell можно создать имя через
-`Join-Path ([IO.Path]::GetTempPath()) ('gp-' + [guid]::NewGuid().ToString('N').Substring(0, 8))`.
-Не указывайте существующий пользовательский каталог: pytest очищает `--basetemp`.
-Выбирайте связанные с изменением тесты; полный набор нужен для общей регрессии,
-а изменение документации проверяется по ссылкам, командам и соответствию коду.
+В Bash задайте `QT_QPA_PLATFORM=offscreen` перед командой pytest.
+[План тестирования](testing/TEST_PLAN.md#запуск) описывает полный прогон,
+короткий временный путь Windows и исключение реального SSH.
+Для правок документации сверяйте ссылки, команды, тесты и поведение с кодом.
 
 ### Фикстуры и изоляция
 
-В [tests/conftest.py](../tests/conftest.py) определены:
-
-- `tmp_git_repo` — путь к пустому временному репозиторию с веткой `main`;
-- `committed_repo` — `RepositoryManager` с двумя коммитами и файлом `hello.txt`;
-- `make_commit` — фабрика коммитов для нужной топологии истории.
-
-Фикстуры используют `tmp_path` и pygit2; `core.autocrlf=False` изолирует
-байтовые проверки от глобальной настройки разработчика. Сетевые сценарии
-строятся на локальном bare-репозитории или моках. Не используйте рабочий
-репозиторий пользователя как тестовый.
-
-Qt-тестам нужен event loop даже без видимых окон. Для ожидания сигналов
-и фоновых результатов используйте средства `qtbot`. Тесты конфигурации передают
-`MainWindow(config_path=tmp_path / "config.json")`; `config_path=None` отключает
-сохранение окна. Чтение конфигурации в отдельных ViewModel изолируйте отдельно.
-На Windows `conftest.py` задаёт `QT_QPA_FONTDIR`, если он ещё не задан:
-геометрические и пиксельные тесты зависят от доступных шрифтов.
+[Общие фикстуры](../tests/conftest.py) создают временные репозитории и подменяют
+SSH. В UI-тестах передавайте `MainWindow(config_path=tmp_path / "config.json")`.
+При `config_path=None` окно не сохраняет состояние. Изолируйте чтение настроек
+в отдельных ViewModel. Дожидайтесь сигналов через `qtbot`. На Windows
+`conftest.py` задаёт `QT_QPA_FONTDIR`, если переменная ещё не установлена.

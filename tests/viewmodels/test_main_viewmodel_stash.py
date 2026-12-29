@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import pygit2
+import pytest
 from PySide6.QtWidgets import QApplication
 from src.core.repository import RepositoryManager
 from src.viewmodels.main_viewmodel import MainViewModel
@@ -267,6 +268,120 @@ def test_apply_stash_files_applies_every_requested_path(
     assert not (tmp_git_repo / "hello.txt").exists() or (
         (tmp_git_repo / "hello.txt").read_text() != "hello-applied\n"
     )
+    vm.undo()
+    assert not mgr.repo.status()
+    assert not vm.command_processor().can_undo
+    vm.redo()
+    assert (tmp_git_repo / "a.txt").read_text() == "alpha-applied\n"
+    assert (tmp_git_repo / "b.txt").read_text() == "beta-applied\n"
+    assert set(vm.commit_panel_view_model().staged_files()) == {"a.txt", "b.txt"}
+
+
+def test_stash_selection_checks_only_requested_paths_including_deletions(committed_repo):
+    """Construct a symlink blob without requiring OS symlink privileges."""
+    from src.core.operations import restore_stash
+
+    mgr = committed_repo
+    repo = mgr.repo
+    head = repo.head.target
+    tree = repo.TreeBuilder(repo[head].tree)
+    tree.remove("hello.txt")
+    tree.insert("link", repo.create_blob(b"hello.txt"), pygit2.GIT_FILEMODE_LINK)
+    signature = pygit2.Signature("tester", "t@example.com", 0, 0)
+    index = repo.create_commit(None, signature, signature, "index", repo[head].tree_id, [head])
+    oid = str(repo.create_commit(None, signature, signature, "stash", tree.write(), [head, index]))
+    restore_stash(mgr, oid)
+    vm = MainViewModel()
+    vm.set_repository(mgr)
+    errors = []
+    vm.error_occurred.connect(errors.append)
+    vm.apply_stash_files(oid, ["hello.txt", "link"])
+    assert errors and not repo.status()
+    errors.clear()
+    vm.apply_stash_file(oid, "hello.txt")
+    assert not errors
+    assert not (Path(mgr.path) / "hello.txt").exists()
+    assert set(vm.commit_panel_view_model().staged_files()) == {"hello.txt"}
+    vm.undo()
+    assert not repo.status()
+    assert (Path(mgr.path) / "hello.txt").read_text() == "hello, world\n"
+
+
+def test_stash_selection_already_matches_head_preserves_redo(tmp_git_repo):
+    from src.core.operations import commit_changes
+    from src.viewmodels.commands import CreateBranchCommand
+
+    mgr, _, sha = _make_repo_with_multi_file_stash(tmp_git_repo, {"hello.txt": "saved\n"})
+    (tmp_git_repo / "hello.txt").write_text("saved\n")
+    commit_changes(mgr, "same contents")
+    vm = MainViewModel()
+    vm.set_repository(mgr)
+    processor = vm.command_processor()
+    processor.execute(CreateBranchCommand(mgr, "redo"))
+    assert processor.undo()
+    before = processor.redo_stack_snapshot()
+    errors = []
+    vm.error_occurred.connect(errors.append)
+    vm.apply_stash_file(sha, "hello.txt")
+    assert not errors and not mgr.repo.status()
+    assert not processor.can_undo
+    assert processor.redo_stack_snapshot() == before
+
+
+def test_stash_selection_protects_edits_and_preserves_redo(tmp_git_repo):
+    mgr, _, sha = _make_repo_with_multi_file_stash(
+        tmp_git_repo, {"first.txt": "first\n", "second.txt": "second\n"},
+    )
+    vm = MainViewModel()
+    vm.set_repository(mgr)
+    vm.apply_stash_file(sha, "first.txt")
+    assert vm.command_processor().can_undo
+    vm.undo()
+    assert not mgr.repo.status()
+    (tmp_git_repo / "second.txt").write_bytes(b"local edit")
+    errors = []
+    vm.error_occurred.connect(errors.append)
+    vm.apply_stash_files(sha, ["first.txt", "second.txt"])
+    assert errors and "second.txt" in errors[-1]
+    assert vm.command_processor().can_redo
+    assert not vm.command_processor().can_undo
+    assert (tmp_git_repo / "first.txt").read_text() == "placeholder\n"
+    assert (tmp_git_repo / "second.txt").read_bytes() == b"local edit"
+    vm.redo()
+    assert (tmp_git_repo / "first.txt").read_text() == "first\n"
+    assert (tmp_git_repo / "second.txt").read_bytes() == b"local edit"
+    assert set(vm.commit_panel_view_model().staged_files()) == {"first.txt"}
+
+
+@pytest.mark.parametrize("action", ["stash_pop", "stash_apply", "stash_drop", "apply_stash_file"])
+def test_async_stash_roundtrip(tmp_git_repo, qtbot, action):
+    repo, _, sha = _make_repo_with_multi_file_stash(tmp_git_repo, {"hello.txt": "saved\n"})
+    vm = MainViewModel(async_enabled=True)
+    vm.set_repository(repo)
+    errors = []
+    vm.error_occurred.connect(errors.append)
+    if action == "apply_stash_file":
+        vm.apply_stash_file(sha, "hello.txt")
+    else:
+        assert getattr(vm, action)()
+    assert vm.is_busy()
+    qtbot.waitUntil(lambda: not vm.is_busy())
+    assert not errors
+    assert vm.command_processor().can_undo
+    applied = (tmp_git_repo / "hello.txt").read_text()
+    assert applied == ("placeholder\n" if action == "stash_drop" else "saved\n")
+    stashes = [entry.sha for entry in repo.stash_list]
+    assert stashes == ([] if action in ("stash_pop", "stash_drop") else [sha])
+    vm.undo()
+    qtbot.waitUntil(lambda: not vm.is_busy())
+    assert vm.command_processor().can_redo
+    assert [entry.sha for entry in repo.stash_list] == [sha]
+    assert not repo.repo.status()
+    vm.redo()
+    qtbot.waitUntil(lambda: not vm.is_busy())
+    assert not errors
+    assert [entry.sha for entry in repo.stash_list] == stashes
+    assert (tmp_git_repo / "hello.txt").read_text() == applied
 
 
 def test_apply_stash_files_without_repo_emits_error(
@@ -303,12 +418,10 @@ def test_apply_stash_files_empty_list_is_noop(
     assert (tmp_git_repo / "hello.txt").read_text() == pre
 
 
-def test_apply_stash_files_stops_on_first_failure(
+def test_apply_stash_files_validates_whole_selection(
     tmp_git_repo: Path,
 ) -> None:
-    """If one file cannot be applied (e.g. unknown path), the error is
-    surfaced and no further files are touched. The previously-applied
-    files remain applied."""
+    """An invalid path blocks the entire group before the first write."""
     mgr, _, stash_sha = _make_repo_with_multi_file_stash(
         tmp_git_repo,
         {"hello.txt": "hello\n", "a.txt": "alpha\n", "b.txt": "beta\n"},
@@ -320,13 +433,10 @@ def test_apply_stash_files_stops_on_first_failure(
 
     vm.apply_stash_files(stash_sha, ["a.txt", "does-not-exist.txt", "b.txt"])
 
-    # The first apply succeeded; the second failed and stopped the loop.
     assert errors, "second file should have raised GitError"
-    assert (tmp_git_repo / "a.txt").read_text() == "alpha\n"
-    # b.txt was NOT applied — the loop bailed out before reaching it,
-    # so the worktree still holds the post-stash placeholder content
-    # the fixture committed to HEAD (the stash reverts the worktree
-    # to HEAD).
+    assert not vm.command_processor().can_undo
+    assert not mgr.repo.status()
+    assert (tmp_git_repo / "a.txt").read_text() == "placeholder\n"
     assert (tmp_git_repo / "b.txt").read_text() == "placeholder\n"
 
 

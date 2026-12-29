@@ -278,6 +278,9 @@ class ReflogViewModel(QObject):
             message = f"Created {name} at {sha[:12]}. HEAD is unchanged."
         self.error = ""
         if reload_refs:
-            self.refresh()
+            # The write has finished, but MainViewModel can still be busy
+            # applying the result. Invalidate the old read before it can
+            # append entries from a branch that Undo has just removed.
+            self._load(scan_refs=True)
         self.message = message
         self.state_changed.emit()

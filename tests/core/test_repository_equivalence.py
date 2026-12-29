@@ -31,7 +31,8 @@ def test_diverged_tracking_branch_tags_and_topology(repo_reader, interactive_his
     with repo_reader(root) as repo:
         assert repo.head_info() == (main, "main")
         assert repo.branches == [
-            BranchInfo("main", True, False, "origin/release", main, release, 2, 1),
+            BranchInfo("main", True, False, "origin/release", main, release, 2, 1,
+                       upstream_ref="refs/remotes/origin/release"),
             BranchInfo("origin/release", is_remote=True, upstream="origin/release",
                        target_sha=release),
         ]

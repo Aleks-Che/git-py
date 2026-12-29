@@ -11,6 +11,8 @@ from src.viewmodels.git_command import GitCommand
 
 @dataclass
 class RemoteCloneCommand(GitCommand):
+    background = True
+
     target: SshTarget
     remote_path: str
     url: str = field(repr=False)

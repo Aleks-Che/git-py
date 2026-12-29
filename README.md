@@ -378,7 +378,7 @@ to a remote branch cannot recover uncommitted changes you explicitly discarded.
 | --- | --- |
 | Python 3.10+ | Run the application |
 | PySide6 ≥ 6.5 | Qt interface |
-| pygit2 ≥ 1.12 | Git access through libgit2 |
+| 1.12 ≤ pygit2 < 1.20 | Git access through libgit2 |
 | Git in `PATH` | Commit and amend hooks, rebase, submodules, SSH transport and other Git operations |
 | OpenSSH (`ssh`, `ssh-keygen`) | SSH connections and optional key generation |
 | POSIX shell and Git ≥ 2.11 on the server | Cloning with `Clone → Remote` |

@@ -260,7 +260,9 @@ def test_local_clone_and_other_open_do_not_replace_source_checkout_or_history(
     session = registry.get_or_create(committed_repo.path, vm=vm)
     vm.set_repository(committed_repo)
     vm.create_branch("local")
+    qtbot.waitUntil(lambda: not vm.is_busy())
     vm.undo()
+    qtbot.waitUntil(lambda: not vm.is_busy())
     redo = vm.command_processor().peek_redo_command()
     assert redo is not None
     source = committed_repo.path

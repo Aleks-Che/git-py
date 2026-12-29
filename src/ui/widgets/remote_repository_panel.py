@@ -506,7 +506,7 @@ class RemoteRepositoryPanel(QWidget):
         snap = self._vm.snapshot
         conflict = self._vm.conflict_state() if self._vm.can_resolve else None
         self._conflict_panel.set_state(conflict)
-        self._changes.setVisible(bool(snap and not snap.manager.is_bare and not conflict))
+        self._changes.setVisible(bool(snap and not snap.is_bare and not conflict))
         self._files.setVisible(not conflict)
         if not snap:
             self._head.clear()
@@ -514,7 +514,7 @@ class RemoteRepositoryPanel(QWidget):
         sha, branch = snap.head
         ref = f"Detached HEAD · {sha[:8]}" if sha and branch == "HEAD" else branch
         lines = [ref or "No commits yet"]
-        if snap.manager.is_bare:
+        if snap.is_bare:
             lines.append("Bare repository")
         current = self._vm.branches.current_branch()
         if current and current.upstream:
@@ -677,11 +677,11 @@ class RemoteRepositoryPanel(QWidget):
     def _controls(self) -> None:
         vm = self._vm
         snap, preview = vm.snapshot, vm.preview
-        worktree = bool(snap and not snap.manager.is_bare and not snap.operation)
+        worktree = bool(snap and not snap.is_bare and not snap.operation)
         wip = worktree and not vm.commit and not vm.pending_sha
         ready = vm.can_write
         self._search_bar.setEnabled(self._search.available)
-        self._stash.setEnabled(bool(ready and (vm.can_stash or snap.manager.stash_list)))
+        self._stash.setEnabled(bool(ready and (vm.can_stash or snap.stashes)))
         self._revision_actions.setText("Stash actions" if vm.selected_stash else "Commit actions")
         self._update_stash_files()
         self._conflict_panel.setEnabled(vm.can_resume)
@@ -808,7 +808,7 @@ class RemoteRepositoryPanel(QWidget):
         self._stash_menu.clear()
         if self._vm.can_write:
             self._add_stash_choices(self._stash_menu)
-            items = self._vm.snapshot.manager.stash_list
+            items = self._vm.snapshot.stashes
             if items:
                 self._stash_menu.addSeparator()
                 self._add_stash_actions(self._stash_menu, self._vm.selected_stash or items[0])
@@ -840,7 +840,7 @@ class RemoteRepositoryPanel(QWidget):
 
     def run_stash_action(self, action: str, stash: StashInfo) -> None:
         vm = self._vm
-        if not vm.can_write or stash not in vm.snapshot.manager.stash_list:
+        if not vm.can_write or stash not in vm.snapshot.stashes:
             return
         method, question = {
             "Apply": (vm.stash_apply, "Apply these changes and keep the stash?"),
@@ -863,7 +863,7 @@ class RemoteRepositoryPanel(QWidget):
             if vm.can_write:
                 if stash := vm.stash_for_sha(sha):
                     self._add_stash_actions(menu, stash)
-                elif commit := snap.manager.cached_commit(sha):
+                elif commit := snap.cached_commit(sha):
                     self._add_commit_actions(menu, commit)
             if not menu.isEmpty():
                 menu.addSeparator()

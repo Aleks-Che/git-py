@@ -20,6 +20,8 @@ class InteractiveRebaseCommand(GitCommand):
     fresh application session, has the original plan and the final commit
     including any manual resolutions. Redo never replays the sequencer.
     """
+    background = True
+
 
     def __init__(
         self, repo: RepositoryManager, plan: RebasePlan, *,

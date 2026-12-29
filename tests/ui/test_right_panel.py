@@ -1000,6 +1000,7 @@ def test_selecting_staged_file_shows_diff(qtbot, tmp_git_repo: Path) -> None:
     window.set_repository(mgr)
     window._main_vm.select_commit(WIP_SHA)
     window._main_vm.stage_file("f.txt")
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
 
     cp_vm = window._main_vm.commit_panel_view_model()
     assert window._graph_stack.currentIndex() == 0
@@ -1038,6 +1039,7 @@ def test_staged_modified_file_enables_red_line_actions(
     window.set_repository(mgr)
     window._main_vm.select_commit(WIP_SHA)
     window._main_vm.stage_file("f.txt")
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
 
     window._main_vm.commit_panel_view_model().select_file("f.txt", staged=True)
 
@@ -1113,6 +1115,7 @@ def test_unstage_all_button_refreshes_open_partial_diff(
     assert "+four" not in window._diff_view.toPlainText()
 
     window._right_panel._commit_input._unstage_all_button.click()
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
 
     assert cp_vm.staged_files() == []
     assert cp_vm.selected_file() == "f.txt"
@@ -1134,6 +1137,7 @@ def test_deselecting_staged_file_returns_graph(qtbot, tmp_git_repo: Path) -> Non
     window.set_repository(mgr)
     window._main_vm.select_commit(WIP_SHA)
     window._main_vm.stage_file("f.txt")
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
 
     cp_vm = window._main_vm.commit_panel_view_model()
     cp_vm.select_file("f.txt", staged=True)
@@ -1260,6 +1264,7 @@ def test_stash_push_closes_open_diff(qtbot, tmp_git_repo: Path) -> None:
 
     # Run the stash verb the same way the toolbar / menu does.
     window._main_vm.stash_push("WIP")
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
 
     # After the stash the working tree is clean, the file list in
     # the right panel is empty, and the diff must therefore close.
@@ -1360,6 +1365,7 @@ def test_selecting_staged_file_hides_left_panel(
     window.set_repository(mgr)
     window._main_vm.select_commit(WIP_SHA)
     window._main_vm.stage_file("f.txt")
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
 
     cp_vm = window._main_vm.commit_panel_view_model()
     assert window._left_panel.isVisible()

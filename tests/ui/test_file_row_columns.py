@@ -1,9 +1,13 @@
 """Rendering and pointer behavior of the WIP file list, without Git I/O."""
 
+from dataclasses import replace
+from unittest.mock import patch
+
 import pytest
 from PySide6.QtCore import QAbstractAnimation, QPoint, Qt, QVariantAnimation
 from PySide6.QtWidgets import QToolTip
 from src.core.models import FileChange, FileStatus
+from src.ui.widgets import file_list_model
 from src.ui.widgets.commit_panel import FileListView
 from src.ui.widgets.file_list_model import FileLineStatsRole, FileListDelegate
 from src.utils.theme import DARK_THEME, LIGHT_THEME, apply_theme, current_theme
@@ -28,23 +32,30 @@ def _button(view, row=0):
 
 
 def _columns(view, counts):
-    """Measure the first and last painted pixels of each number in a neutral row."""
+    """Measure the first and last painted pixels of each signed count."""
     path = view.model().change_at(0).path
     view.set_line_stats({path: counts}, (4, 3))
     image = view.viewport().grab().toImage()
     scale = image.devicePixelRatio()
-    green, red = [], []
-    for x in range(round(45 * scale), round(_button(view).left() * scale)):
-        for y in range(round(FileListDelegate.ROW_HEIGHT * scale)):
-            color = image.pixelColor(x, y)
-            if color.green() > max(color.blue(), color.red()) + 15:
-                green.append(x)
-            if color.red() > max(color.blue(), color.green()) + 15:
-                red.append(x)
-    assert green and red
-    coords = min(green), max(green), min(red), max(red)
-    assert list(coords) == sorted(coords)
-    return coords
+
+    def bounds(**mask):
+        # Subpixel antialiasing can put red fringes on green digits and vice
+        # versa. Hide one column at a time without changing the text or layout.
+        theme = replace(current_theme(), **mask)
+        with patch.object(file_list_model, "current_theme", return_value=theme):
+            hidden = view.viewport().grab().toImage()
+        xs = [
+            x for x in range(round(_button(view).left() * scale))
+            if any(image.pixel(x, y) != hidden.pixel(x, y)
+                   for y in range(round(FileListDelegate.ROW_HEIGHT * scale)))
+        ]
+        assert xs
+        return xs[0], xs[-1]
+
+    added = bounds(path_added="transparent")
+    removed = bounds(path_removed="transparent")
+    assert added[1] < removed[0]
+    return added, removed
 
 
 @pytest.mark.parametrize("theme", [DARK_THEME, LIGHT_THEME])

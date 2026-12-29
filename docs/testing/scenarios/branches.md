@@ -1,11 +1,31 @@
 # Ветки, синхронизация, stash и подмодули
 
-[План тестирования](../TEST_PLAN.md) · [Правила Undo и Redo](../../specs/undo-redo.md) · [SSH](remote-repositories.md)
+[План тестирования](../TEST_PLAN.md) · [Ветки](../../specs/branches.md) · [Stash](../../specs/commits.md) · [Подмодули](../../specs/git-tools.md) · [Undo и Redo](../TEST_PLAN.md#undo-и-redo) · [SSH](remote-repositories.md)
 
 ## Локальные и удалённые ветки
 
+### Переключение ветки и коммита
+
+Для обычного checkout повторите [сценарии проверки рабочей папки](worktrees.md#безопасный-checkout-ветки-и-коммита).
+Проверьте возврат в detached HEAD и отказ при занятой ветке, смене ветки
+на том же SHA, изменении целевой вершины или скрытых правках индекса
+с флагами `assume-unchanged` и `skip-worktree`. Отдельно проверяйте
+[подтверждаемый сброс к удалённой ветке](../../architecture/decisions/0001-reset-to-remote.md).
+
+### Совместное удаление веток
+
+В [проверках с двумя bare-репозиториями](../../../tests/viewmodels/test_safe_branch_deletion.py)
+удалить локальную ветку и её upstream синхронно и через фоновое обновление.
+Проверить отказ при смене сессии, неизменность ветки на другом сервере
+и восстановление локального SHA и настроек через Undo при отказе сервера.
+
 ### Виды локальных веток и избранное
 
+- В `tests/ui/test_safe_branch_deletion.py` назначить upstream `refs/remotes/mirror/topic`,
+  затем сменить его на `refs/heads/mirror/topic`. До обновления меню соответствует
+  старому снимку. После обновления в нём нет пункта совместного удаления веток.
+- В `tests/ui/test_left_panel.py` переключить HEAD извне перед запуском rebase.
+  Проверить, что повторный checkout уже активной ветки не выполняется.
 - `tests/ui/test_branch_folders.py` проверяет вложенные и одноимённые папки,
   восстановление выбора, отрисовку полных путей и перенос веток в обоих режимах.
 - `tests/ui/test_branch_view_mode.py` проверяет применение настройки при запуске
@@ -17,12 +37,22 @@
 
 ### Drag-and-drop и submenu в LeftPanel (`tests/ui/test_left_panel.py`)
 
-- **`_BRANCH_KIND_MIME` payload:** `panel.mimeData([remote_row])` кладёт plain-text имя ветки + UTF-8 encoded `_KIND_REMOTE_BRANCH` в кастомном MIME формате `application/x-git-py-branch-kind`. Используется drop-handler'ом для различения source kind.
-- Флаг `ItemIsDragEnabled` разрешает перенос удалённых веток. Папки и заголовки групп перетаскивать нельзя.
-- **Drop с remote source на local target:** drop `origin/feature` на local `topic` → mock `merge_branch` ловит вызов с `source="feature"` (нормализованный), а `fetch_and_checkout_remote_branch("origin/feature")` вызвался первым. Тест: `test_drop_from_remote_branch_fetches_then_merges`.
-- **Submenu `Merge <name> into...`:** контекст-меню локальной ветки содержит `QAction` с `setMenu()` (submenu). В submenu — все другие локальные ветки (кроме self). Click по `main` в submenu триггерит `merge_branch(name, target="main", no_ff=True)`.
-- **Submenu `Rebase <name> onto...`:** симметрично для rebase, click триггерит `_rebase_drop(source, target, _KIND_LOCAL_BRANCH)`.
-- **Submenu от remote source:** `panel._remote_branch_actions("origin/from-upstream")` содержит `Merge origin/from-upstream into...` submenu. Click по `main` в нём → mock `fetch_and_checkout_remote_branch("origin/from-upstream")` первый, потом `merge_branch("from-upstream", "main", True)`. Тест: `test_submenu_pick_for_remote_source_fetches_first`.
+1. Перетащить удалённую ветку. В данных MIME ожидаются текстовое имя
+   и тип ветки в UTF-8 (`application/x-git-py-branch-kind`).
+   Папки и заголовки групп перетаскивать нельзя.
+2. В `test_drop_from_remote_branch_fetches_then_merges` перенести
+   `origin/feature` на локальную `topic`. До успешного Fetch и checkout
+   не должно быть вызова Merge. Затем ожидается ровно один вызов
+   `merge_branch("feature", target="topic", no_ff=True)`.
+3. В контекстном меню локальной ветки выбрать `Merge <name> into...`
+   и `Rebase <name> onto...`. Список содержит остальные локальные ветки.
+   Для Merge в `main` сверить источник, цель и `no_ff=True`. Для Rebase
+   проверить checkout исходной ветки, если она ещё не активна.
+4. В `test_submenu_pick_for_remote_source_fetches_first` выбрать
+   `Merge origin/from-upstream into...` → `main`. Проверить Fetch с полным
+   именем, отсутствие слияния до завершения checkout и локальное имя
+   `from-upstream` при слиянии. В [проверке с bare](../../../tests/viewmodels/test_main_viewmodel_remotes.py)
+   сверить обоих родителей после фонового обновления снимка.
 
 ### Межпанельный drag и прокрутка (2026-09-30)
 
@@ -36,12 +66,20 @@ drop после подгрузки выбирает правильную цел�
 
 ### Reset-to-remote и no-ff merge (`tests/viewmodels/test_main_viewmodel_remotes.py`, `tests/ui/test_left_panel.py`)
 
-- **`reset_local_branch_to_remote` happy path (create case):** нет локальной ветки → пушится branch на origin → вызов → fetch + create + checkout, HEAD оказывается на новом коммите.
-- Если локальная ветка опережает удалённую, после подтверждения сброса `FetchAndCheckoutCommand(force=True)` через `CommandProcessor` переносит её на актуальную вершину remote. Проверить HEAD, отсутствие дополнительного merge-коммита и восстановление ссылок при Undo. Отброшенные незакоммиченные правки при этом не восстанавливаются.
-- **`reset_local_branch_to_remote` error paths:** без репо / без remote-branch в имени (`"not-a-remote-name"`) / во время `_is_busy` → `error_occurred.emit(str)` без модификации репо.
-- **Double-click на remote без локальной ветки:** пушится `feature` на origin → `panel.itemDoubleClicked.emit(origin_feature_node, 0)` → `fetch_and_checkout_remote_branch` вызывается, `reset_local_branch_to_remote` НЕ вызывается.
-- **Double-click на remote с локальной веткой + диалог Yes:** `QMessageBox.question` mock возвращает `Yes` → `reset_local_branch_to_remote` вызывается с правильным именем, fetch+checkout НЕ вызываются напрямую.
-- **Double-click на remote с локальной веткой + диалог No:** mock возвращает `No` (default button) → ничего не вызывается (ни fetch, ни reset).
+1. Опубликовать `feature` в тестовом bare. При отсутствии локальной
+   одноимённой ветки двойной щелчок выполняет Fetch и checkout.
+   Отдельно вызвать `reset_local_branch_to_remote("origin/feature")`
+   и проверить создание локальной ветки на полученной вершине.
+2. Повторить двойной щелчок, когда локальная ветка опережает удалённую.
+   Ответ No по умолчанию сохраняет состояние. При согласии проверяется
+   `FetchAndCheckoutCommand(force=True)`. Сверить HEAD с вершиной remote
+   и отсутствие дополнительного слияния. При Undo восстанавливаются ссылки.
+   [Явно отброшенные правки](../../architecture/decisions/0001-reset-to-remote.md)
+   восстановить через Undo нельзя.
+3. Повторить сброс без открытого репозитория, с именем `not-a-remote-name`
+   и во время записи. Ожидается `error_occurred(str)` без изменения Git.
+4. Сравнить обычное слияние в Core и слияние из меню по
+   [проверкам fast-forward и no-ff](../../../tests/core/test_merge_no_ff.py).
 
 ## Stash All и выбор Pull после аудита GitKraken
 
@@ -60,10 +98,32 @@ drop после подгрузки выбирает правильную цел�
    Проверить родителей, сохранность чужих файлов, конфликт, Continue и Abort
    после открытия заново. Проверить отказ Rebase для опубликованной истории.
    После нового коммита на сервере Redo должен вернуть прежний локальный SHA.
-5. Сверить [снимки обеих тем](../../../../!researches/gitkraken/analysis/after/sync/index.html).
+5. Сверить [снимки обеих тем](../TEST_PLAN.md#визуальные-примеры) (`sync`).
    Регрессии находятся в `core/test_reviewed_stash.py`, `ui/test_wip_safety.py`,
    `core/test_pull_strategies.py`, `viewmodels/test_pull_review.py`,
    `ui/test_pull_dialog.py` и `ui/test_pull_workflow.py` внутри `tests/`.
+
+## Восстановление файлов и записей stash
+
+В `tests/viewmodels/test_stash_commands.py` и `tests/viewmodels/test_main_viewmodel_stash.py`
+проверяются следующие сценарии.
+
+1. Выполнить Apply и Pop для нескольких путей. Подготовить новую версию
+   одного файла, затем ещё раз изменить его. Undo отклоняется. Сверить индекс,
+   рабочие байты, остальные файлы группы, список stash и оба стека.
+2. По отдельности изменить индекс, режим, наличие файла, ветку при том же HEAD
+   и исходную запись stash. Проверить отказ и сохранность изменений. При
+   конфликте применения проверить, что запись осталась и индекс содержит
+   конфликтующие версии.
+3. Прервать Undo Pop при записи второго файла. Сверить состояние после отказа,
+   повторить Undo и проверить единственную восстановленную запись. Вставить
+   новый stash и выполнить Redo. Новая запись должна сохраниться.
+4. Создать две записи. Выполнить Drop `stash@{1}`, Undo и Redo. Повторить с
+   дополнительной записью, исчезнувшим и дублированным OID. При сбое
+   `git stash store` убедиться, что шаг остался доступен для Undo.
+5. Применить один файл и группу. Сверить индекс и рабочие файлы до и после
+   Undo и Redo. Повторить с неизвестным и изменённым файлом в середине
+   списка. Первый путь должен сохраниться без изменений.
 
 ## Частичный сбой stash (2026-09-19)
 
@@ -99,4 +159,4 @@ drop после подгрузки выбирает правильную цел�
    палитру, переход в отдельную вкладку, сохранность черновика и повторный
    переход без дубликата. При сравнении из F02 поменять стороны, проверить
    коммиты и патч подмодуля, неизменность обоих HEAD и сравнения родителя.
-   Сверить с [галереей F13](../../../../!researches/gitkraken/analysis/after/submodules/index.html).
+   Сверить с [галереей F13](../TEST_PLAN.md#визуальные-примеры) (`submodules`).

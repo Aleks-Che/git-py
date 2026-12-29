@@ -713,12 +713,6 @@ def build_graph(
                 merging_lanes.append((fl, color))
 
             for ml, _ in merging_lanes:
-                if ml > max_lane:
-                    max_lane = ml
-            if fork_main_lane > max_lane:
-                max_lane = fork_main_lane
-
-            for ml, _ in merging_lanes:
                 if ml < len(lanes):
                     lanes[ml] = None
                     color_assigner.release_lane(ml)
@@ -732,6 +726,8 @@ def build_graph(
             # rewrites ``lanes``, so the pre-parent state must be
             # captured here.
             connector_active_lanes = list(lanes)
+            while connector_active_lanes and connector_active_lanes[-1] is None:
+                connector_active_lanes.pop()
 
         # --- determine colour index ---
         color_branch = color_branch_at_tip.get(commit.sha)
@@ -935,15 +931,18 @@ def build_graph(
                 connector_active_lanes,
                 oid_color_index,
                 lane_color_index,
-                max_lane,
+                max(max(fork_lanes), len(connector_active_lanes) - 1),
             )
             fork_merging_lanes = list(merging_lanes)
 
-        if lane > max_lane:
-            max_lane = lane
+        # A closed lane preserves the global scroll range but needs no
+        # trailing EMPTY cells. Keep internal gaps so column indices stay
+        # stable. Appending a new lane reuses the same first free index.
+        while lanes and lanes[-1] is None:
+            lanes.pop()
+        row_max_lane = max(lane, len(lanes) - 1)
         for _, pl, _, _, _ in parent_lanes:
-            if pl > max_lane:
-                max_lane = pl
+            row_max_lane = max(row_max_lane, pl)
 
         # Detect lane merge
         lane_merge: tuple[int, int] | None = None
@@ -960,7 +959,7 @@ def build_graph(
             lanes,
             oid_color_index,
             lane_color_index,
-            max_lane,
+            row_max_lane,
             fork_lane_set=fork_lane_set,
             fork_lane_colors=fork_lane_colors,
         )
@@ -1176,6 +1175,9 @@ def build_graph(
                     ):
                         cells[prev_idx] = CellInfo.pipe(prev.pipe_color_index)
 
+        while cells and cells[-1].cell_type == CellType.EMPTY:
+            cells.pop()
+        max_lane = max(max_lane, (len(cells) - 1) // 2)
         branch_names = oid_to_branches.get(commit.sha, [])
         is_head = head_oid is not None and head_oid == commit.sha
 
@@ -1272,9 +1274,10 @@ def build_graph(
             if uncommitted_lane > max_lane:
                 max_lane = uncommitted_lane
 
-            # Ensure all nodes have enough cells
-            required_cells = (max_lane + 1) * 2
-            for node in nodes:
+            # Only rows on the WIP-to-HEAD path need the WIP column.
+            required_cells = uncommitted_lane * 2 + 1
+            for i in range(head_node_idx + 1):
+                node = nodes[i]
                 while len(node.cells) < required_cells:
                     node.cells.append(CellInfo.empty())
 
@@ -1429,7 +1432,7 @@ def _build_row_cells(
     if fork_lane_colors is None:
         fork_lane_colors = {}
 
-    cells = [CellInfo.empty() for _ in range((max_lane + 1) * 2)]
+    cells = [CellInfo.empty() for _ in range(max_lane * 2 + 1)]
 
     # Vertical lines for active lanes
     for lane_idx, lane_oid in enumerate(active_lanes):
@@ -1645,7 +1648,7 @@ def _build_fork_connector_cells(
       up arm) reads as the own branch's colour;
     * the rightmost ``MERGE_LEFT`` bend carries its child's colour.
     """
-    cells = [CellInfo.empty() for _ in range((max_lane + 1) * 2)]
+    cells = [CellInfo.empty() for _ in range(max_lane * 2 + 1)]
 
     merging_lane_nums = sorted(ml for ml, _ in merging_lanes)
     first_merge_color = merging_lanes[0][1] if merging_lanes else main_color
@@ -1732,7 +1735,10 @@ def _find_empty_lane(lanes: list[str | None]) -> int | None:
 
 def graph_to_dicts(layout: GraphLayout) -> list[dict]:
     """Serialise a :class:`GraphLayout` to plain dicts for Qt signals."""
-    return [n.to_dict() for n in layout.nodes]
+    rows = [n.to_dict() for n in layout.nodes]
+    if rows:
+        rows[0]["max_lane"] = layout.max_lane
+    return rows
 
 
 # ---------------------------------------------------------------------------

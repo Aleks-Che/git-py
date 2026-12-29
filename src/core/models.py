@@ -79,6 +79,8 @@ class BranchInfo:
     upstream_sha: str | None = None
     ahead: int | None = None
     behind: int | None = None
+    # Distinguish refs/remotes/origin/main from a local refs/heads/origin/main.
+    upstream_ref: str | None = None
 
 
 @dataclass

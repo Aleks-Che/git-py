@@ -10,6 +10,8 @@ from src.viewmodels.git_command import GitCommand
 
 
 class _SelectionCommand(GitCommand):
+    background = True
+
     action: partial_patch.Action
 
     def __init__(

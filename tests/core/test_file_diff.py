@@ -44,6 +44,22 @@ def test_full_patch_maps_every_separated_change_once(committed_repo):
         assert changes(full) == changes(compact)
 
 
+@pytest.mark.parametrize("interactive_history", ["sha256"], indirect=True)
+def test_sha256_unstaged_diff_preserves_stat_metadata(interactive_history):
+    root, git = interactive_history
+    git("config", "diff.autoRefreshIndex", "true")
+    (root / "copied").write_bytes((root / "one").read_bytes())
+    git("update-index", "--add", "--cacheinfo", "100644", git("rev-parse", ":one"), "copied")
+    index = root / ".git/index"
+    before = index.read_bytes()
+    manager = RepositoryManager(str(root))
+    try:
+        assert not workdir_file_diff(manager, "copied")
+        assert index.read_bytes() == before
+    finally:
+        manager.close()
+
+
 def test_only_selected_delta_materializes_patch():
     class Diff:
         deltas = [

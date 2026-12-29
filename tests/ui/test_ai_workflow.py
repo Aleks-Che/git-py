@@ -65,6 +65,7 @@ def test_commit_after_external_commit_and_background_refresh(
     if stage_in_client:
         assert panel._stage_all_button.isEnabled()
         panel._stage_all_button.click()
+        qtbot.waitUntil(lambda: not vm.is_busy())
     assert not vm.commit_panel_view_model().unstaged_paths()
     assert set(vm.commit_panel_view_model().staged_files()) == {
         "hello.txt", "added.txt", "deleted.txt",
@@ -93,6 +94,7 @@ def test_commit_after_external_commit_and_background_refresh(
     assert not vm.command_processor().can_undo
     assert panel._commit_button.isEnabled()
     panel._commit_button.click()
+    qtbot.waitUntil(lambda: not vm.is_busy())
 
     fresh = pygit2.Repository(str(root))
     commit = fresh.head.peel()

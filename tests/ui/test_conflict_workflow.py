@@ -87,6 +87,7 @@ def test_conflict_panel_shows_files_and_merge_completes(
 
     vm.resolve_conflict("hello.txt", "resolved\n")
 
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert vm.conflict_state() is None
     assert panel.isHidden()
     assert not is_merge_in_progress(committed_repo)
@@ -120,6 +121,7 @@ def test_conflict_editor_routes_to_vm(
     editor.set_result_text("resolved via editor\n")
     editor._on_mark_resolved()
 
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert vm.conflict_state() is None
     assert not is_merge_in_progress(committed_repo)
     assert (Path(committed_repo.path) / "hello.txt").read_text() == (
@@ -227,6 +229,7 @@ def test_conflict_abort_rolls_back_merge(
 
     window._on_conflict_abort("merge")
 
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert vm.conflict_state() is None
     assert not is_merge_in_progress(committed_repo)
     assert committed_repo.head_commit.sha == pre_merge_sha
@@ -241,13 +244,7 @@ def test_conflict_abort_rolls_back_merge(
 def test_resolved_merge_undo_redo_roundtrip(
     committed_repo: RepositoryManager,
 ) -> None:
-    """execute → conflict → resolve → complete → Undo ×2 → Redo.
-
-    Finding 8: undoing a merge that was finished via conflict
-    resolution used to be a no-op.  Now the completion is its own
-    command on the stack, so Undo rewinds the merge commit and Redo
-    re-attempts the merge (landing back in the conflict UI).
-    """
+    """One undo cancels the completed merge. Redo restores the same resolved commit."""
     _ensure_app()
     _build_conflict(committed_repo)
     pre_merge_sha = committed_repo.head_commit.sha
@@ -269,22 +266,9 @@ def test_resolved_merge_undo_redo_roundtrip(
     assert not is_merge_in_progress(committed_repo)
     assert dict(committed_repo.repo.status()) == {}
 
-    # Undo #2: the original merge command — nothing left to abort
-    # (the merge is already gone), HEAD stays consistent.
-    vm.undo()
-    assert committed_repo.head_commit.sha == pre_merge_sha
-
-    # Redo re-attempts the merge, which conflicts again: the VM must
-    # resurface the conflict state (not pretend success).
+    assert not vm.command_processor().can_undo
     vm.redo()
-    state = vm.conflict_state()
-    assert state is not None
-    assert state["operation"] == "merge"
-    assert "hello.txt" in state["conflicting_paths"]
-
-    # Resolving again completes the merge; the stale redo entry for
-    # the old completion is gone (execute clears the redo stack).
-    vm.resolve_conflict("hello.txt", "resolved again\n")
+    assert committed_repo.head_commit.sha == merge_sha
     assert vm.conflict_state() is None
     assert len(_head_commit(committed_repo).parent_ids) == 2
     assert not is_merge_in_progress(committed_repo)
@@ -383,7 +367,7 @@ def test_continue_operation_reports_remaining_conflicts(
     "outcome",
     [
         "completed", "repeat_refresh", "rebase", "read_error", "switched",
-        "external_commit", "unresolved",
+        "external_commit", "unresolved", "replaced_merge",
     ],
 )
 def test_continue_click_during_repository_refresh(
@@ -391,6 +375,14 @@ def test_continue_click_during_repository_refresh(
 ) -> None:
     """An activation refresh must not swallow Continue or run it twice."""
     _build_conflict(committed_repo)
+    if outcome == "replaced_merge":
+        create_branch(committed_repo, "second")
+        checkout_branch(committed_repo, "second")
+        (Path(committed_repo.path) / "other.txt").write_bytes(b"second\n")
+        committed_repo.repo.index.add("other.txt")
+        committed_repo.repo.index.write()
+        commit_changes(committed_repo, "second", stage_all=False)
+        checkout_branch(committed_repo, "main")
     if outcome == "rebase":
         checkout_branch(committed_repo, "feature")
     window = MainWindow()
@@ -446,6 +438,11 @@ def test_continue_click_during_repository_refresh(
         elif outcome == "external_commit":
             complete_merge(committed_repo, "feature")
             external_head = committed_repo.head_commit.sha
+        elif outcome == "replaced_merge":
+            assert _external_git(committed_repo, "merge", "--abort").returncode == 0
+            assert _external_git(
+                committed_repo, "merge", "--no-ff", "--no-commit", "second",
+            ).returncode == 0
         release.set()
         qtbot.waitUntil(
             lambda: not vm._active_workers and not vm.is_busy() and not vm._refresh_pending,
@@ -462,12 +459,21 @@ def test_continue_click_during_repository_refresh(
                 assert committed_repo.repo.head.shorthand == "feature"
             else:
                 assert len(_head_commit(committed_repo).parent_ids) == 2
-            assert len(vm.command_processor().undo_stack_snapshot()) == history_size + 1
+            expected = history_size + 1 if outcome == "rebase" else history_size
+            assert len(vm.command_processor().undo_stack_snapshot()) == expected
         elif outcome == "external_commit":
             assert errors == []
             assert committed_repo.head_commit.sha == external_head
             assert vm.conflict_state() is None
             assert panel.isHidden()
+            assert len(vm.command_processor().undo_stack_snapshot()) == history_size
+        elif outcome == "replaced_merge":
+            second = committed_repo.repo.lookup_branch("second").target
+            assert vm.conflict_state()["source"] == str(second)
+            assert _external_git(committed_repo, "rev-parse", "MERGE_HEAD").stdout.strip() == (
+                str(second).encode()
+            )
+            assert committed_repo.head_commit.sha == original_head
             assert len(vm.command_processor().undo_stack_snapshot()) == history_size
         else:
             assert committed_repo.head_commit.sha == original_head
@@ -483,6 +489,7 @@ def test_continue_click_during_repository_refresh(
                 assert committed_repo.head_commit.sha == original_head
                 assert is_merge_in_progress(committed_repo)
                 panel._continue_btn.click()
+                qtbot.waitUntil(lambda: not vm.is_busy())
                 assert vm.conflict_state() is None
                 assert panel.isHidden()
             elif outcome == "unresolved":
@@ -680,6 +687,7 @@ def test_external_merge_is_detected_and_resolved_inline(qtbot, committed_repo, d
     editor.theirs_check.click()
     assert editor.result_text() == "feature hi\n"
     editor._on_mark_resolved()
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert vm.conflict_state() is None
     assert not is_merge_in_progress(committed_repo)
     assert len(committed_repo.repo.head.peel().parent_ids) == 2
@@ -721,6 +729,7 @@ def test_inline_drafts_survive_file_switch_refresh_and_back(qtbot, committed_rep
     window._on_conflict_resolve("second.txt")
     assert editor.result_text() == "feature hi\n"
     editor._on_mark_resolved()
+    qtbot.waitUntil(lambda: not vm.is_busy())
     assert vm.conflict_state() is None and not vm._conflict_editors
     assert (Path(committed_repo.path) / "hello.txt").read_text() == "first draft\n"
     assert (Path(committed_repo.path) / "second.txt").read_text() == "feature hi\n"
@@ -753,6 +762,7 @@ def test_inline_editor_closes_when_operation_disappears(qtbot, committed_repo, e
     if external_action == "resolve":
         assert window._conflict_panel._files.count() == 0
         window._conflict_panel._continue_btn.click()
+        qtbot.waitUntil(lambda: not vm.is_busy())
     assert vm.conflict_state() is None
     window.close()
 
@@ -821,6 +831,7 @@ def test_binary_conflict_can_be_resolved_inline(qtbot, committed_repo):
     assert editor.is_binary()
     editor._accept_theirs_btn.click()
     editor._on_mark_resolved()
+    qtbot.waitUntil(lambda: not window._main_vm.is_busy())
     assert window._main_vm.conflict_state() is None
     assert (Path(committed_repo.path) / "hello.txt").read_bytes() == b"\x00feature"
     window.close()

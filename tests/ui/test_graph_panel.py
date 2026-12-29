@@ -8,11 +8,16 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pygit2
+import pytest
+from PySide6.QtCore import Qt
+from src.core.remote.repository import RemoteRepositoryManager
 from src.core.repository import RepositoryManager
 from src.ui.widgets.graph_panel import GraphTableWidget
 from src.viewmodels.graph_viewmodel import GraphViewModel
+from src.viewmodels.remote_repository_viewmodel import RemoteSnapshot, _RemoteGraphViewModel
 
 
 def _make_linear_repo(path: Path, count: int) -> RepositoryManager:
@@ -51,6 +56,85 @@ def test_scroll_to_bottom_loads_next_page(qtbot, tmp_git_repo: Path) -> None:
 
     assert vm.history_limit == 20
     assert len(panel._rows) == 20
+
+
+def test_reflog_count_excludes_wip_and_menu_uses_snapshot(
+    qtbot, tmp_git_repo: Path, monkeypatch,
+) -> None:
+    manager = _make_linear_repo(tmp_git_repo, 3)
+    tip = manager.repo.head.target
+    head = manager.repo.head.peel().parent_ids[0]
+    manager.repo.reset(head, pygit2.GIT_RESET_SOFT)
+    graph = GraphViewModel(manager, history_limit=2)
+    panel = GraphTableWidget(graph)
+    qtbot.addWidget(panel)
+    panel.resize(1100, 400)
+    panel.show()
+    graph.reveal_commit(str(tip), include_head=True)
+    assert len(panel._rows) == 3  # WIP and two real commits
+    assert panel._truncation_label.toolTip() == "Showing 2 of 3 commits"
+    panel._truncation_label.linkActivated.emit("load-more")
+    assert len(panel._rows) == 4 and panel._truncation_label.isHidden()
+
+    def no_git(*args):
+        pytest.fail("A context menu must only use the graph snapshot")
+
+    monkeypatch.setattr(manager, "head_info", no_git)
+    monkeypatch.setattr(manager, "can_revert_commit", no_git)
+    monkeypatch.setattr(graph, "repository", no_git)
+    menu = panel._build_node_menu(str(tip), "commit")
+    assert next(a for a in menu.actions() if a.text() == "Revert commit").isEnabled()
+    actions = panel._build_branch_menu_actions(
+        {"display": "feature", "full_name": "feature", "is_remote": False},
+    )
+    assert "Merge feature into main" in [a.text() for a in actions]
+
+
+@pytest.mark.parametrize("ssh", [False, True])
+def test_compact_graph_scroll_and_branch_hit(qtbot, committed_repo, ssh):
+    repo = committed_repo.repo
+    head = repo.head.peel()
+    for i in range(32):
+        repo.create_commit(
+            f"refs/heads/f{i}", head.author, head.committer, f"feature {i}",
+            head.tree_id, head.parent_ids,
+        )
+    graph = _RemoteGraphViewModel() if ssh else GraphViewModel(committed_repo)
+    panel = GraphTableWidget(graph)
+    qtbot.addWidget(panel)
+    panel.resize(800, 420)
+    panel.show()
+    if ssh:
+        remote = MagicMock(spec=RemoteRepositoryManager)
+        remote.get_all_history.return_value = committed_repo.get_all_history()
+        remote.head_info.return_value = committed_repo.head_info()
+        remote.branches = committed_repo.branches
+        remote.tags, remote.stash_list = [], []
+        remote.get_status.return_value = []
+        rows, error = GraphViewModel._compute_graph(remote)
+        assert error is None
+        graph.apply(RemoteSnapshot(
+            remote, rows, {"local_branches": remote.branches}, {}, remote.head_info(),
+            "", len(rows), 500,
+        ))
+    else:
+        graph.refresh_graph()
+
+    assert panel._rows[0]["max_lane"] == 32
+    assert len(panel._rows[0]["cells"]) == 1
+    bar = panel._h_scrollbars[1]
+    assert bar.maximum() > 0
+    far = next(row for row in panel._rows if row["lane"] == 32)
+    graph.scroll_to_commit_requested.emit(far["sha"])
+    assert bar.value() > 0
+    name = far["branch_refs"][0]["name"]
+    key = (far["sha"], name)
+    qtbot.waitUntil(lambda: key in panel._branch_chip_rects)
+    center = panel._branch_chip_rects[key]["rect"].center()
+    pos = center.toPoint() if hasattr(center, "toPoint") else center
+    with qtbot.waitSignal(panel.checkout_branch_requested) as emitted:
+        qtbot.mouseDClick(panel, Qt.LeftButton, pos=pos)
+    assert emitted.args == [name]
 
 
 def test_scroll_away_from_bottom_does_not_load(qtbot, tmp_git_repo: Path) -> None:

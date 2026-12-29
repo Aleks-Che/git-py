@@ -119,6 +119,27 @@ def test_actions_stay_centred_when_search_wraps_and_window_expands(qtbot) -> Non
         assert bar.width() > bar.textMargins().right() + 60
 
 
+def test_compact_search_reserves_query_space_with_wide_native_controls(qtbot):
+    from src.ui.widgets.search_bar import SearchBar
+
+    bar = SearchBar()
+    qtbot.addWidget(bar)
+    bar.setStyleSheet("QToolButton { padding: 2px 8px; }")
+    bar.set_filters("Current branch")
+    bar.show_position(1, 3, scanned=500, more=True, limit=500)
+    bar.show()
+    qtbot.waitExposed(bar)
+    for width in (398, 266, 398):
+        bar.setFixedWidth(width)
+        QApplication.processEvents()
+        assert bar.width() > bar.textMargins().right() + 60
+        buttons = (bar._previous, bar._next, bar._more, bar._filters, bar._clear)
+        assert all(b.isVisible() and b.width() >= b.fontMetrics().horizontalAdvance(b.text())
+                   for b in buttons)
+        assert bar._counter.x() >= width - bar.textMargins().right()
+        assert all(a.geometry().right() < b.x() for a, b in pairwise(buttons))
+
+
 def test_badges_follow_actual_upstream_and_publish_does_not_move_buttons(
     qtbot, qapp, committed_repo, tmp_path,
 ):

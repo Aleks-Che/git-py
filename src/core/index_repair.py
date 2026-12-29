@@ -2,46 +2,14 @@
 from __future__ import annotations
 
 import os
-import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pygit2
 
-from src.core.exceptions import GitError, GitNotInstalledError
+from src.core.exceptions import GitError
+from src.core.index_batch import run_index_git as _git
 from src.core.repository import RepositoryManager, unwrap
-
-
-def _git(repo: pygit2.Repository, index: Path, args: list[str]) -> bytes:
-    env = os.environ.copy()
-    for key in (
-        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
-        "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS",
-        "GIT_ICASE_PATHSPECS",
-    ):
-        env.pop(key, None)
-    env["GIT_INDEX_FILE"] = str(index)
-    try:
-        result = subprocess.run(
-            [
-                "git", "--no-optional-locks", "--literal-pathspecs",
-                "-c", "core.splitIndex=false", f"--git-dir={repo.path}",
-                f"--work-tree={repo.workdir}", *args,
-            ],
-            cwd=repo.workdir, env=env, capture_output=True, check=False, timeout=30,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-    except FileNotFoundError as exc:
-        raise GitNotInstalledError("`git` CLI is not in PATH.") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise GitError("Repair File Status timed out after 30s.") from exc
-    except OSError as exc:
-        raise GitError(f"Cannot repair file status: {exc}") from exc
-    if result.returncode:
-        message = result.stderr.decode("utf-8", errors="replace").strip()
-        raise GitError(f"Cannot repair file status: {message}")
-    return result.stdout
 
 
 def _staged_content(repo: pygit2.Repository, index: Path) -> tuple[bytes, bytes]:

@@ -154,6 +154,28 @@ class RepositoryManager:
         head = self.repo.head
         return str(head.target), head.shorthand
 
+    def refresh_index(self) -> None:
+        """Synchronize this handle after a different handle changed the index."""
+        if self.cli or self.is_bare:
+            return
+        try:
+            self.repo.index.read(force=True)
+        except (OSError, ValueError, pygit2.GitError) as exc:
+            raise GitError(f"Cannot refresh index: {exc}") from exc
+
+    def can_revert_commit(self) -> bool:
+        """Snapshot eligibility for the graph menu. Commands revalidate on execution."""
+        if not self.is_open or self.cli or self.is_bare:
+            return False
+        try:
+            repo = self.repo
+            return (
+                not repo.head_is_unborn and not repo.head_is_detached
+                and repo.state() == pygit2.GIT_REPOSITORY_STATE_NONE
+            )
+        except pygit2.GitError:
+            return False
+
     def head_contains_file(self, path: str) -> bool:
         if self.cli:
             entry = self.head_info()[0] and self.cli.git("ls-tree", "-z", "HEAD", "--", path)
@@ -360,8 +382,12 @@ class RepositoryManager:
             ahead: int | None = None
             behind: int | None = None
             try:
+                upstream_ref = branch.upstream_name
+            except (KeyError, ValueError, pygit2.GitError):
+                upstream_ref = None
+            try:
                 up = branch.upstream
-            except (ValueError, pygit2.GitError):
+            except (KeyError, ValueError, pygit2.GitError):
                 up = None
             if up is not None:
                 try:
@@ -384,6 +410,7 @@ class RepositoryManager:
                     upstream=upstream_name,
                     target_sha=str(branch.target),
                     upstream_sha=upstream_sha,
+                    upstream_ref=upstream_ref,
                     ahead=ahead,
                     behind=behind,
                 ),
@@ -568,7 +595,7 @@ class RepositoryManager:
             result.append(self._to_commit_info(commit))
         return result
 
-    def _collect_all_tip_oids(self) -> set[pygit2.Oid]:
+    def _collect_all_tip_oids(self, extra_tips: list[str] | None = None) -> set[pygit2.Oid]:
         """Return the set of OIDs reachable from every local/remote/tag tip.
 
         R3.1 (P2): shared between :meth:`get_all_history` (which
@@ -609,6 +636,7 @@ class RepositoryManager:
                 # Git also permits tags on trees and blobs. Passing their
                 # object IDs to revwalk.push would break the entire graph.
                 continue
+        tip_oids.update(pygit2.Oid(hex=sha) for sha in extra_tips or ())
         return tip_oids
 
     def get_all_history(
@@ -640,53 +668,54 @@ class RepositoryManager:
         ``extra_tips`` includes detached sibling-worktree HEADs in the same
         topological walk without creating or moving any references.
         """
-        if self.cli:
-            tips = self.cli.all_tips() + [self.cli.resolve(tip) for tip in extra_tips or ()]
-            return self.cli.history(tips, max_count)
         if max_count <= 0:
             return []
-        try:
-            tip_oids = self._collect_all_tip_oids()
-            tip_oids.update(pygit2.Oid(hex=sha) for sha in (extra_tips or []))
-            if not tip_oids:
-                return []
+        rows, _ = self._read_history(max_count, extra_tips, count_remaining=False)
+        return rows
 
+    def count_all_history(self, *, extra_tips: list[str] | None = None) -> int:
+        """Count unique commits reachable from the same roots as get_all_history."""
+        _, total = self.get_history_window(0, extra_tips=extra_tips)
+        return total
+
+    def get_history_window(
+        self, max_count: int, *, extra_tips: list[str] | None = None,
+    ) -> tuple[list[CommitInfo], int]:
+        """Read a graph page and the remaining commit count from one tip snapshot."""
+        return self._read_history(max_count, extra_tips, count_remaining=True)
+
+    def _read_history(
+        self, max_count: int, extra_tips: list[str] | None, *, count_remaining: bool,
+    ) -> tuple[list[CommitInfo], int]:
+        try:
+            if self.cli:
+                tips = self.cli.all_tips(extra_tips)
+                rows = self.cli.history(tips, max_count)
+                remaining = 0
+                if count_remaining and len(rows) >= max_count:
+                    remaining = max(0, self.cli.count_history(tips) - len(rows))
+                return rows, remaining
+
+            tip_oids = self._collect_all_tip_oids(extra_tips)
+            if not tip_oids:
+                return [], 0
             revwalk = self.repo.walk(None, SORT_TOPOLOGICAL_TIME)
             for tip in tip_oids:
                 revwalk.push(tip)
-
-            result: list[CommitInfo] = []
+            # Continue the very same walk to count hidden commits. A ref that
+            # moves during loading cannot change the denominator of this page.
+            rows: list[CommitInfo] = []
+            remaining = 0
             for commit in revwalk:
-                if len(result) >= max_count:
+                if len(rows) < max_count:
+                    rows.append(self._to_commit_info(commit))
+                elif count_remaining:
+                    remaining += 1
+                else:
                     break
-                result.append(self._to_commit_info(commit))
-            return result
+            return rows, remaining
         except (pygit2.GitError, ValueError, KeyError) as exc:
             raise GitError(f"Cannot read repository history: {exc}") from exc
-
-    def count_all_history(self) -> int:
-        """Return the total number of commits reachable from any tip.
-
-        R3.1 (P2): used by the graph view to decide whether the
-        history was truncated by :meth:`get_all_history`'s
-        ``max_count`` cap.  Walks the **full** DAG (no cap) — for
-        the repositories the app targets (5 000–50 000 commits) this
-        is fast because libgit2 deduplicates ancestors internally.
-
-        Returns ``0`` when no tips exist.
-        """
-        if self.cli:
-            return int(self.cli.text("rev-list", "--count", *self.cli.all_tips(), "--"))
-        tip_oids = self._collect_all_tip_oids()
-        if not tip_oids:
-            return 0
-        revwalk = self.repo.walk(None, SORT_TOPOLOGICAL_TIME)
-        for tip in tip_oids:
-            revwalk.push(tip)
-        count = 0
-        for _commit in revwalk:
-            count += 1
-        return count
 
     def get_commit(self, sha: str) -> CommitInfo:
         """Resolve any revision (``HEAD``, branch name, short SHA, full SHA) to a commit."""

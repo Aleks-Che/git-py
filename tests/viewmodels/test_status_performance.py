@@ -2,6 +2,8 @@
 from pathlib import Path
 from threading import get_ident
 
+import pygit2
+import pytest
 from src.core.repository import RepositoryManager
 from src.viewmodels.graph_viewmodel import GraphViewModel
 from src.viewmodels.main_viewmodel import MainViewModel
@@ -36,10 +38,17 @@ def test_graph_uses_supplied_status_even_when_empty(committed_repo, monkeypatch)
     assert not any(row["sha"] == "WIP" for row in rows)
 
 
+@pytest.mark.parametrize("operation", ["open", "fetch", "auto_fetch"])
 def test_background_load_reads_each_checkout_once(
-    qtbot, committed_repo, linked_worktree, tmp_path, monkeypatch,
+    operation, qtbot, committed_repo, linked_worktree, tmp_path, monkeypatch,
 ):
+    bare = tmp_path / "origin.git"
+    pygit2.init_repository(str(bare), bare=True)
+    remote = committed_repo.repo.remotes.create("origin", str(bare))
+    remote.push(["refs/heads/main"])
     for manager in (committed_repo, linked_worktree):
+        if operation == "auto_fetch" and manager is committed_repo:
+            continue
         (Path(manager.path) / "hello.txt").write_bytes(b"dirty\n")
     vm = MainViewModel(async_enabled=True, config_path=tmp_path / "settings.json")
     vm.set_repository(committed_repo, refresh=False)
@@ -59,9 +68,19 @@ def test_background_load_reads_each_checkout_once(
             calls.append((path, get_ident()))
         return original(manager)
 
+    def unexpected_reload():
+        pytest.fail("Opening and fetching must not reread the GUI index")
+
+    monkeypatch.setattr(committed_repo, "refresh_index", unexpected_reload)
     monkeypatch.setattr(RepositoryManager, "get_raw_status", read)
     try:
-        vm.load_repository_data()
+        if operation == "open":
+            vm.load_repository_data()
+        elif operation == "fetch":
+            vm.fetch_changes("origin")
+        else:
+            vm._on_auto_fetch_tick()
+        assert vm.is_busy()
         qtbot.waitUntil(lambda: not vm._active_workers, timeout=10000)
         assert errors == []
         assert len(calls) == 2
@@ -69,7 +88,8 @@ def test_background_load_reads_each_checkout_once(
             Path(committed_repo.path).resolve(), Path(linked_worktree.path).resolve(),
         }
         assert all(thread != gui_thread for _, thread in calls)
-        assert vm.commit_panel_view_model().unstaged_paths() == ["hello.txt"]
+        expected = [] if operation == "auto_fetch" else ["hello.txt"]
+        assert vm.commit_panel_view_model().unstaged_paths() == expected
         assert vm.graph_view_model().other_worktrees()[0].count == 1
     finally:
         vm.stop_worktree_refresh()

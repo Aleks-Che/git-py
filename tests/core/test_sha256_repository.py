@@ -7,11 +7,43 @@ from src.core.file_history import read_file_history, read_file_revision
 from src.core.models import FileChange, FileStatus
 from src.core.operations import add_remote, fetch, list_remotes, push
 from src.core.repository import RepositoryManager
+from src.core.sha256_repository import Sha256Repository
 from src.core.staged_diff import read_staged_snapshot, staged_identity
 
 
 def git(path, *args):
     return subprocess.check_output(["git", "-C", str(path), *args]).decode().strip()
+
+
+def test_sha256_history_and_count_share_detached_tips(repo256):
+    for message in ("root", "middle", "tip"):
+        git(repo256, "commit", "--allow-empty", "-m", message)
+    tip = git(repo256, "rev-parse", "HEAD")
+    git(repo256, "reset", "--soft", "HEAD~1")
+    manager = RepositoryManager(str(repo256))
+    assert manager.count_all_history() == 2
+    tips = [tip, tip]
+    history = manager.get_all_history(extra_tips=tips)
+    assert history[0].sha == tip
+    assert manager.count_all_history(extra_tips=tips) == len(history) == 3
+
+
+def test_sha256_page_and_count_keep_the_same_tips_if_a_ref_moves(repo256, monkeypatch):
+    for message in ("root", "initial"):
+        git(repo256, "commit", "--allow-empty", "-m", message)
+    manager = RepositoryManager(str(repo256))
+    expected = manager.head_info()[0]
+    original = Sha256Repository.history
+
+    def move_head_after_log(self, tips, limit):
+        history = original(self, tips, limit)
+        git(repo256, "commit", "--allow-empty", "-m", "racing commit")
+        return history
+
+    monkeypatch.setattr(Sha256Repository, "history", move_head_after_log)
+    rows, remaining = manager.get_history_window(1)
+    assert [row.sha for row in rows] == [expected] and remaining == 1
+    assert manager.head_info()[0] != expected
 
 
 def test_sha256_history_and_refs(repo256, tmp_path_factory):
@@ -68,7 +100,10 @@ def test_sha256_remote_with_matching_format(repo256, tmp_path_factory):
     branch = next(b for b in mgr.branches if b.is_head)
     assert branch.ahead == branch.behind == 0
     assert branch.upstream_sha == git(remote, "rev-parse", "HEAD")
-    tracking = next(b for b in mgr.branches if b.is_remote)
+    assert branch.upstream_ref == "refs/remotes/origin/main"
+    # Recent Git versions also fetch the symbolic origin/HEAD alias.
+    git(repo256, "remote", "set-head", "origin", "main")
+    tracking = next(b for b in mgr.branches if b.is_remote and b.name == "origin/main")
     assert tracking.name == tracking.upstream == "origin/main"
     assert tracking.target_sha == branch.upstream_sha
     bare = RepositoryManager(str(remote))

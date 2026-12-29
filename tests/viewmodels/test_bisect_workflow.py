@@ -45,6 +45,7 @@ def test_single_mutation_private_handle_and_locked_history(qtbot, background, mo
     vm = main.bisect
     processor = main.command_processor()
     main.create_branch("keep")
+    _idle(qtbot, main)  # The branch mutation schedules a background refresh.
     previous = processor.peek_undo_command()
     assert previous is not None
     original = git("rev-parse", "HEAD")
@@ -128,7 +129,9 @@ def test_external_start_before_poll_blocks_checkout_and_history(qtbot, backgroun
     main, _, _, git, errors = background
     processor = main.command_processor()
     main.create_branch("keep")
+    _idle(qtbot, main)
     previous = processor.peek_undo_command()
+    assert previous is not None
     git("bisect", "start", "HEAD", "HEAD~3", "--")
     proposed = git("rev-parse", "HEAD")
     assert not processor.bisect_active

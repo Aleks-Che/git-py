@@ -212,9 +212,11 @@ def test_complete_merge_command_execute_routes_through_complete_merge(tmp_path: 
     assert str(manager.repo.head.target) == pre_head_sha
 
 
-def test_development_rules_documents_exemptions() -> None:
-    """docs/architecture/DEVELOPMENT_RULES.md must list the operations outside GitCommand."""
+def test_development_rules_documents_history_policy() -> None:
+    """The exceptions list has been replaced by explicit command history rules."""
     rules = Path(__file__).resolve().parents[2] / "docs" / "architecture" / "DEVELOPMENT_RULES.md"
     text = rules.read_text(encoding="utf-8")
-    for op in ("_move_branch_ref", "delete_file_from_disk", "apply_stash_file", "stage_file"):
-        assert op in text, f"Missing exemption for {op}"
+    assert not hasattr(MainViewModel, "_move_branch_ref")
+    for command in ("ChangeIndexCommand", "DeleteFilesCommand", "ApplyStashFilesCommand",
+                    "AbortMergeCommand", "LocalCloneCommand"):
+        assert command in text

@@ -71,6 +71,50 @@ def test_empty_history_with_uncommitted() -> None:
     assert n.cells[0].cell_type == CellType.COMMIT
 
 
+@pytest.mark.parametrize("wip", [None, 1])
+def test_wide_fork_preserves_every_drawn_cell_without_padding_the_tail(wip):
+    """100 one-commit branches above a common 4900-commit trunk."""
+    def oid(i):
+        return f"{i:040x}"
+
+    commits = [
+        _c(oid(i), [oid(min(i - 1, 4900))] if i > 1 else [], ts=i)
+        for i in range(5000, 0, -1)
+    ]
+    branches = [
+        _b("main" if not j else f"feature-{j}", oid(5000 - j), is_head=j == 0)
+        for j in range(100)
+    ]
+    layout = build_graph(commits, branches, head_commit_sha=oid(5000), uncommitted_count=wip)
+    rows = graph_to_dicts(layout)
+    assert rows[0]["max_lane"] == layout.max_lane == 99
+    assert sum(len(row["cells"]) for row in rows) == 15098 + bool(wip)
+    if wip:
+        assert layout.nodes[0].cells == [CellInfo.commit(UNCOMMITTED_COLOR_INDEX)]
+    nodes = layout.nodes[int(bool(wip)):]
+    # Compare every original coordinate, including the colours of both
+    # segments at a junction. Only the unused right-hand padding disappears.
+    colors = [n.color_index for n in nodes[:100]]
+    for lane, node in enumerate(nodes[:100]):
+        assert node.lane == lane
+        expected = []
+        for previous in colors[:lane]:
+            expected.extend([CellInfo.pipe(previous), CellInfo.empty()])
+        assert node.cells == [*expected, CellInfo.commit(colors[lane])]
+
+    fork = nodes[100]
+    assert fork.lane == 0
+    expected = []
+    for lane in range(99):
+        color = colors[lane + 1]
+        junction = CellType.TEE_UP if lane else CellType.TEE_RIGHT
+        expected.append(CellInfo(junction, color_index=color, pipe_color_index=colors[lane]))
+        expected.append(CellInfo.horizontal(color) if lane < 98 else CellInfo.empty())
+    assert fork.cells == [*expected, CellInfo.merge_left(colors[-1])]
+    for node in nodes[101:]:
+        assert node.lane == 0 and node.cells == [CellInfo.commit(colors[0])]
+
+
 def test_single_commit() -> None:
     commits = [_c("a" * 40, ts=1)]
     layout = build_graph(commits, [])
@@ -2856,7 +2900,7 @@ def test_merge_with_off_window_second_parent_branches_to_bottom() -> None:
     ]
     layout = build_graph(commits, [])
     m_node, a_node = layout.nodes
-    assert len(a_node.cells) >= 4, "the dangling parent must keep a lane"
+    assert len(a_node.cells) == 3, "the dangling parent keeps its lane without a trailing gap"
     # Merge row: the second parent's lane starts with a branch corner.
     bend_cells = [
         (col, cell) for col, cell in enumerate(m_node.cells)

@@ -7,12 +7,19 @@ on:
 
 jobs:
   test:
-    name: lint + test (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: lint + test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    env:
+      QT_QPA_PLATFORM: offscreen
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ["3.10", "3.11", "3.12"]
+        include:
+          - os: windows-latest
+            python-version: "3.12"
 
     steps:
       - uses: actions/checkout@v4
@@ -23,20 +30,105 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      - name: Install libgit2 (pygit2 native dep)
+      - name: Install Git and Qt runtime libraries
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgit2-dev
+          sudo apt-get install -y libgit2-dev libegl1 libgl1 libopengl0 libxkbcommon0 \
+            libdbus-1-3 libfontconfig1 fonts-dejavu-core
 
       - name: Install package
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          python -m pip install -e ".[dev]"
+
+      - name: Set a test identity for Git CLI operations on the runner
+        run: |
+          git config --global user.name "Git test runner"
+          git config --global user.email "git-test@example.invalid"
 
       - name: Lint (ruff)
-        run: ruff check src/ tests/
+        run: python -m ruff check src/ tests/
 
-      - name: Test (pytest, offscreen Qt)
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: pytest -v --tb=short
+      - name: Ubuntu regression suite
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # Run the desktop integration checks first, then collect all remaining modules.
+          desktop=(
+            tests/ui/test_toolbar_icons.py tests/ui/test_wip_safety.py
+            tests/viewmodels/test_worktree_refresh.py tests/ui/test_main_window_toolbar.py
+            tests/ui/test_repo_bar_widget.py tests/ui/test_file_row_columns.py
+            tests/ui/test_left_panel.py
+          )
+          suite=(python -m pytest -v --tb=short -m "not ssh_live" --junitxml=results.xml)
+          "${suite[@]}" "${desktop[@]}" 2>&1 | tee pytest.log
+          mv results.xml desktop.xml
+          "${suite[@]}" "${desktop[@]/#/--ignore=}" 2>&1 | tee pytest.log
+
+      - name: Windows regression suite
+        if: runner.os == 'Windows'
+        run: >-
+          python -m pytest -v --tb=short -m "not ssh_live" --junitxml=results.xml
+          tests/core/test_file_deletion.py
+          tests/core/test_index_batch.py
+          tests/core/test_operations.py
+          tests/core/test_stash_failures.py
+          tests/core/test_sha256_repository.py
+          tests/core/test_remote_transport.py
+          tests/core/test_remote_sequences.py
+          tests/viewmodels/test_branch_commands.py
+          tests/viewmodels/test_branch_worktree_checkout.py
+          tests/viewmodels/test_command_execution.py
+          tests/viewmodels/test_commit_command.py
+          tests/viewmodels/test_commit_detail_async.py
+          tests/viewmodels/test_commit_hooks.py
+          tests/viewmodels/test_commit_panel_viewmodel.py
+          tests/viewmodels/test_main_viewmodel_merge.py
+          tests/viewmodels/test_main_viewmodel_remotes.py
+          tests/viewmodels/test_r3_2.py
+          tests/viewmodels/test_reflog.py
+          tests/viewmodels/test_review_followup.py
+          tests/viewmodels/test_safe_branch_deletion.py
+          tests/viewmodels/test_sha256_commands.py
+          tests/viewmodels/test_stash_commands.py
+          tests/viewmodels/test_status_performance.py
+          tests/ui/test_ai_workflow.py
+          tests/ui/test_branch_worktree_checkout.py
+          tests/ui/test_commit_panel.py
+          tests/ui/test_conflict_workflow.py
+          tests/ui/test_qt_lifecycle_r2_6.py
+          tests/ui/test_pull_workflow.py
+          tests/ui/test_repo_sessions.py
+          tests/ui/test_repo_tab_close.py
+          tests/ui/test_repository_actions.py
+          tests/ui/test_safe_branch_deletion.py
+          tests/ui/test_stop_tracking.py
+
+      - name: Annotate failing tests
+        if: failure()
+        shell: python
+        run: |
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          if not Path("results.xml").exists() and Path("pytest.log").exists():
+              # pytest-qt can fail during initialization, before JUnit is available.
+              lines = Path("pytest.log").read_text(encoding="utf-8", errors="replace").splitlines()
+              detail = " ".join(lines[-5:])[-1400:].replace("%", "%25")
+              print(f"::error::pytest startup or collection failed. {detail}")
+          if Path("results.xml").exists():
+              cases = list(ElementTree.parse("results.xml").iter("testcase"))
+              failures = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
+              by_module = {}
+              for case in failures:
+                  module = case.get("classname", "").replace(".", "/") + ".py"
+                  for error in case:
+                      if error.tag in ("failure", "error"):
+                          detail = f"{case.get('name')}: {error.get('message', '')[:420]}"
+                          by_module.setdefault(module, []).append(" ".join(detail.splitlines()))
+              if len(by_module) > 10:
+                  print(f"::error::{len(failures)} failures in {' '.join(by_module)[:2000]}")
+              for module, problems in by_module.items():
+                  line = " | ".join(problems)[:2800].replace("%", "%25")
+                  print(f"::error file={module}::{line}")

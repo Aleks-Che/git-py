@@ -268,6 +268,7 @@ def test_local_pop_follows_selected_stash_if_another_client_changes_the_list(
         stash_drop(committed_repo, 2)
     remaining = [entry.sha for entry in committed_repo.stash_list if entry.sha != selected]
     window._action_stash_pop.trigger()
+    qtbot.waitUntil(lambda: not window.main_view_model().is_busy())
     if removed:
         assert not committed_repo.get_status()
         assert not window._action_stash_pop.isEnabled()

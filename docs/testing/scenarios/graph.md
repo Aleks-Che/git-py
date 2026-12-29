@@ -1,19 +1,32 @@
 # Граф коммитов и метки веток
 
-[План тестирования](../TEST_PLAN.md) · [Спецификация графа](../../specs/graph.md) · [Worktree](worktrees.md) · [Производительность](../performance.md)
+[План тестирования](../TEST_PLAN.md) · [Спецификация графа](../../specs/graph.md) · [Worktree](worktrees.md) · [Замеры раскладки и памяти](../performance.md#c-время-и-память-графа)
 
 При изменении раскладки проверьте ячейки в Core, данные ViewModel и пиксели виджета.
 Для воспроизведения подходят синтетические истории из тестов. Исходные репозитории
-и SHA ниже помогают опознать примеры.
+и SHA ниже помогают опознать примеры. Для ручной сверки доступен
+[вывод ячеек](../../../tools/dump_graph_cells.py). Передайте путь к тестовой
+копии и префиксы SHA. Глубину в 6000 коммитов меняет `GIT_PY_DUMP_LIMIT`.
+
+## TC-GRAPH-WIDTH-01
+
+1. В [тесте широкой истории](../../../tests/core/test_graph_v2.py)
+   `test_wide_fork_preserves_every_drawn_cell_without_padding_the_tail` создать
+   цепочку из 4900 коммитов и 100 дочерних вершин. Сверить координаты, типы
+   и цвета каждого участка с WIP и без WIP. Максимальная дорожка равна 99.
+   Ниже развилки каждая строка имеет одну ячейку. Без WIP их всего 15 098.
+2. В [тестах виджета](../../../tests/ui/test_graph_panel.py)
+   `test_compact_graph_scroll_and_branch_hit` проверить горизонтальную прокрутку
+   до крайней дорожки и двойной щелчок по её метке локально и на снимке SSH.
+   Сверить имя ветки в сигнале. Открытие меню читает готовый снимок без Git.
 
 ## TC-GRAPH-COLOR-01
 
 **Цвет ветки на старом tip (2026-09-20).** Новая ветка не перекрашивает историю исходной.
 
 Автотест: `tests/viewmodels/test_branch_color_workflow.py::test_redesign_creation_preserves_dev_history_through_branch_workflow`.
-Включён в обычный запуск pytest и существующий CI. Использует отдельный
-временный Git-репозиторий; создание ветки, checkout и commit проходят через
-`CommandProcessor`, после каждого шага проверяется сигнал `graph_updated`.
+Во временном репозитории создание ветки, checkout и commit проходят через
+`CommandProcessor`. После каждого шага проверяется сигнал `graph_updated`.
 
 1. Создать 10 последовательных коммитов на `dev`. Все коммиты имеют цвет `dev`.
 2. Создать `redesign` на последнем коммите. Обе метки видны на нём,
@@ -29,18 +42,9 @@
    собственный цвет `redesign`, отличный от `dev`; общая история сохраняет
    цвет `dev`. Возврат на `dev` не меняет цвета и указатели веток.
 
-Проверка чувствительности: при подстановке прежнего `build_graph` только в память
-процесса тест падает на шаге 4: старые коммиты получают `#B8945C` (`redesign`)
-вместо `#1A5924` (`dev`). На исправленном алгоритме проходит весь сценарий.
-
-Отдельный запуск:
-
-```powershell
-$env:QT_QPA_PLATFORM = "offscreen"
-python -m pytest tests/viewmodels/test_branch_color_workflow.py -v
-```
-
-Дополнительные проверки цветов и отрисовки:
+При стандартной палитре на шаге 4 прежняя история должна оставаться
+зелёной (`#1A5924` для `dev`). Появление `#B8945C` от `redesign` у старых
+коммитов указывает на ошибку. Дополнительно проверьте цвета в Core и UI.
 
 - `tests/core/test_branch_color_continuity.py`: метка `redesign` на предыдущем
   коммите не перекрашивает продолжающуюся историю `dev` или ветки с обычным
@@ -72,7 +76,6 @@ python -m pytest tests/viewmodels/test_branch_color_workflow.py -v
    не зависит от checkout, маркеров и порядка независимых веток в истории.
 5. Защита прежнего поведения: именованные родители merge сохраняют свои цвета,
    включая именованного первого родителя за несколькими коммитами без меток.
-   Сценарий `dev`/`redesign` из TC-GRAPH-COLOR-01 также должен проходить.
 
 Автотесты:
 
@@ -84,9 +87,8 @@ python -m pytest tests/viewmodels/test_branch_color_workflow.py -v
   настоящий временный репозиторий, создание ветки/checkout/commit/merge через
   `CommandProcessor`, данные ViewModel и пиксели вертикали/ответвления.
 
-Все 12 комбинаций основного Core-кейса падают на прежнем алгоритме: точка
-ответвления получает зелёный индекс 0 вместо синего 1. После исправления
-проходят вместе с контрольным кейсом именованного родителя и четырьмя UI-сценариями.
+В стандартной палитре индекс цвета точки ответвления равен 1 (`main`).
+Проверьте все сочетания параметров вместе с [предыдущим сценарием](#tc-graph-color-01).
 
 ## TC-GRAPH-WIP-02
 
@@ -115,14 +117,10 @@ python -m pytest tests/viewmodels/test_branch_color_workflow.py -v
 не прекращается на короткой первой строке и сохраняет пересекаемые вертикали.
 Двухцветный relay-bend имеет дополнительный горизонтальный выход: он не должен
 заменяться обычным TEE, поэтому для него сохранён обход.
-Все репозитории в интеграционных тестах временные; пользовательские worktree
-не изменяются. Новые проверки входят в обычный `python -m pytest`.
-Проверена чувствительность всех 14 сценариев: на прежнем `graph_v2`, подставленном
-только в память отдельного процесса, все 14 падают; на исправленном коде проходят.
+Для отдельного прогона [настройте окружение](../TEST_PLAN.md#запуск) и выполните команду.
 
-```powershell
-$env:QT_QPA_PLATFORM = "offscreen"
-python -m pytest tests/core/test_wip_graph_regression.py tests/viewmodels/test_wip_graph_regression.py tests/ui/test_wip_graph_regression.py -v
+```sh
+python -m pytest -v tests/core/test_wip_graph_regression.py tests/viewmodels/test_wip_graph_regression.py tests/ui/test_wip_graph_regression.py
 ```
 
 ## Связность stash на графе (2026-09-19)
@@ -137,41 +135,58 @@ python -m pytest tests/core/test_wip_graph_regression.py tests/viewmodels/test_w
   чистая папка сохраняет связь, исходный HEAD и содержимое архива.
 - `tests/ui/test_stash_graph_regression.py`: пиксельные проверки всей вертикали
   от stash до основания и отсутствия лишних линий сверху, с WIP и без него.
-  Запуск этих трёх интеграционных сценариев на прежнем алгоритме даёт падения
-  по смещению колонки и прозрачным пикселям в разрыве.
 
 ## Branch-чипы и popup (`tests/ui/test_graph_widget.py`)
 
-- **Collapse:** 3 ветки на одном коммите → 1 priority-чип + `▼ +N` badge; проверка через `_branch_chip_rects` (cache ровно на N записей, primary — нужного имени) + pixel-level тест `_draw_branch_column` (только один чип закрашен).
-- **Приоритеты:** HEAD-ветка побеждает reachable; recently-created уходит в бакет `2` и не перебивает исходную. Проверяется через `MainViewModel.create_branch` + перерисовку графа.
-- **Local vs remote-only стиль:** заливка для локальных, outline для remote-only (без локального дубликата) — проверка пикселей внутри `_branch_chip_rects`.
-- **Same-name remote подавление:** `origin/main` не появляется в `branch_refs` если локальный `main` есть (проверка `_branch_chip_rects.keys()`).
-- **`origin/HEAD` подавление:** `refs/remotes/origin/HEAD` не появляется в cache чипов и не показывается в popup.
-- **Hover-popup:** debounce 220 ms → список всех веток; клик → `checkout_branch_requested` с full ref name; double-click — то же самое (autocomplete-style).
-- **Skip-when-single:** если после фильтрации дублей в строке осталась <2 веток, popup не открывается (`widget._branch_popup is None`). Тест: `test_branch_popup_skipped_when_only_one_branch_visible` (прямой вызов `_show_branch_popup`) и `test_branch_popup_hover_timer_skipped_for_single_visible` (через `_on_hover_popup_timer` + `chip['hidden_count'] == 0`).
-- **Авто-закрытие popup:** `leaveEvent` → таймер 160 ms → `widget._branch_popup is None` + `popup.isVisible() is False`.
-- **Popup следует за окном:** `widget.move(+200, 0)` + `QEvent.Move` → popup.x смещается на ту же дельту.
-- **Глобальный фильтр мыши:** `QApplication.installEventFilter` ловит `MouseMove` за пределами popup+чипа → закрытие.
-- **Drag-and-drop:** `QDrag` с MIME `application/x-git-py-branch-chip` → drop на другой чип → сигнал `branch_dropped_on_branch`; тест проверяет, что эмитятся `merge_branch_requested`/`rebase_branch_requested` (merge с `no_ff=True`). `setAcceptDrops(True)` уже в `__init__` — без него Qt тихо отбрасывает drop, тест ловит эту регрессию.
-- **Right-click context menu:** правый клик по чипу открывает то же merge/rebase меню (через `_build_branch_menu_actions`); тесты проверяют, что для local-чипа есть `Merge <X> into <Y>` + `Rebase <X> onto <Y>` + `Create Branch Here` + `Copy branch name` + `Copy commit sha`, а для remote-чипа — то же самое минус `Create Branch Here`.
-- **Chip rect cache по `(row_sha, display)`:** ключи не должны сталкиваться между local `main` и remote `origin/main` на одном коммите (раньше был bug: cache брал только display-name, оба записи перезаписывались).
-- **Inline «Create Branch Here»:** правый клик на локальном чипе → `QLineEdit` появляется над чипом; Enter → `create_branch_here_requested(sha, name)`; Escape/потеря фокуса → закрытие без действия.
+1. Разместить три ветки на одном коммите. Сверить снимок и кэш
+   `_branch_chip_rects`. Видны одна метка и `▼ +N`, в кэше учтены все
+   ветки по паре `(row_sha, display)`. HEAD имеет приоритет, новая ветка
+   после `create_branch` не вытесняет исходную. Проверить локальную
+   заливку и контур ветки, существующей только на сервере.
+2. Добавить `origin/main` при локальной `main` и `origin/HEAD`. Оба имени
+   должны отсутствовать в списке меток и всплывающем окне. При единственной
+   оставшейся ветке окно не открывается. Проверить прямой вызов и таймер
+   наведения (`test_branch_popup_skipped_when_only_one_branch_visible`
+   и `test_branch_popup_hover_timer_skipped_for_single_visible`).
+3. Навести мышь на группу веток. После задержки 220 мс отображается список.
+   При перемещении основного окна список сдвигается на ту же величину.
+   Одиночный и двойной щелчок передают полное имя ветки через
+   `checkout_branch_requested`. Проверить закрытие при выходе мыши
+   за пределы списка и метки, в том числе по таймеру 160 мс.
+4. Перетащить метку на другую ветку с MIME `application/x-git-py-branch-chip`.
+   Проверить приём drop, сигнал `branch_dropped_on_branch`, выбор Merge
+   с `no_ff=True` и Rebase. Повторить [между панелями](branches.md#межпанельный-drag-и-прокрутка-2026-09-30).
+5. Открыть [контекстное меню метки](../../../src/ui/widgets/graph_actions.py)
+   правой кнопкой. Сверить Checkout, View reflog и копирование полного имени.
+   При наличии SHA доступны Create tag here и Copy commit sha. У локальной
+   ветки дополнительно есть Merge, Rebase, Create branch here и при наличии SHA
+   Add worktree. Merge и Rebase недоступны на текущей ветке и при detached HEAD.
+6. Выбрать Create branch here. Поле ввода должно появиться над меткой.
+   Enter отправляет `create_branch_here_requested(sha, name)`.
+   Escape и потеря фокуса закрывают поле без создания ветки.
 
 ## Цвета bridge pipe и fork connector (`tests/ui/test_graph_widget.py`, `tests/core/test_graph_v2.py`)
 
 Цвет горизонтального ответвления и цвет вертикали между строками проверяются раздельно.
 
-**Fork connector — цвет merging lane.** Проверить, что при одном ответвлении ячейки `TEE_RIGHT` / `HORIZONTAL` / `HORIZONTAL_PIPE` / `MERGE_LEFT` на строке форк-точки используют `stash_color_index` (или color merging lane), а не `root_color_index`.
+**Цвет ответвления.** При одном ответвлении горизонтальная линия в ячейках
+`TEE_RIGHT`, `HORIZONTAL`, `HORIZONTAL_PIPE` и `MERGE_LEFT` использует цвет
+дочерней ветки, для stash это `stash_color_index`.
+
 - `test_stash_fork_connector_uses_merging_branch_colour` (UI): строит репо с root + стэш, проверяет что у всех fork-cells в root row `c == stash_color_index`.
 - `test_fork_connector_single_child_corridor_uses_child_colour` (core): прямой unit на `_build_fork_connector_cells(main_lane=0, main_color=1, merging_lanes=[(2, 2)])` — `TEE_RIGHT.color_index == 2` (merging), `pipe_color_index == 1` (main), `MERGE_LEFT.color_index == 2`.
 - `test_fork_connector_multiple_merges_priority_relay` (core): `merging_lanes=[(2, 2), (4, 3)]` — `TEE_RIGHT` использует первый цвет. Вертикаль `TEE_UP` сохраняет его, горизонталь справа и `MERGE_LEFT` получают второй.
 - `test_fork_connector_main_lane_uses_main_colour_when_no_merges` (core): без форков main-lane = PIPE в `main_color`.
 
-**Fork-overlay priority.** При наложении `fork_merging_cells` на строку коммита уже существующие `BRANCH_*`, `MERGE_*` и `CROSS` не должны перезаписываться горизонталью fork-коннектора. Это сохраняет направление вертикали у merge/source-связи.
-- Визуальная регрессия для `gpt-researcher`, merge `6c75117`. В выводе `python tools/dump_graph_cells.py <repo> 6c75117` проверить `BRANCH_LEFT c=11` в колонке исходной ветки и продолжение линии вниз.
-- Проверка Core (`test_fork_keeps_horizontal_connector_when_cross_cell_present` и `test_fork_merge_cross_keeps_both_colours`). если `_build_row_cells` уже поставил `BRANCH_LEFT` / `BRANCH_RIGHT` / `MERGE_LEFT` / `MERGE_RIGHT` / `CROSS` в `cells[fci]`, overlay из `fork_merging_cells[fci]` обязан пропустить эту клетку.
+**Пересечения.** При добавлении горизонтали в `fork_merging_cells`
+проверьте сохранение направления вертикали.
 
-**Bridge pipe — цвет предыдущей строки.** Проверить, что вертикаль между строками наследует цвет ячейки предыдущей строки на том же lane, а не текущей.
+- Визуальная регрессия для `gpt-researcher`, merge `6c75117`. В выводе `python -m tools.dump_graph_cells <repo> 6c75117` проверить `BRANCH_LEFT c=11` в колонке исходной ветки и продолжение линии вниз.
+- Проверка Core (`test_fork_keeps_horizontal_connector_when_cross_cell_present` и `test_fork_merge_cross_keeps_both_colours`). Если `_build_row_cells` уже поставил `BRANCH_LEFT` / `BRANCH_RIGHT` / `MERGE_LEFT` / `MERGE_RIGHT` / `CROSS` в `cells[fci]`, горизонталь должна пропустить эту ячейку.
+
+**Вертикаль между строками.** Проверьте, что цвет совпадает с цветом ячейки
+предыдущей строки на той же дорожке.
+
 - `test_lane_above_root_stays_in_root_branch_colour` (UI, pixel-level): репо root + стэш + WIP. Pixel-проба между bottom-of-stash и top-of-root показывает WIP-grey `(80, 80, 80)`, не main-blue. Внутри stash row lane 0 PIPE — WIP-grey (не main-blue).
 - `test_topmost_commit_does_not_draw_line_stub_into_empty_space` (UI, pixel-level): выше topmost коммита нет пиксельных артефактов в его lane.
 - `test_no_pipe_between_sibling_stash_and_unrelated_row_above` (UI, pixel-level): sibling-стэш не рисует вертикаль в несвязанную строку выше (включая несколько stash).
@@ -186,7 +201,7 @@ python -m pytest tests/core/test_wip_graph_regression.py tests/viewmodels/test_w
 - `test_merge_left_bend_no_foreign_half_cell_into_the_void`: слева от `MERGE_LEFT` не выживает чужая горизонталь родительского коннектора (sql-skill `460f62c`).
 - `test_merge_colour_owns_horizontal_up_to_cross`: весь спан коммит→`CROSS` — в цвете merge (второго родителя); цвет ветки — только вертикаль вверх (kilocode `9c0e4f76`).
 - `test_no_gap_between_cross_and_next_fork_bend`: между `CROSS` и следующим fork-изгибом нет дыры в колее (kilocode `9c0e4f76`, col 11).
-- Ручная верификация: `python tools/dump_graph_cells.py <repo> <sha>...` на `sql-skill` (`8ee78fc7`, `460f62cd`) и `kilocode` (`22149292`, `9c0e4f76`).
+- Ручная верификация: `python -m tools.dump_graph_cells <repo> <sha>...` на `sql-skill` (`8ee78fc7`, `460f62cd`) и `kilocode` (`22149292`, `9c0e4f76`).
 
 ## Аватары (`tests/core/test_avatar.py`)
 

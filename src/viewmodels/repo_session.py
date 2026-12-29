@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from src.core.repository import RepositoryManager
 from src.viewmodels.main_viewmodel import MainViewModel
 
 
@@ -23,6 +24,16 @@ class RepoSession(QObject):
     busy_changed = Signal(bool)
     drained = Signal()
     _retiring: set[RepoSession] = set()
+
+    @staticmethod
+    def open_local(path: str, *, initialize: bool = False) -> RepositoryManager:
+        """Validate a local checkout before creating or activating its tab."""
+        manager = RepositoryManager()
+        if initialize:
+            manager.init(path)
+        else:
+            manager.open(path)
+        return manager
 
     def __init__(
         self, key: str, parent: QObject | None = None, *, vm: MainViewModel | None = None,

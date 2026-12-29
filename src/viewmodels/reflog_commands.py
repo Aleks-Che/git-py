@@ -8,6 +8,8 @@ from src.viewmodels.commands import CreateBranchCommand
 
 
 class RecoverBranchCommand(CreateBranchCommand):
+    background = True
+
     def __init__(self, repo: RepositoryManager, name: str, sha: str) -> None:
         super().__init__(repo, name, sha.lower() if isinstance(sha, str) else sha)
         self._version: RecoveryVersion | None = None

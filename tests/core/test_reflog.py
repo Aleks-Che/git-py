@@ -113,6 +113,18 @@ def test_true_old_id_with_gaps_missing_objects_and_non_commit_values(committed_r
     assert page.next_cursor is None and not page.notice
 
 
+def test_legacy_odb_without_read_header_checks_exact_types(committed_repo):
+    repo = committed_repo.repo
+    sha = str(repo.head.target)
+    blob = str(repo.index["hello.txt"].id)
+    missing = "d" * 40
+    _log(committed_repo).write_bytes(_line(missing, sha) + _line(sha, blob))
+    page = read_reflog_page(committed_repo)
+    legacy_odb = SimpleNamespace(read=repo.odb.read)
+    manager = SimpleNamespace(cli=None, repo=SimpleNamespace(odb=legacy_odb))
+    assert reflog._available(manager, page.entries) == {sha}
+
+
 def test_missing_loose_commit_does_not_hide_older_sha1_entries(committed_repo, monkeypatch):
     repo = committed_repo.repo
     tip = repo.head.peel(pygit2.Commit)

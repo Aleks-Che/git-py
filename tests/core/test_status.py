@@ -73,6 +73,25 @@ def test_line_stats_for_unborn_partial_and_binary_files(request, repo_fixture):
         manager.close()
 
 
+def test_line_stats_cannot_rewrite_an_entry_restored_by_undo(committed_repo):
+    repo = committed_repo.repo
+    root = Path(repo.workdir)
+    repo.config["diff.autoRefreshIndex"] = True
+    data = b"staged content\n"
+    (root / "hello.txt").write_bytes(data)
+    # Restoring a blob by OID, like Undo of Stop Tracking, leaves stat fields
+    # empty. Git diff may otherwise take index.lock to update those fields.
+    repo.index.add(pygit2.IndexEntry("hello.txt", repo.create_blob(data), pygit2.GIT_FILEMODE_BLOB))
+    repo.index.write()
+    (root / "other.txt").write_bytes(b"unstaged file\n")
+    index = Path(repo.path) / "index"
+    before = index.read_bytes()
+    stats = read_panel_line_stats(repo.path, repo.workdir, committed_repo.get_raw_status())
+    assert stats.staged_by_path == {"hello.txt": (1, 1)}
+    assert stats.unstaged_by_path == {"other.txt": (1, 0)}
+    assert index.read_bytes() == before
+
+
 def test_line_stats_for_staged_rename_and_intent_to_add(committed_repo):
     root = Path(committed_repo.path)
     subprocess.run(["git", "-C", str(root), "mv", "hello.txt", "moved.txt"], check=True)

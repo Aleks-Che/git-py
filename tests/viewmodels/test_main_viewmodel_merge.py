@@ -21,8 +21,11 @@ The contract is the same as the other mutating verbs:
 """
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
+from threading import Event
 
+import pytest
 from PySide6.QtWidgets import QApplication
 from src.core.repository import RepositoryManager
 from src.viewmodels.main_viewmodel import MainViewModel
@@ -43,6 +46,145 @@ def _build_conflict(committed_repo: RepositoryManager) -> None:
     checkout_branch(committed_repo, "main")
     (Path(committed_repo.path) / "hello.txt").write_text("main side\n")
     commit_changes(committed_repo, "main side")
+
+
+def _git(repo, *args):
+    repo.release_handles()
+    return subprocess.run(
+        ["git", "-C", repo.path, "-c", "user.name=Tester",
+         "-c", "user.email=t@example.com", *args],
+        capture_output=True, check=True, timeout=15,
+    ).stdout.strip()
+
+
+@pytest.mark.parametrize("action", ["request_continue_operation", "abort_merge", "undo"])
+def test_continue_rejects_replaced_merge(committed_repo, action):
+    repo = committed_repo
+    _build_conflict(repo)
+    _git(repo, "switch", "-c", "second")
+    (Path(repo.path) / "other").write_bytes(b"second\n")
+    _git(repo, "add", "other")
+    _git(repo, "commit", "-m", "second")
+    _git(repo, "switch", "main")
+    head = _git(repo, "rev-parse", "HEAD")
+    vm = MainViewModel()
+    vm.set_repository(repo)
+    vm.merge_branch("feature")
+    assert vm.conflict_state()["source_oid"] == _git(repo, "rev-parse", "feature").decode()
+    _git(repo, "merge", "--abort")
+    _git(repo, "merge", "--no-commit", "--no-ff", "second")
+    second = _git(repo, "rev-parse", "second")
+    errors = []
+    vm.error_occurred.connect(errors.append)
+    getattr(vm, action)()
+    assert _git(repo, "rev-parse", "HEAD") == head
+    assert _git(repo, "rev-parse", "MERGE_HEAD") == second
+    assert _git(repo, "show", ":other") == b"second"
+    assert errors
+    if action != "undo":
+        assert vm.conflict_state()["source"] == second.decode()
+        assert vm.conflict_state()["conflicting_paths"] == []
+
+
+@pytest.mark.parametrize("operation", ["abort_merge", "complete_merge"])
+def test_merge_worker_rechecks_operation_before_writing(
+    committed_repo, operation, monkeypatch, qtbot,
+):
+    from src.core import operations
+
+    repo = committed_repo
+    _build_conflict(repo)
+    _git(repo, "switch", "-c", "second")
+    (Path(repo.path) / "other").write_bytes(b"second\n")
+    _git(repo, "add", "other")
+    _git(repo, "commit", "-m", "second")
+    _git(repo, "switch", "main")
+    head = _git(repo, "rev-parse", "HEAD")
+    vm = MainViewModel(async_enabled=True)
+    vm.set_repository(repo)
+    vm.merge_branch("feature")
+    qtbot.waitUntil(lambda: not vm.is_busy())
+    assert vm.conflict_state()["operation"] == "merge"
+    started, release = Event(), Event()
+    execute = getattr(operations, operation)
+
+    def wait_for_external_git(*args, **kwargs):
+        started.set()
+        assert release.wait(10)
+        return execute(*args, **kwargs)
+
+    errors = []
+    vm.error_occurred.connect(errors.append)
+    monkeypatch.setattr(operations, operation, wait_for_external_git)
+    try:
+        if operation == "abort_merge":
+            vm.abort_merge()
+        else:
+            vm.resolve_conflict("hello.txt", "resolved\n")
+        qtbot.waitUntil(started.is_set)
+        assert vm.is_busy()
+        vm.abort_merge()
+        assert len(errors) == 1 and "in progress" in errors[0]
+        _git(repo, "merge", "--abort")
+        _git(repo, "merge", "--no-commit", "--no-ff", "second")
+    finally:
+        release.set()
+        qtbot.waitUntil(lambda: not vm.is_busy())
+    assert len(errors) == 2
+    assert _git(repo, "rev-parse", "HEAD") == head
+    assert _git(repo, "rev-parse", "MERGE_HEAD") == _git(repo, "rev-parse", "second")
+    assert vm.conflict_state()["source"] == _git(repo, "rev-parse", "second").decode()
+    assert _git(repo, "show", ":other") == b"second"
+
+
+def test_merge_same_parents_different_target_is_stale(committed_repo):
+    repo = committed_repo
+    _build_conflict(repo)
+    head = _git(repo, "rev-parse", "HEAD")
+    vm = MainViewModel()
+    vm.set_repository(repo)
+    vm.merge_branch("feature")
+    _git(repo, "branch", "other")
+    _git(repo, "symbolic-ref", "HEAD", "refs/heads/other")
+    (Path(repo.path) / "hello.txt").write_bytes(b"resolved\n")
+    _git(repo, "add", "hello.txt")
+    vm.continue_operation()
+    assert vm.conflict_state()["target"] == "other"
+    assert _git(repo, "rev-parse", "main") == _git(repo, "rev-parse", "other") == head
+    assert _git(repo, "rev-parse", "MERGE_HEAD") == _git(repo, "rev-parse", "feature")
+    vm.continue_operation()
+    assert vm.conflict_state() is None
+    assert _git(repo, "rev-parse", "main") == head
+    assert _git(repo, "log", "-1", "--format=%P").split() == [
+        head, _git(repo, "rev-parse", "feature"),
+    ]
+
+
+@pytest.mark.parametrize("when", ["before_merge", "during_merge"])
+def test_abort_removes_only_matching_merge_and_preserves_redo(committed_repo, when):
+    from src.viewmodels.commands import CreateBranchCommand
+
+    repo = committed_repo
+    _build_conflict(repo)
+    vm = MainViewModel()
+    vm.set_repository(repo)
+    processor = vm.command_processor()
+    processor.execute(CreateBranchCommand(repo, "keep"))
+    undo_before = processor.undo_stack_snapshot()
+    if when == "during_merge":
+        vm.merge_branch("feature")
+    processor.execute(CreateBranchCommand(repo, "redo"))
+    assert processor.undo()
+    redo_before = processor.redo_stack_snapshot()
+    assert redo_before
+    if when == "before_merge":
+        vm.merge_branch("feature")
+    vm.abort_merge()
+    assert vm.conflict_state() is None
+    assert processor.undo_stack_snapshot() == undo_before
+    assert processor.redo_stack_snapshot() == redo_before
+    assert processor.redo()
+    assert _git(repo, "rev-parse", "redo") == _git(repo, "rev-parse", "keep")
 
 
 # ----- merge_branch -------------------------------------------------------

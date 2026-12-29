@@ -23,6 +23,7 @@ from src.core.exceptions import (
 )
 from src.core.remote.target import SshTarget
 from src.core.remote.transport import (
+    OPERATION_INFO,
     CompletedRemoteCommand,
     LocalTransport,
     SshTransport,
@@ -84,6 +85,49 @@ def test_local_and_remote_git_argv_match_for_explicit_path(ssh_run, monkeypatch)
         assert "ConnectTimeout=10" in default.args[0] and default.kwargs["timeout"] == 30
         assert default.kwargs["stdin"] == subprocess.DEVNULL and default.kwargs["input"] is None
     assert ssh_run.call_count == 3
+
+
+def test_operation_info_shell_preserves_names_lengths_and_nuls(tmp_git_repo, ssh_shell):
+    """Execute the generated POSIX program and inspect raw frames, including a zero length."""
+    root = tmp_git_repo.parent / "repo 'quoted' [abc] $(echo literal)"
+    tmp_git_repo.rename(root)
+    admin = root / ".git"
+    (admin / "rebase-merge").mkdir()
+    files = [
+        ("MERGE_HEAD", b""),
+        ("rebase-merge/head-name", "refs/heads/ветка-'%s'\n".encode()),
+        ("rebase-merge/git-rebase-todo", b"x" * (1024 * 1024)),
+    ]
+    for name, value in files:
+        (admin / name).write_bytes(value)
+    (admin / "rebase-merge/unlisted").write_bytes(b"not in the response")
+    expected = b"".join(
+        name.encode() + b"\0" + str(len(value)).encode() + b"\0" + value
+        for name, value in files
+    )
+    with SshTransport(SshTarget("example.invalid"), str(root), control_master=False) as remote:
+        actual = remote.run_batch([OPERATION_INFO, ["rev-parse", "--is-inside-work-tree"]])
+    assert len(ssh_shell) == 1
+    assert actual == [
+        CompletedRemoteCommand(expected, b"", 0), CompletedRemoteCommand(b"true\n", b"", 0),
+    ]
+    assert actual[:1] == LocalTransport(root).run_batch([OPERATION_INFO])
+
+
+@pytest.mark.parametrize("kind", ["oversized", "directory"])
+def test_operation_info_shell_rejects_unsafe_file(tmp_git_repo, ssh_shell, kind):
+    path = tmp_git_repo / ".git" / "MERGE_HEAD"
+    if kind == "oversized":
+        path.write_bytes(b"x" * (1024 * 1024 + 1))
+    else:
+        path.mkdir()
+    with SshTransport(
+        SshTarget("example.invalid"), str(tmp_git_repo), control_master=False,
+    ) as remote:
+        rejected, next_query = remote.run_batch([OPERATION_INFO, ["rev-parse", "--git-dir"]])
+    assert len(ssh_shell) == 1
+    assert rejected == CompletedRemoteCommand(b"", b"", 65)
+    assert next_query.returncode == 0 and next_query.stdout.strip()
 
 
 def test_missing_identity_cannot_silently_select_another_key(tmp_path, ssh_run):
