@@ -120,10 +120,13 @@ class FileChange:
     relative to the repository workdir (using forward slashes); ``status``
     is the resolved status. If a file is both staged and modified in the
     worktree, the staged (index) status wins — matching ``git status``.
+    Commit details can include (added, removed) line counts. A binary
+    file or a change loaded without statistics has no counts.
     """
 
     path: str
     status: FileStatus
+    line_stats: tuple[int, int] | None = None
 
 
 @dataclass

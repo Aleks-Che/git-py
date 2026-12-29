@@ -1,4 +1,4 @@
-"""Compact controls shared by the staging lists and the draft editor."""
+"""Compact controls shared by the staging lists, commit details and draft editor."""
 from __future__ import annotations
 
 from PySide6.QtCore import QEvent, QSize, Qt
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 
 from src.ui.icons import toolbar_icon
 from src.ui.widgets.button_motion import ButtonMotion
-from src.utils.theme import Theme, current_theme
+from src.utils.theme import Theme, current_theme, watch_theme
 
 
 def panel_button(name: str, *, text: str = "") -> QToolButton:
@@ -42,10 +42,59 @@ def set_chevron(button: QToolButton) -> None:
     button.setIcon(toolbar_icon(glyph, color=current_theme().text_dim))
 
 
+class CommitBarWidget(QWidget):
+    """Same branch placement for the working copy and a selected revision."""
+
+    def __init__(self, title: str, *actions: QToolButton) -> None:
+        super().__init__()
+        self.setObjectName("changesBar")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(10, 8, 7, 8)
+        layout.setSpacing(3)
+        self.title = QLabel(title)
+        self.title.setObjectName("changesTitle")
+        layout.addWidget(self.title)
+        layout.addSpacing(5)
+        self._icon = QLabel()
+        self.branch = QLabel()
+        self.branch.setObjectName("changesBranch")
+        self.branch.setTextFormat(Qt.TextFormat.PlainText)
+        self.branch.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self._icon)
+        layout.addWidget(self.branch, 1)
+        for action in actions:
+            layout.addWidget(action)
+        self._caption = ""
+        self.branch.installEventFilter(self)
+        self._apply_theme(current_theme())
+        watch_theme(self._apply_theme)
+
+    def _apply_theme(self, theme: Theme) -> None:
+        self._icon.setPixmap(toolbar_icon("branch", color=theme.link).pixmap(15, 15))
+
+    def set_branch(self, name: str, *, certain: bool = True) -> None:
+        self._caption = name if certain else f"≈ {name}"
+        self.branch.setToolTip(name if certain else f"Reconstructed branch: {name}")
+        self.branch.setAccessibleName(self.branch.toolTip())
+        self._icon.setVisible(bool(name))
+        self._fit_branch()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self.branch and event.type() == QEvent.Type.Resize:
+            self._fit_branch()
+        return super().eventFilter(watched, event)
+
+    def _fit_branch(self) -> None:
+        self.branch.setText(self.branch.fontMetrics().elidedText(
+            self._caption, Qt.TextElideMode.ElideMiddle, self.branch.width(),
+        ))
+
+
 class ChangeHeaderWidget(QWidget):
     """Keep the group action available when a narrow panel needs two lines."""
 
-    def __init__(self, title: str, verb: str, parent: QWidget) -> None:
+    def __init__(self, title: str, verb: str | None, parent: QWidget) -> None:
         super().__init__(parent)
         self.setObjectName("changeHeader")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
@@ -60,11 +109,8 @@ class ChangeHeaderWidget(QWidget):
         self.count.setMinimumWidth(19)
         self.count.setFixedHeight(19)
         self.stats = QLabel()
-        self.stats.setToolTip(f"Lines added and removed in {title.lower()} files")
-        self.action = panel_button(verb, text=verb)
-        self.action.setObjectName("stageGroup")
-        self.action.setIconSize(QSize(14, 14))
-        self.action.setEnabled(False)
+        group = title.lower().removesuffix(" files")
+        self.stats.setToolTip(f"Lines added and removed in {group} files")
 
         title_row = QHBoxLayout()
         title_row.setSpacing(3)
@@ -79,7 +125,15 @@ class ChangeHeaderWidget(QWidget):
         layout.setSpacing(4)
         layout.addLayout(self._info)
         layout.addStretch()
-        layout.addWidget(self.action)
+        self.action = None
+        if verb:
+            self.action = panel_button(verb, text=verb)
+            self.action.setObjectName("stageGroup")
+            self.action.setIconSize(QSize(14, 14))
+            self.action.setEnabled(False)
+            layout.addWidget(self.action)
+        self._totals: tuple[int, int] | None = (0, 0)
+        self.stats.hide()
 
     def _sync_chevron(self) -> None:
         set_chevron(self.expander)
@@ -90,9 +144,38 @@ class ChangeHeaderWidget(QWidget):
         self.expander.setAccessibleName(label)
         self.expander.setToolTip(label)
 
-    def apply_theme(self, theme: Theme, glyph: str) -> None:
+    def set_totals(self, counts: tuple[int, int] | None) -> None:
+        self._totals = counts
+        self.stats.setVisible(counts != (0, 0))
+        if counts is None:
+            self.stats.setText("—")
+            return
+        theme = current_theme()
+        added, removed = counts
+        self.stats.setText(
+            f'<span style="color: {theme.diff_added_text.lower()}">+{added}</span>&nbsp;'
+            f'<span style="color: {theme.diff_removed_text.lower()}">−{removed}</span>'
+        )
+
+    def apply_theme(self, theme: Theme, glyph: str = "") -> None:
         self._sync_chevron()
-        self.action.setIcon(toolbar_icon(glyph, color=theme.link))
+        self.set_totals(self._totals)
+        if self.action is not None:
+            self.action.setIcon(toolbar_icon(glyph, color=theme.link))
+
+    def _fit_action(self, title: int) -> int:
+        if self.action is None:
+            return 0
+        action_width = self.action.fontMetrics().horizontalAdvance(self.action.text()) + 26
+        style = Qt.ToolButtonStyle
+        compact = self.width() < title + action_width + 21
+        desired = style.ToolButtonIconOnly if compact else style.ToolButtonTextBesideIcon
+        if self.action.toolButtonStyle() != desired:
+            self.action.setToolButtonStyle(desired)
+        width = 28 if compact else action_width
+        if self.action.minimumWidth() != width:
+            self.action.setFixedWidth(width)
+        return width
 
     def event(self, event: QEvent) -> bool:
         if event.type() in (QEvent.Type.Show, QEvent.Type.Resize, QEvent.Type.LayoutRequest):
@@ -102,16 +185,7 @@ class ChangeHeaderWidget(QWidget):
             if self.expander.minimumWidth() != title_width:
                 self.expander.setFixedWidth(title_width)
             title = title_width + max(19, self.count.sizeHint().width()) + 3
-            action_width = self.action.fontMetrics().horizontalAdvance(self.action.text()) + 26
-            style = Qt.ToolButtonStyle
-            compact = self.width() < title + action_width + 21
-            desired = style.ToolButtonIconOnly if compact else style.ToolButtonTextBesideIcon
-            if self.action.toolButtonStyle() != desired:
-                self.action.setToolButtonStyle(desired)
-            width = 28 if compact else action_width
-            if self.action.minimumWidth() != width:
-                self.action.setFixedWidth(width)
-            available = self.width() - width - 21
+            available = self.width() - self._fit_action(title) - 21
             needed = title + self.stats.sizeHint().width() + 8
             wrap = not self.stats.isHidden() and needed > available
             mode = QBoxLayout.Direction

@@ -698,7 +698,9 @@ class RepositoryManager:
             raise InvalidRefError(f"Unknown revision: {sha!r}") from exc
         return self._to_commit_info(obj)
 
-    def get_commit_changes(self, sha: str) -> list[FileChange]:
+    def get_commit_changes(
+        self, sha: str, *, include_line_stats: bool = False,
+    ) -> list[FileChange]:
         """Return the list of files changed by ``sha`` (vs its first parent).
 
         The result is a list of :class:`FileChange` — one per delta in
@@ -708,22 +710,29 @@ class RepositoryManager:
         tree, so every file it introduces is reported as
         :attr:`FileStatus.NEW`.
 
-        Used by the right panel's commit-detail view: clicking a
-        commit in the graph shows a list of files the commit touched
-        without computing or rendering a full unified diff.
+        Only the commit-detail view requests line counts. Read one patch
+        at a time without materialising a unified diff or retaining blobs.
         """
         if self.cli:
-            return self.cli.changes(sha)
+            return self.cli.changes(sha, include_line_stats=include_line_stats)
         diff = commit_diff(self.repo, sha)
         result: list[FileChange] = []
-        for delta in diff.deltas:
+        for index, delta in enumerate(diff.deltas):
             new_path = delta.new_file.path
             old_path = delta.old_file.path
             path = new_path or old_path
             if path is None:
                 continue
             status = _delta_status(delta)
-            result.append(FileChange(path=path, status=status))
+            counts = None
+            if include_line_stats:
+                # Metadata remains usable even when a blob is unavailable.
+                with contextlib.suppress(pygit2.GitError, KeyError, ValueError, OSError):
+                    patch = diff[index]
+                    if not patch.delta.is_binary:
+                        _, added, removed = patch.line_stats
+                        counts = added, removed
+            result.append(FileChange(path=path, status=status, line_stats=counts))
         return result
 
     def get_commit_diff_text(self, sha: str, context_lines: int = 3) -> str:

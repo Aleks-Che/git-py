@@ -3304,7 +3304,7 @@ class MainViewModel(QObject):
         if info is None:
             return None, [], None
         try:
-            changes = mgr.get_commit_changes(sha)
+            changes = mgr.get_commit_changes(info.sha, include_line_stats=True)
         except GitError:
             changes = []
         from src.core.operations import branch_of_commit as _branch_of

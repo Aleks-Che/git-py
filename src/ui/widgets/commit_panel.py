@@ -19,6 +19,7 @@ from __future__ import annotations
 import os as _os
 from collections.abc import Callable
 from html import escape
+from itertools import chain
 
 from PySide6.QtCore import (
     QEvent,
@@ -55,6 +56,7 @@ from src.ui.dialogs.amend_dialog import AmendDialog
 from src.ui.icons import spinner_icon, toolbar_icon
 from src.ui.widgets.commit_controls import (
     ChangeHeaderWidget,
+    CommitBarWidget,
     CommitButtonWidget,
     panel_button,
     set_chevron,
@@ -64,6 +66,7 @@ from src.ui.widgets.file_list_model import (
     FileLineStatsRole,
     FileListDelegate,
     FileListModel,
+    line_column_digits,
 )
 from src.utils.theme import Theme, current_theme, watch_theme
 from src.viewmodels.commit_panel_viewmodel import AmendRequest, CommitPanelViewModel
@@ -204,7 +207,6 @@ class CommitPanel(QWidget):
 
     def _apply_theme(self, theme: Theme) -> None:
         self._discard_action.setIcon(_trash_icon(theme))
-        self._branch_icon.setPixmap(toolbar_icon("branch", color=theme.link).pixmap(15, 15))
         self._history.setIcon(toolbar_icon("history", color=theme.text_dim))
         self._more.setIcon(toolbar_icon("more", color=theme.text_dim))
         self._unstaged_header.apply_theme(theme, "plus")
@@ -270,22 +272,6 @@ class CommitPanel(QWidget):
         self._spacer.setVisible(self._unstaged_list.isHidden() and self._staged_list.isHidden())
 
     def _build_header(self) -> QWidget:
-        bar = QWidget(self)
-        bar.setObjectName("changesBar")
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(10, 8, 7, 8)
-        layout.setSpacing(3)
-        title = QLabel("Changes")
-        title.setObjectName("changesTitle")
-        layout.addWidget(title)
-        layout.addSpacing(5)
-        self._branch_icon = QLabel()
-        self._branch = QLabel()
-        self._branch.setObjectName("changesBranch")
-        self._branch.setTextFormat(Qt.TextFormat.PlainText)
-        self._branch.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        layout.addWidget(self._branch_icon)
-        layout.addWidget(self._branch, 1)
         self._history = panel_button("View latest commit")
         self._history.clicked.connect(self._open_head)
         self._more = panel_button("More actions")
@@ -295,31 +281,23 @@ class CommitPanel(QWidget):
         self._discard_action.triggered.connect(self._on_discard_all_clicked)
         self._more.setMenu(menu)
         self._more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        layout.addWidget(self._history)
-        layout.addWidget(self._more)
+        self._bar = CommitBarWidget("Changes", self._history, self._more)
+        self._branch = self._bar.branch
         self._main_vm.branch_panel_view_model().references_changed.connect(self._refresh_branch)
         self._main_vm.busy_changed.connect(self._refresh_branch)
         self._refresh_branch()
-        return bar
+        return self._bar
 
     def _refresh_branch(self) -> None:
         branches = self._main_vm.branch_panel_view_model()
         name = branches.current_branch_name() or ""
         if name == "HEAD" and branches.head_sha:
             name = f"HEAD · {branches.head_sha[:8]}"
-        self._branch.setToolTip(name)
-        self._fit_branch_name()
-        self._branch_icon.setVisible(bool(name))
+        self._bar.set_branch(name)
         self._history.setEnabled(bool(branches.head_sha) and not self._main_vm.is_busy())
-
-    def _fit_branch_name(self) -> None:
-        self._branch.setText(self._branch.fontMetrics().elidedText(
-            self._branch.toolTip(), Qt.TextElideMode.ElideMiddle, self._branch.width(),
-        ))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._fit_branch_name()
         self._fit_options()
 
     def _fit_options(self) -> None:
@@ -489,32 +467,13 @@ class CommitPanel(QWidget):
 
     def _refresh_line_stats(self) -> None:
         stats = self._vm.line_stats
-        theme = current_theme()
         unstaged = stats.unstaged_by_path if stats else {}
         staged = stats.staged_by_path if stats else {}
-        # The same two column widths must apply even when a group is collapsed.
-        max_added = max_removed = 0
-        for group in (unstaged, staged):
-            for pair in group.values():
-                if pair:
-                    max_added = max(max_added, pair[0])
-                    max_removed = max(max_removed, pair[1])
-        digits = max(2, len(str(max_added))), max(2, len(str(max_removed)))
+        digits = line_column_digits(chain(unstaged.values(), staged.values()))
         self._unstaged_list.set_line_stats(unstaged, digits)
         self._staged_list.set_line_stats(staged, digits)
-        for label, counts in (
-            (self._unstaged_line_stats, stats.unstaged if stats else None),
-            (self._staged_line_stats, stats.staged if stats else None),
-        ):
-            label.setVisible(counts != (0, 0))
-            if counts is None:
-                label.setText("—")
-                continue
-            added, removed = counts
-            label.setText(
-                f'<span style="color: {theme.diff_added_text.lower()}">+{added}</span>&nbsp;'
-                f'<span style="color: {theme.diff_removed_text.lower()}">−{removed}</span>'
-            )
+        self._unstaged_header.set_totals(stats.unstaged if stats else None)
+        self._staged_header.set_totals(stats.staged if stats else None)
 
     def _refresh_file_lists(self) -> None:
         """Rebuild the Unstaged / Staged lists from the VM."""

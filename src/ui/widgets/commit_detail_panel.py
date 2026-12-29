@@ -1,13 +1,9 @@
 """Right-panel commit-detail view: read-only summary for a selected commit.
 
 Shown when the user clicks a real (non-WIP) commit in the graph.
-Structure (top-to-bottom):
-
-* **Message** — the commit subject on the first line; the body in a
-  monospace block under it.
-* **Info** — author, committer, time, full SHA, parents.
-* **Changed files** — one row per file the commit touched, with the
-  usual ``M`` / ``A`` / ``D`` / ``R`` / ``C`` / ``T`` badge.
+The header identifies the revision and its attributed branch. The message
+and expandable author details share a scrollable pane above the file list.
+The list reuses the WIP delegate in read-only mode.
 
 Clicking a file in the **Changed Files** list emits
 :attr:`selected_file_changed` and :attr:`diff_ready` so the
@@ -28,9 +24,10 @@ click on a commit never freezes the UI on a large repository.
 from __future__ import annotations
 
 import html
+from math import ceil
 
-from PySide6.QtCore import QRect, QSize, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QTextOption
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -42,22 +39,29 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSplitter,
-    QStyle,
-    QStyledItemDelegate,
-    QStyleOptionViewItem,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from src.core.models import BranchAttribution, CommitInfo, FileChange
+from src.ui.icons import toolbar_icon
+from src.ui.widgets.commit_controls import (
+    ChangeHeaderWidget,
+    CommitBarWidget,
+    panel_button,
+    set_chevron,
+)
 from src.ui.widgets.file_list_model import (
-    STATUS_BADGE,
     STATUS_TOOLTIP,
+    FileChangeRole,
+    FileLineStatsRole,
     FileListDelegate,
+    line_column_digits,
 )
 from src.utils.avatar import make_avatar_pixmap
 from src.utils.image_preview import is_image_path
-from src.utils.theme import contrast_text, current_theme
+from src.utils.theme import Theme, current_theme, watch_theme
 from src.viewmodels.main_viewmodel import MainViewModel
 
 # When generating the "full document" variant of a diff we want
@@ -66,88 +70,34 @@ from src.viewmodels.main_viewmodel import MainViewModel
 # ``context_lines`` and is large enough for any realistic file size.
 _FULL_DOCUMENT_CONTEXT_LINES = 2**31 - 1
 
-# Status badge + path colours are imported from :mod:`file_list_model`
-# so the commit-detail view and the WIP panel stay visually identical.
+# Older file-list clients import this name directly.
+_FILE_CHANGE_ROLE = FileChangeRole
 
-# Custom role carrying the :class:`FileChange` payload on each row.
-# The :class:`_FileRowDelegate` reads this to paint badge + path.
-_FILE_CHANGE_ROLE = Qt.ItemDataRole.UserRole + 1
 
-# ---------------------------------------------------------------------------
-# Per-row painter for the changed-files list
-# ---------------------------------------------------------------------------
+class _CommitTextWidget(QTextEdit):
+    """Selectable text that wraps even SHA-256 values and scrolls with the summary."""
 
-class _FileRowDelegate(QStyledItemDelegate):
-    """Paint a single changed-file row: badge | path.
+    height_changed = Signal()
 
-    Mirrors :class:`FileListDelegate` so the WIP panel and the
-    commit-detail panel use the same two-tone layout (badge in the
-    strong status colour, path in the lighter / neutral shade).
-    ``QListWidget`` does not parse HTML in ``setText`` by default, so
-    we paint the row ourselves instead of stuffing rich text into the
-    item.
-    """
+    def __init__(self, name: str) -> None:
+        super().__init__()
+        self.setObjectName(name)
+        self.setReadOnly(True)
+        self.setTabChangesFocus(True)
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setWordWrapMode(QTextOption.WrapMode.WrapAtWordBoundaryOrAnywhere)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.document().setDocumentMargin(0)
+        self.document().documentLayout().documentSizeChanged.connect(self._fit_height)
 
-    ROW_HEIGHT = 24
-    BADGE_SIZE = 16
-    MARGIN = 4
+    def _fit_height(self, size) -> None:
+        height = ceil(size.height())
+        if height != self.minimumHeight():
+            self.setFixedHeight(height)
+            self.height_changed.emit()
 
-    def sizeHint(  # noqa: N802
-        self, option: QStyleOptionViewItem, index: Qt.ModelIndex,
-    ) -> QSize:
-        return QSize(option.rect.width(), self.ROW_HEIGHT)
-
-    def paint(  # noqa: N802
-        self,
-        painter: QPainter,
-        option: QStyleOptionViewItem,
-        index: Qt.ModelIndex,
-    ) -> None:
-        change = index.data(_FILE_CHANGE_ROLE)
-        if change is None:
-            super().paint(painter, option, index)
-            return
-
-        painter.save()
-        rect = option.rect
-
-        # -- background ---------------------------------------------------
-        if option.state & QStyle.StateFlag.State_Selected:
-            painter.fillRect(rect, QColor(current_theme().graph_selected))
-        else:
-            painter.fillRect(rect, QColor(current_theme().bg))
-
-        # -- status badge -------------------------------------------------
-        badge, badge_color = STATUS_BADGE.get(change.status, ("?", "#8B8B8B"))
-        x = rect.left() + self.MARGIN
-        badge_y = rect.top() + (self.ROW_HEIGHT - self.BADGE_SIZE) // 2
-        badge_rect = QRect(x, badge_y, self.BADGE_SIZE, self.BADGE_SIZE)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(QColor(badge_color)))
-        painter.drawRoundedRect(badge_rect, 3, 3)
-
-        painter.setPen(QColor(contrast_text(badge_color)))
-        font = QFont("Segoe UI", 8)
-        font.setBold(True)
-        painter.setFont(font)
-        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge)
-
-        # -- file path ----------------------------------------------------
-        x += self.BADGE_SIZE + self.MARGIN
-        path_color = FileListDelegate.path_text_color(change.status)
-        path_width = rect.right() - x - self.MARGIN
-        path_rect = QRect(x, rect.top(), max(path_width, 0), self.ROW_HEIGHT)
-
-        painter.setPen(QColor(path_color))
-        path_font = QFont("Segoe UI", 9)
-        painter.setFont(path_font)
-        fm = QFontMetrics(path_font)
-        elided = fm.elidedText(change.path, Qt.TextElideMode.ElideRight, path_rect.width())
-        painter.drawText(
-            path_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, elided,
-        )
-
-        painter.restore()
 
 class CommitDetailPanel(QWidget):
     """Read-only view of a single commit, bound to :class:`MainViewModel`."""
@@ -173,7 +123,10 @@ class CommitDetailPanel(QWidget):
         self._main_vm = main_view_model
         self._selected_file: str | None = None
         self._current_sha: str | None = None
-        self._split_initialized = False
+        self._manual_split = False
+        self._fit_timer = QTimer(self)
+        self._fit_timer.setSingleShot(True)
+        self._fit_timer.timeout.connect(self._fit_summary)
         # Inputs cached so ``request_full_document`` can re-request the
         # full-document variant lazily (R3.2 P4).
         self._current_diff_sha: str | None = None
@@ -192,182 +145,141 @@ class CommitDetailPanel(QWidget):
     # ----- construction -----------------------------------------------
 
     def _build_ui(self) -> None:
-        # --- message (subject) — always visible ---
-        self._message = QLabel(self)
-        self._message.setWordWrap(True)
-        # R3.4 (M21): commit metadata is attacker-controlled; force
-        # plain-text rendering so a malicious author name with a ``<``
-        # cannot be reinterpreted as HTML by QLabel.
-        self._message.setTextFormat(Qt.TextFormat.PlainText)
-        self._message.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-            | Qt.TextInteractionFlag.TextSelectableByKeyboard,
-        )
-        self._message.setStyleSheet(
-            "font-size: 14px; font-weight: 600; padding: 4px 0;",
-        )
+        self.setObjectName("commitDetail")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setMinimumWidth(200)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self._copy_sha = panel_button("Copy full commit SHA", text="SHA")
+        self._copy_sha.setObjectName("copyCommitSha")
+        self._copy_sha.clicked.connect(self._copy_revision)
+        self._bar = CommitBarWidget("Commit", self._copy_sha)
+        layout.addWidget(self._bar)
 
-        # --- body (description) — scrollable when too long ---
-        self._body = QLabel(self)
-        self._body.setWordWrap(True)
-        self._body.setAlignment(Qt.AlignmentFlag.AlignTop)
-        # R3.4 (M21): force plain-text for the commit message body so
-        # HTML-looking commit subjects render literally.
-        self._body.setTextFormat(Qt.TextFormat.PlainText)
-        self._body.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-            | Qt.TextInteractionFlag.TextSelectableByKeyboard,
-        )
-        self._body.setObjectName("commitBody")
-        self._body.setVisible(False)
+        self._splitter = QSplitter(Qt.Orientation.Vertical)
+        self._splitter.setChildrenCollapsible(False)
+        self._splitter.addWidget(self._build_summary())
+        self._splitter.addWidget(self._build_files())
+        self._splitter.splitterMoved.connect(self._remember_split)
+        self._splitter.setStretchFactor(0, 0)
+        self._splitter.setStretchFactor(1, 1)
+        layout.addWidget(self._splitter, 1)
+        self._apply_theme(current_theme())
+        watch_theme(self._apply_theme)
 
-        body_container = QWidget()
-        body_layout = QVBoxLayout(body_container)
-        body_layout.setContentsMargins(0, 0, 0, 0)
-        body_layout.addWidget(self._body)
+    def _build_summary(self) -> QScrollArea:
+        # Keep the header and file list reachable even for a long subject,
+        # a merge with many parents, or an unusually narrow splitter.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setMinimumHeight(72)
+        content = QWidget()
+        content.setObjectName("commitSummary")
+        top = QVBoxLayout(content)
+        top.setContentsMargins(14, 12, 12, 6)
+        top.setSpacing(6)
+        self._message = _CommitTextWidget("commitSubject")
+        self._body = _CommitTextWidget("commitBody")
+        self._info = _CommitTextWidget("commitAuthor")
+        for text in (self._message, self._body, self._info):
+            text.height_changed.connect(self._fit_timer.start)
+        top.addWidget(self._message)
+        top.addWidget(self._body)
+        top.addStretch(1)
 
-        self._body_scroll = QScrollArea(self)
-        self._body_scroll.setWidgetResizable(True)
-        self._body_scroll.setWidget(body_container)
-        self._body_scroll.setHorizontalScrollBarPolicy(
-            Qt.ScrollBarPolicy.ScrollBarAlwaysOff,
-        )
-        self._body_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        self._body_scroll.setVisible(False)
-        self._body_scroll.setStyleSheet(
-            "QScrollArea { background: transparent; } "
-            "QScrollArea > QWidget > QWidget { background: transparent; }",
-        )
-
-        # --- info block — always visible ---
-        self._info = QLabel(self)
-        self._info.setWordWrap(True)
-        # R3.4 (M21): ``_format_info`` deliberately mixes safe
-        # formatting tags (``<b>``, ``<code>``, ``<br/>``) with
-        # attacker-controlled commit metadata (author name, e-mail).
-        # We escape the metadata *before* string-interpolating it into
-        # the HTML template; the formatting tags themselves are
-        # hard-coded literals so they don't need escaping. RichText
-        # format is intentional here — the bold "Author:" / "SHA:"
-        # labels are part of the visual design.
-        self._info.setTextFormat(Qt.TextFormat.RichText)
-        self._info.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse
-            | Qt.TextInteractionFlag.TextSelectableByKeyboard,
-        )
-        self._info.setProperty("role", "hint")
-        self._info.setStyleSheet("font-size: 11px; padding: 0;")
-        self._info.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-
-        # --- author avatar badge (square, height = 2 info-text lines) ---
-        # Sits to the left of the info block. The avatar is rendered by
-        # the same identicon helper that powers the graph-node chips so
-        # the same author is rendered identically everywhere — only
-        # the shape/clip differs (square here, circular inside the
-        # graph node circle). The actual badge size is computed lazily
-        # in :meth:`_set_avatar_for` because the info stylesheet
-        # (font-size: 11px) only resolves after the panel is shown —
-        # measuring in ``_build_ui`` would lock the size to the
-        # pre-show default font.
+        self._avatar_label = QLabel()
         self._avatar_size = 0
-        self._avatar_label = QLabel(self)
-        self._avatar_label.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self._avatar_label.setVisible(False)
-        # Cached per-call so repeated renders of the same commit do
-        # not regenerate the pixmap. Keyed by (seed, size, shape).
-        self._avatar_cache: dict[tuple[str, int, str], object] = {}
+        self._avatar_seed = ""
+        self._toggle_info = panel_button("Show commit details")
+        self._toggle_info.setCheckable(True)
+        self._toggle_info.toggled.connect(self._show_info)
+        author = QHBoxLayout()
+        author.setSpacing(8)
+        author.addWidget(self._avatar_label, 0, Qt.AlignmentFlag.AlignTop)
+        author.addWidget(self._info, 1, Qt.AlignmentFlag.AlignBottom)
+        author.addWidget(self._toggle_info, 0, Qt.AlignmentFlag.AlignTop)
+        top.addLayout(author)
+        scroll.setWidget(content)
+        self._summary_scroll = scroll
+        return scroll
 
-        info_row = QWidget()
-        info_row_layout = QHBoxLayout(info_row)
-        info_row_layout.setContentsMargins(0, 0, 0, 0)
-        # Tight spacing (5 px) keeps the avatar and the first text line
-        # visually connected; the previous 8 px was wide enough to read
-        # as a divider rather than a margin between badge and label.
-        info_row_layout.setSpacing(5)
-        info_row_layout.addWidget(
-            self._avatar_label, 0, Qt.AlignmentFlag.AlignTop,
-        )
-        info_row_layout.addWidget(self._info, 1)
-
-        # --- changed files ---
-        self._files_header = QLabel("Changed Files (0)", self)
-        self._files_header.setStyleSheet(
-            "font-weight: bold; padding: 6px 0 2px 0;",
-        )
-
-        self._files = QListWidget(self)
-        # ExtendedSelection gives the user Shift+click (range) and
-        # Ctrl+click (toggle individual) out of the box. The diff view
-        # is driven by a separate single-file selection so the two
-        # concerns do not fight each other; see
-        # :meth:`_on_files_item_clicked`.
+    def _build_files(self) -> QWidget:
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        self._files_header = ChangeHeaderWidget("Changed files", None, container)
+        self._files_header.expander.toggled.connect(self._toggle_files)
+        self._expanded_sizes: list[int] = []
+        layout.addWidget(self._files_header)
+        self._files = QListWidget()
+        self._files.setAccessibleName("Changed files")
         self._files.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
         self._files.setUniformItemSizes(True)
-        self._files.setAlternatingRowColors(False)
-        self._files.setItemDelegate(_FileRowDelegate(self._files))
+        self._files.setFrameShape(QFrame.Shape.NoFrame)
+        self._files.setMouseTracking(True)
+        self._files.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._files.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self._delegate = FileListDelegate(staged=None, parent=self._files)
+        self._files.setItemDelegate(self._delegate)
         self._files.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._files.customContextMenuRequested.connect(self._on_file_context_menu)
         self._files.itemClicked.connect(self._on_files_item_clicked)
+        layout.addWidget(self._files, 1)
+        return container
 
-        # --- splitter: 50% message+info / 50% files ---
-        top_container = QWidget()
-        top_container.setObjectName("commit-detail-top")
-        top_layout = QVBoxLayout(top_container)
-        top_layout.setContentsMargins(0, 0, 0, 0)
-        top_layout.setSpacing(4)
-        top_layout.addWidget(self._message)
-        # Filler between the subject and the body/info: pins the info
-        # block to the bottom edge of the top pane even when the commit
-        # has no body. The body scroll dominates the extra space when
-        # it is visible (stretch 100 vs 1), so the filler only takes
-        # over for body-less commits.
-        top_layout.addStretch(1)
-        top_layout.addWidget(self._body_scroll, stretch=100)
-        top_layout.addSpacing(6)
-        top_layout.addWidget(info_row)
+    def _apply_theme(self, theme: Theme) -> None:
+        self._copy_sha.setIcon(toolbar_icon("copy", color=theme.link))
+        set_chevron(self._toggle_info)
+        self._files_header.apply_theme(theme)
+        self._files.viewport().update()
 
-        files_container = QWidget()
-        files_container.setObjectName("commit-detail-files")
-        files_layout = QVBoxLayout(files_container)
-        files_layout.setContentsMargins(0, 0, 0, 0)
-        files_layout.setSpacing(2)
-        files_layout.addWidget(self._files_header)
-        files_layout.addWidget(self._files, stretch=1)
+    def _copy_revision(self) -> None:
+        if self._displayed_sha:
+            self._main_vm.copy_to_clipboard(self._displayed_sha)
 
-        self._splitter = QSplitter(Qt.Orientation.Vertical)
-        self._splitter.addWidget(top_container)
-        self._splitter.addWidget(files_container)
-        self._splitter.setStretchFactor(0, 1)
-        self._splitter.setStretchFactor(1, 1)
-        self._splitter.setChildrenCollapsible(False)
+    def _show_info(self, expanded: bool) -> None:
+        label = "Hide commit details" if expanded else "Show commit details"
+        self._toggle_info.setToolTip(label)
+        self._toggle_info.setAccessibleName(label)
+        set_chevron(self._toggle_info)
+        self._info.setHtml(self._details if expanded else self._author)
+        self._fit_timer.start()
 
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(0)
-        layout.addWidget(self._splitter, stretch=1)
+    def _toggle_files(self, expanded: bool) -> None:
+        if not expanded:
+            self._expanded_sizes = self._splitter.sizes()
+        self._files.setVisible(expanded)
+        if expanded:
+            self._splitter.setSizes(self._expanded_sizes)
+            self._fit_timer.start()
+        else:
+            self._splitter.setSizes([self._splitter.height(), self._files_header.height()])
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
-        self._enforce_initial_split()
+        self._fit_timer.start()
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
-        self._enforce_initial_split()
+        self._fit_timer.start()
 
-    def _enforce_initial_split(self) -> None:
-        """Apply the default 50/50 split exactly once.
+    def _remember_split(self) -> None:
+        if self._files_header.expander.isChecked():
+            self._manual_split = True
 
-        Runs on the first show/resize that reports a real splitter
-        height; after that the user's manual drags are left alone.
-        """
-        if self._split_initialized:
+    def _fit_summary(self) -> None:
+        """Fit short messages after layout, leaving room for files until a manual drag."""
+        if self._manual_split or not self._files.isVisible():
             return
-        h = self._splitter.height()
-        if h <= 0:
-            return
-        half = h // 2
-        self._splitter.setSizes([half, h - half])
-        self._split_initialized = True
+        available = self._splitter.height() - self._splitter.handleWidth()
+        preferred = self._summary_scroll.widget().layout().sizeHint().height()
+        limit = available * 2 // 3 if self._toggle_info.isChecked() else available // 2
+        height = min(max(90, preferred + 12), limit)
+        self._splitter.setSizes([height, available - height])
 
     # ----- public API --------------------------------------------------
 
@@ -387,9 +299,10 @@ class CommitDetailPanel(QWidget):
         self._current_diff_sha = None
         self._current_diff_path = None
         self._current_diff_changes_only = ""
-        self._highlight_selected_file()
         if path is None:
             self._files.clearSelection()
+        else:
+            self._highlight_selected_file()
         self.selected_file_changed.emit(path)
         if path is None or self._current_sha is None:
             self.diff_ready.emit("")
@@ -412,12 +325,7 @@ class CommitDetailPanel(QWidget):
         highlight a path that no longer exists in the new commit.
         """
         self._current_sha = sha
-        self._main_vm.cancel_commit_file_diff()
-        self._selected_file = None
-        self._highlight_selected_file()
-        self.selected_file_changed.emit(None)
-        self.diff_ready.emit("")
-        self.diff_pair_ready.emit("", "")
+        self.select_file(None)
 
         repo = self._main_vm.repository_manager()
         if repo is None or not repo.is_open:
@@ -427,6 +335,8 @@ class CommitDetailPanel(QWidget):
         # run on a worker in production; ``_on_commit_detail_ready``
         # applies the result. With a synchronous VM (tests) the result
         # is delivered inline before this call returns.
+        # Old rows must not be actionable with the new SHA while its worker runs.
+        self._render_empty("Loading commit…")
         self._main_vm.request_commit_detail(sha)
 
     def _on_commit_detail_ready(self, sha: str, info: object, changes: list) -> None:
@@ -441,111 +351,90 @@ class CommitDetailPanel(QWidget):
     def clear(self) -> None:
         """Reset the panel to the empty state."""
         self._current_sha = None
-        self._selected_file = None
-        self._highlight_selected_file()
-        self.selected_file_changed.emit(None)
-        self.diff_ready.emit("")
-        self.diff_pair_ready.emit("", "")
+        self.select_file(None)
         self._render_empty()
 
     # ----- rendering ---------------------------------------------------
 
-    def _render_empty(self) -> None:
-        self._message.setText("Select a commit")
-        self._message.setStyleSheet(
-            "font-style: italic; padding: 4px 0;",
-        )
-        self._body.setVisible(False)
+    def _render_empty(self, message: str = "Select a commit") -> None:
+        self._displayed_sha = ""
+        self._copy_sha.hide()
+        self._bar.title.setText("Commit")
+        self._bar.set_branch("")
+        self._message.setPlainText(message)
         self._body.clear()
-        self._body_scroll.verticalScrollBar().setValue(0)
-        self._body_scroll.setVisible(False)
+        self._body.hide()
+        self._author = self._details = ""
         self._info.clear()
+        self._info.hide()
+        self._fit_timer.start()
+        self._toggle_info.hide()
+        self._avatar_label.hide()
         self._avatar_label.clear()
-        self._avatar_label.setVisible(False)
-        self._files_header.setText("Changed Files (0)")
+        self._avatar_seed = ""
+        self._files_header.set_count(0)
+        self._files_header.set_totals((0, 0))
         self._files.clear()
+        self._summary_scroll.verticalScrollBar().setValue(0)
 
     def _populate(self, info: CommitInfo, changes: list[FileChange]) -> None:
         subject, body = _split_message(info.message or "")
+        branch = self._main_vm.branch_of_commit(info.sha)
+        refs = self._main_vm.branch_panel_view_model()
+        stash = any(item.sha == info.sha for item in refs.stash_list())
+        self._bar.title.setText("Stash" if stash else "Commit")
+        self._bar.set_branch(branch.name if branch else "", certain=not branch or branch.certain)
+        self._displayed_sha = info.sha
+        short = info.short_sha or info.sha[:7]
+        self._copy_sha.setText(short)
+        self._copy_sha.ensurePolished()
+        self._copy_sha.setFixedWidth(self._copy_sha.fontMetrics().horizontalAdvance(short) + 32)
+        self._copy_sha.setToolTip(f"Copy full SHA · {info.sha}")
+        self._copy_sha.setVisible(bool(info.sha))
 
-        # Subject on the first line; if there's no subject, fall back
-        # to the short SHA. The body is rendered as a monospace block
-        # when it's non-empty.
-        if subject:
-            self._message.setText(subject)
-            self._message.setStyleSheet(
-                "font-size: 14px; font-weight: 600; padding: 4px 0;",
-            )
-        else:
-            self._message.setText(info.short_sha or info.sha[:7])
-            self._message.setStyleSheet(
-                "font-size: 14px; font-weight: 600; padding: 4px 0; "
-                "font-style: italic;",
-            )
-        if body:
-            self._body.setText(body)
-            self._body.setVisible(True)
-            self._body_scroll.verticalScrollBar().setValue(0)
-            self._body_scroll.setVisible(True)
-        else:
-            self._body.clear()
-            self._body.setVisible(False)
-            self._body_scroll.verticalScrollBar().setValue(0)
-            self._body_scroll.setVisible(False)
-
-        self._info.setText(_format_info(info, self._main_vm.branch_of_commit(info.sha)))
+        self._message.setPlainText(subject or short)
+        self._body.setPlainText(body)
+        self._body.setVisible(bool(body))
+        self._author = _author_summary(info)
+        self._details = _format_info(info, branch)
+        self._info.show()
+        self._toggle_info.show()
+        self._show_info(self._toggle_info.isChecked())
         self._set_avatar_for(info)
+        self._summary_scroll.verticalScrollBar().setValue(0)
 
-        # File list.
         self._files.clear()
+        self._delegate.set_column_digits(line_column_digits(c.line_stats for c in changes))
+        added = removed = 0
         for change in changes:
             self._append_change_item(change)
-        self._files_header.setText(
-            f"Changed Files ({len(changes)})"
-            if len(changes) != 1
-            else "Changed Files (1)",
-        )
+            if change.line_stats is not None:
+                added += change.line_stats[0]
+                removed += change.line_stats[1]
+        self._files_header.set_count(len(changes))
+        self._files_header.set_totals((added, removed))
 
     def _set_avatar_for(self, info: CommitInfo) -> None:
-        """Render and display the author avatar next to the info block.
-
-        The avatar uses the same identicon algorithm as the graph-node
-        chips so the same author is recognisable across the UI. The
-        ``square`` shape (rounded-corner square) is used here; the
-        graph-node interior uses ``circle``. The pixmap is cached on
-        ``self._avatar_cache`` so re-renders of the same commit skip
-        the painter work.
-        """
+        """Keep only the current two-line identicon when browsing many authors."""
         seed = info.author_email or info.author_name or "?"
-        # Re-measure the info font here — the stylesheet only resolves
-        # after the panel is shown, and we want the badge height to
-        # match the actual rendered line height (not the pre-show
-        # default font).
-        line_height = QFontMetrics(self._info.font()).height()
-        size = line_height * 2
-        if size != self._avatar_size:
-            self._avatar_size = size
+        size = QFontMetrics(self._info.font()).height() * 2
+        if (seed, size) != (self._avatar_seed, self._avatar_size):
+            self._avatar_seed, self._avatar_size = seed, size
             self._avatar_label.setFixedSize(size, size)
-        shape = "square"
-        cache_key = (seed, size, shape)
-        pix = self._avatar_cache.get(cache_key)
-        if pix is None:
-            pix = make_avatar_pixmap(seed, size, shape=shape)
-            self._avatar_cache[cache_key] = pix
-        self._avatar_label.setPixmap(pix)
-        self._avatar_label.setVisible(True)
+            self._avatar_label.setPixmap(make_avatar_pixmap(seed, size, shape="square"))
+        self._avatar_label.show()
 
     def _append_change_item(self, change: FileChange) -> None:
-        item = QListWidgetItem(self._files)
+        item = QListWidgetItem(change.path)
         item.setData(Qt.ItemDataRole.UserRole, change.path)
-        # The :class:`_FileRowDelegate` reads the FileChange from a
-        # dedicated role and paints badge + path with the shared
-        # status palette, mirroring the WIP panel.
-        item.setData(_FILE_CHANGE_ROLE, change)
-        item.setText(change.path)
-        tip = STATUS_TOOLTIP.get(change.status, "")
-        if tip:
-            item.setToolTip(tip)
+        item.setData(FileChangeRole, change)
+        item.setData(FileLineStatsRole, change.line_stats)
+        tip = html.escape(STATUS_TOOLTIP.get(change.status, ""))
+        if change.line_stats is not None:
+            added, removed = change.line_stats
+            tip += f" · {added} added, {removed} removed"
+        item.setToolTip(f"<qt>{html.escape(change.path)}<br>{tip}</qt>")
+        self._files.addItem(item)
 
     # ----- file selection (click to show diff in place) ---------------
 
@@ -605,7 +494,10 @@ class CommitDetailPanel(QWidget):
         menu = self._build_file_context_menu(selected_paths)
         if menu is None:
             return
-        menu.exec(self._files.viewport().mapToGlobal(position))
+        try:
+            menu.exec(self._files.viewport().mapToGlobal(position))
+        finally:
+            menu.deleteLater()
 
     def _build_file_context_menu(self, paths: list[str]) -> QMenu | None:
         """Return the right-click menu for *paths* in the current commit.
@@ -716,13 +608,7 @@ class CommitDetailPanel(QWidget):
         self.select_file(path)
 
     def _highlight_selected_file(self) -> None:
-        """Apply the ``:selected`` state to the chosen file row.
-
-        Uses the native ``QListWidget`` selection mechanism (subject
-        to the ``QListWidget::item:selected`` stylesheet above) so
-        the platform's hover indicator never paints over the
-        selected-file highlight.
-        """
+        """Sync native selection so the shared delegate draws the highlight."""
         selected = self._selected_file
         for i in range(self._files.count()):
             item = self._files.item(i)
@@ -811,6 +697,14 @@ def _split_message(message: str) -> tuple[str, str]:
     body = "\n".join(line.rstrip() for line in body_lines).rstrip()
     return subject, body
 
+
+def _author_summary(info: CommitInfo) -> str:
+    name = html.escape(info.author_name or info.author_email or "(unknown)")
+    when = info.author_time or info.committer_time
+    date = f"<br/>{_format_time(when)}" if when else ""
+    return f"<b>{name}</b>{date}"
+
+
 def _format_info(
     info: CommitInfo,
     branch: BranchAttribution | None = None,
@@ -879,6 +773,7 @@ def _format_info(
         label = "Branch:" if branch.certain else "Reconstructed branch:"
         parts.append(f"<b>{label}</b> {html.escape(branch.name)}")
     return "<br/>".join(parts)
+
 
 def _format_time(unix_ts: int) -> str:
     """Render a unix timestamp as ``YYYY-MM-DD HH:MM:SS`` in UTC.

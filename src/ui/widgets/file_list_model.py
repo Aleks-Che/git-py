@@ -1,10 +1,12 @@
-"""Model and delegate for the file-list view (Unstaged / Staged).
+"""Model and delegate for working tree and commit file lists.
 
 Replaces ``QListWidget`` + per-row ``QWidget`` with a pure data model
 and QPainter-based delegate so the view only pays for visible rows.
 """
 
 from __future__ import annotations
+
+from collections.abc import Iterable
 
 from PySide6.QtCore import (
     QAbstractAnimation,
@@ -30,6 +32,17 @@ from src.utils.theme import DARK_THEME, current_theme
 FileChangeRole = Qt.ItemDataRole.UserRole + 1
 FileStatusRole = Qt.ItemDataRole.UserRole + 2
 FileLineStatsRole = Qt.ItemDataRole.UserRole + 3
+
+
+def line_column_digits(counts: Iterable[tuple[int, int] | None]) -> tuple[int, int]:
+    """Reserve matching sign and unit positions for every visible file group."""
+    added = removed = 0
+    for pair in counts:
+        if pair is not None:
+            added = max(added, pair[0])
+            removed = max(removed, pair[1])
+    return max(2, len(str(added))), max(2, len(str(removed)))
+
 
 # ---------------------------------------------------------------------------
 # Status badge + path-text colours — single source of truth shared with
@@ -155,8 +168,9 @@ class FileListDelegate(QStyledItemDelegate):
     BUTTON_SIZE = 28
     MARGIN = 10
 
-    def __init__(self, staged: bool, parent=None) -> None:
+    def __init__(self, staged: bool | None, parent=None) -> None:
         super().__init__(parent)
+        # A committed revision has neither a stage nor an unstage action.
         self._staged = staged
         self._button_row: int | None = None
         self._hovered_index = QModelIndex()
@@ -164,10 +178,10 @@ class FileListDelegate(QStyledItemDelegate):
         self._numbers = QFont("Consolas")
         self._numbers.setStyleHint(QFont.StyleHint.Monospace)
         self._numbers.setPixelSize(12)
-        self.staging_enabled = True
+        self.staging_enabled = staged is not None
         self.pressed_row: int | None = None
         self._view = parent if isinstance(parent, QListView) else None
-        if self._view is not None:
+        if self._view is not None and staged is not None:
             # One pair for the whole list. A hover only invalidates the action rect.
             self._hover = make_animation(self, 150, self._update_button)
             self._press = make_animation(self, 75, self._update_button)
@@ -186,7 +200,7 @@ class FileListDelegate(QStyledItemDelegate):
             # Both WIP lists reserve the same gutter, even if only one scrolls.
             gutter = max(self.MARGIN, self._view.verticalScrollBar().sizeHint().width())
             right = min(rect.right(), self._view.width() - 1 - gutter)
-        size = self.BUTTON_SIZE
+        size = self.BUTTON_SIZE if self._staged is not None else 0
         return QRect(right - size, rect.top() + (self.ROW_HEIGHT - size) // 2, size, size)
 
     def _update_button(self) -> None:
@@ -200,6 +214,8 @@ class FileListDelegate(QStyledItemDelegate):
         self._hovered_index = index
 
     def set_button_row(self, row: int | None) -> None:
+        if self._staged is None:
+            return
         if self._view is None:
             self._button_row = row if self._hovered_index.isValid() else None
             return
@@ -209,6 +225,8 @@ class FileListDelegate(QStyledItemDelegate):
         transition(self._view, self._hover, row is not None)
 
     def set_pressed_row(self, row: int | None) -> None:
+        if self._staged is None:
+            return
         if row is not None:
             self.set_button_row(row)
             self.pressed_row = row
@@ -222,6 +240,8 @@ class FileListDelegate(QStyledItemDelegate):
             transition(self._view, self._press, False)
 
     def reset_feedback(self) -> None:
+        if self._staged is None:
+            return
         for animation in (self._hover, self._press):
             animation.stop()
             animation.setCurrentTime(0)
@@ -282,7 +302,8 @@ class FileListDelegate(QStyledItemDelegate):
         if self._column_widths is not None:
             self._draw_counts(painter, path_rect, index.data(FileLineStatsRole))
         self._draw_path(painter, path_rect, change)
-        self._draw_button(painter, button, index.row())
+        if self._staged is not None:
+            self._draw_button(painter, button, index.row())
         painter.restore()
 
     def _draw_badge(self, painter: QPainter, rect: QRect, status: FileStatus) -> None:

@@ -43,6 +43,7 @@ def test_request_commit_detail_sync_emits_inline(
     assert got_sha == sha
     assert info is not None and info.sha == sha
     assert [c.path for c in changes] == ["hello.txt"]
+    assert changes[0].line_stats == (1, 1)
 
 
 def test_request_commit_detail_unknown_sha_emits_none_info(
@@ -96,8 +97,10 @@ def test_commit_detail_cache_serves_repeats(
 
     monkeypatch.setattr(MainViewModel, "_compute_commit_detail", staticmethod(spy))
 
-    vm.request_commit_detail(sha)
-    vm.request_commit_detail(sha)
+    for _ in range(2):
+        with qtbot.waitSignal(vm.commit_detail_ready, timeout=500) as detail:
+            vm.request_commit_detail(sha)
+        assert detail.args[2][0].line_stats == (1, 1)
     assert calls == [sha]
     # The cache also warmed the branch-attribution memo.
     assert sha in vm._branch_of_commit_cache
@@ -151,6 +154,7 @@ def test_request_commit_detail_async_delivers_via_worker(
     assert got_sha == sha
     assert info is not None and info.sha == sha
     assert [c.path for c in changes] == ["hello.txt"]
+    assert changes[0].line_stats == (1, 1)
     # Spinner switched back off after delivery.
     qtbot.waitUntil(lambda: activity == [True, False], timeout=2000)
 

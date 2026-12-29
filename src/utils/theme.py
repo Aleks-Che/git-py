@@ -664,10 +664,21 @@ QPushButton[role="discard"]:enabled:pressed {{ background-color: {discard.presse
 QPushButton[role="stage"]:enabled:focus,
 QPushButton[role="discard"]:enabled:focus {{ border-color: {border_focus}; }}
 
-/* --- working tree and commit draft --- */
-QWidget#changesPanel, QWidget#changeHeader, QWidget#changesPanel QListView {{
+/* --- working tree, draft and selected commit --- */
+QWidget#changesPanel, QWidget#changeHeader, QWidget#changesPanel QListView,
+QWidget#commitDetail, QWidget#commitDetail QListWidget,
+QWidget#commitDetail QScrollArea, QWidget#commitSummary {{
     background-color: {bg};
     border: none;
+}}
+QWidget#commitDetail QWidget#changesBar {{ border-bottom: 1px solid {border}; }}
+QWidget#commitDetail QSplitter::handle:vertical {{ background: {border}; height: 2px; }}
+QWidget#commitDetail QWidget#changeHeader {{ border-top: none; }}
+QToolButton#copyCommitSha {{
+    color: {link};
+    font-family: Consolas, monospace;
+    font-size: 13px;
+    font-weight: 400;
 }}
 QWidget#changesBar {{ background-color: {bg_panel}; }}
 QLabel#changesTitle {{ font-size: 15px; font-weight: 600; }}
@@ -731,14 +742,15 @@ QPushButton#commitChanges QLabel:disabled {{ color: {text_disabled}; }}
 QWidget#bisectPanel, QWidget#bisectBody, QScrollArea#bisectScroll, QWidget#submoduleDetails {{
     background-color: {bg};
 }}
-QLabel#commitBody {{
-    font-family: Consolas, monospace;
-    font-size: 11pt;
-    background-color: {bg};
-    border: 1px solid {border};
-    border-radius: 3px;
-    padding: 6px;
+QTextEdit#commitSubject, QTextEdit#commitBody, QTextEdit#commitAuthor {{
+    background: {bg};
+    font-family: "Segoe UI", sans-serif;
+    font-size: 12px;
+    padding: 0;
+    border: none;
 }}
+QTextEdit#commitSubject {{ font-size: 15px; font-weight: 600; }}
+QTextEdit#commitBody {{ font-size: 13px; }}
 QRadioButton[role="revision"] {{
     padding: 5px 8px;
     font-family: Consolas, monospace;

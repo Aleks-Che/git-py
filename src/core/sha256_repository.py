@@ -18,7 +18,12 @@ from src.core.models import (
     StashInfo,
     TagInfo,
 )
-from src.core.name_status import file_pathspecs, parse_name_status, patch_pathspecs
+from src.core.name_status import (
+    file_pathspecs,
+    parse_name_status,
+    parse_raw_numstat,
+    patch_pathspecs,
+)
 
 
 def _git(
@@ -214,7 +219,16 @@ class Sha256Repository:
             show = ("--no-literal-pathspecs", *show)
         return self.git(*show, *options, sha, "--", *paths)
 
-    def changes(self, revision: str) -> list[FileChange]:
+    def changes(self, revision: str, *, include_line_stats: bool = False) -> list[FileChange]:
+        if include_line_stats:
+            try:
+                data = self.commit_diff(revision, ["--raw", "--numstat", "-z"], [])
+                return parse_raw_numstat(data)
+            except InvalidRefError:
+                raise
+            except GitError:
+                # Missing blobs can prevent counting while tree names are still available.
+                pass
         data = self.commit_diff(revision, ["--name-status", "-z"], [])
         return [FileChange(c.path, c.status) for c in parse_name_status(data)]
 

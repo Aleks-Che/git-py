@@ -28,11 +28,9 @@ from src.core.models import BranchAttribution, CommitInfo, FileStatus
 from src.core.repository import RepositoryManager
 from src.ui.main_window import MainWindow
 from src.ui.widgets.diff_view_widget import DiffLineActionMode, DiffViewMode
-from src.ui.widgets.file_list_model import (
-    PATH_TEXT_COLOR,
-    STATUS_BADGE,
-)
+from src.ui.widgets.file_list_model import FileLineStatsRole, FileListDelegate
 from src.ui.widgets.right_panel import RightPanel
+from src.utils.theme import current_theme
 from src.viewmodels.graph_viewmodel import WIP_SHA
 from src.viewmodels.main_viewmodel import MainViewModel
 
@@ -365,7 +363,7 @@ def test_commit_detail_panel_renders_message_and_files(
     detail = panel._commit_detail
 
     # Subject of the test commit is "first".
-    assert "first" in detail._message.text()
+    assert "first" in detail._message.toPlainText()
     # The file we committed in the fixture ("f.txt") shows up in the
     # changed-files list. pygit2 reports a freshly-tracked file as
     # an *add* in the diff, so the row carries a NEW-status
@@ -377,7 +375,7 @@ def test_commit_detail_panel_renders_message_and_files(
     assert any("f.txt" in p for p in paths)
     assert all("<span" not in p for p in paths), (
         "Items must not contain raw HTML markup — the [A] badge is "
-        "painted by _FileRowDelegate from the FileChange payload"
+        "painted by FileListDelegate from the FileChange payload"
     )
 
 
@@ -453,8 +451,9 @@ def test_commit_detail_info_pinned_to_bottom_without_body(
 
     vm.select_commit(head_sha)
     detail = panel._commit_detail
-    assert not detail._body_scroll.isVisible()
-    assert _info_bottom_gap(detail) <= 6
+    assert not detail._body.isVisible()
+    qtbot.waitUntil(lambda: 0 <= _info_bottom_gap(detail) <= 6)
+
 
 
 def test_commit_detail_info_pinned_to_bottom_with_body(
@@ -473,14 +472,13 @@ def test_commit_detail_info_pinned_to_bottom_with_body(
 
     vm.select_commit(head_sha)
     detail = panel._commit_detail
-    assert detail._body_scroll.isVisible()
-    assert _info_bottom_gap(detail) <= 6
+    assert detail._body.isVisible()
+    qtbot.waitUntil(lambda: 0 <= _info_bottom_gap(detail) <= 6)
 
 
-def test_commit_detail_splitter_defaults_to_even_split(
+def test_commit_detail_fits_short_message_until_manual_split(
     qtbot, tmp_git_repo: Path,
 ) -> None:
-    """The message+info pane and the changed-files pane start at 50/50."""
     mgr = _make_committed_repo(tmp_git_repo)
     head_sha = mgr.head_commit.sha
     vm = MainViewModel()
@@ -491,9 +489,104 @@ def test_commit_detail_splitter_defaults_to_even_split(
     panel.show()
 
     vm.select_commit(head_sha)
-    sizes = panel._commit_detail._splitter.sizes()  # noqa: SLF001
-    assert all(s > 0 for s in sizes)
-    assert abs(sizes[0] - sizes[1]) <= 8
+    detail = panel._commit_detail
+    splitter = detail._splitter
+    qtbot.waitUntil(lambda: 0 < splitter.sizes()[0] < splitter.height() // 3)
+    splitter.moveSplitter(300, 1)
+    manual = splitter.sizes()
+    assert manual[0] >= 290
+    detail.show_commit(head_sha)
+    qtbot.waitUntil(lambda: not detail._fit_timer.isActive())
+    assert splitter.sizes() == manual
+    detail._files_header.expander.click()
+    assert not detail._files.isVisible()
+    detail._files_header.expander.click()
+    assert detail._files.isVisible()
+    qtbot.waitUntil(lambda: not detail._fit_timer.isActive())
+    assert splitter.sizes() == manual
+
+
+
+def test_commit_detail_counts_and_revision_actions(qtbot, tmp_git_repo, monkeypatch):
+    mgr = _make_two_commit_repo(tmp_git_repo)
+    head = mgr.head_commit
+    vm = MainViewModel()
+    vm.set_repository(mgr)
+    copied = []
+    monkeypatch.setattr(vm, "copy_to_clipboard", copied.append)
+    panel = RightPanel(vm)
+    qtbot.addWidget(panel)
+    panel.show()
+    vm.select_commit(head.sha)
+    detail = panel._commit_detail
+    assert detail._copy_sha.text() == head.short_sha
+    detail._copy_sha.click()
+    assert copied == [head.sha]
+    assert head.sha not in detail._info.toPlainText()
+    detail._toggle_info.click()
+    assert head.sha in detail._info.toPlainText()
+    assert head.parents[0][:7] in detail._info.toPlainText()
+    assert detail._files_header.count.text() == "2"
+    assert "+2" in detail._files_header.stats.text()
+    assert "−2" in detail._files_header.stats.text()
+    assert detail._files_header.action is None
+    delegate = detail._files.itemDelegate()
+    assert isinstance(delegate, FileListDelegate)
+    assert not delegate.staging_enabled
+    for row in range(2):
+        item = detail._files.item(row)
+        assert item.data(FileLineStatsRole) == (1, 1)
+        assert item.text() in item.toolTip()
+        assert "1 added, 1 removed" in item.toolTip()
+        assert delegate.button_rect(detail._files.visualItemRect(item)).isEmpty()
+
+
+def test_commit_detail_waiting_for_new_sha_clears_old_actions(qtbot, tmp_git_repo, monkeypatch):
+    mgr = _make_two_commit_repo(tmp_git_repo)
+    head = mgr.head_commit
+    vm = MainViewModel()
+    vm.set_repository(mgr)
+    panel = RightPanel(vm)
+    qtbot.addWidget(panel)
+    panel.show()
+    vm.select_commit(head.sha)
+    detail = panel._commit_detail
+    detail.select_file("f.txt")
+    assert detail._current_diff_sha == head.sha
+    monkeypatch.setattr(vm, "request_commit_detail", lambda sha: None)
+    detail.show_commit(head.parents[0])
+    vm.commit_detail_ready.emit(head.sha, head, mgr.get_commit_changes(head.sha))
+    assert detail._files.count() == 0
+    assert not detail._copy_sha.isVisible()
+    assert detail._current_diff_sha is None
+    assert detail.selected_file() is None
+    assert "Loading" in detail._message.toPlainText()
+
+
+def test_commit_detail_long_body_and_metadata_wrap_in_narrow_panel(qtbot):
+    from src.ui.widgets.commit_detail_panel import CommitDetailPanel
+
+    detail = CommitDetailPanel(MainViewModel())
+    qtbot.addWidget(detail)
+    detail.resize(225, 490)
+    detail.show()
+    info = _detail_info()
+    info.sha = "a" * 64
+    info.author_name = "<b>literal</b>"
+    subject = "<b>" + "subject" * 15 + "</b>"
+    info.message = subject + "\n\nhttps://example.org/" + "x" * 200 + "\nA long message" * 100
+    detail._populate(info, [])
+    detail._toggle_info.click()
+    qtbot.waitUntil(lambda: detail._summary_scroll.verticalScrollBar().maximum() > 0)
+    qtbot.waitUntil(lambda: not detail._fit_timer.isActive())
+    assert info.author_name in detail._info.toPlainText()
+    assert info.sha in detail._info.toPlainText()
+    assert detail._message.toPlainText() == subject
+    for text in (detail._message, detail._body, detail._info):
+        assert text.horizontalScrollBar().maximum() == 0
+        assert text.verticalScrollBar().maximum() == 0
+    assert detail._files.isVisible()
+    assert detail._files.height() >= FileListDelegate.ROW_HEIGHT
 
 
 # ----- lazy full-document diff (R3.2 P4 wiring regression) --------------
@@ -1542,62 +1635,10 @@ def _render_row_to_image(panel, row: int):
     return img
 
 
-def _badge_pixels(img) -> list:
-    """Pixels that lie inside the status-badge square."""
-    from PySide6.QtCore import QPoint
-
-    pixels = []
-    m = 4
-    bs = 16
-    for dx in range(bs):
-        for dy in range(bs):
-            x = m + dx
-            y = m + dy
-            if 0 <= x < img.width() and 0 <= y < img.height():
-                pixels.append(img.pixelColor(QPoint(x, y)))
-    return pixels
-
-
-def _path_text_pixels(img) -> list:
-    """Pixels that lie inside the file-path text area."""
-    from PySide6.QtCore import QPoint
-
-    m = 4
-    bs = 16
-    x0 = m + bs + m
-    y_centre = img.height() // 2
-    pixels = []
-    for dx in range(0, 200):
-        for dy in range(-6, 7):
-            x = x0 + dx
-            y = y_centre + dy
-            if 0 <= x < img.width() and 0 <= y < img.height():
-                pixels.append(img.pixelColor(QPoint(x, y)))
-    return pixels
-
-
-def _greenish(pixels) -> int:
-
-    return sum(
-        1 for px in pixels
-        if px.green() > px.red() + 25 and px.green() > px.blue() + 25
-    )
-
-
-def _reddish(pixels) -> int:
-
-    return sum(
-        1 for px in pixels
-        if px.red() > px.green() + 25 and px.red() > px.blue() + 25
-    )
-
-
 def test_commit_detail_new_file_renders_in_green(
     qtbot, tmp_git_repo: Path,
 ) -> None:
-    """An added file's badge is green and its path is the lighter green —
-    matching the WIP panel's two-tone scheme.
-    """
+    """The WIP delegate paints the added path and a translucent green badge."""
     mgr = _make_committed_repo(tmp_git_repo)
     head_sha = mgr.head_commit.sha
     vm = MainViewModel()
@@ -1610,27 +1651,24 @@ def test_commit_detail_new_file_renders_in_green(
 
     detail = panel._commit_detail
     img = _render_row_to_image(detail, 0)
-    badge_pixels = _badge_pixels(img)
-    path_pixels = _path_text_pixels(img)
+    theme = current_theme()
+    green = QColor(theme.path_added)
+    background = QColor(theme.bg)
+    # A quiet corner of the badge is tinted with the foreground at alpha 30.
+    badge = img.pixelColor(18, img.height() // 2)
+    for value, base, tint in zip(badge.getRgb(), background.getRgb(), green.getRgb(), strict=True):
+        assert abs(value - (base + (tint - base) * 30 / 255)) <= 2
 
-    _, badge_color_hex = STATUS_BADGE[FileStatus.NEW]
-    path_color_hex = PATH_TEXT_COLOR[FileStatus.NEW]
-    badge_qcolor = QColor(badge_color_hex)
-    path_qcolor = QColor(path_color_hex)
-
+    # Only inspect the name, excluding both the badge and the count columns.
     assert any(
-        abs(px.red() - badge_qcolor.red()) < 10
-        and abs(px.green() - badge_qcolor.green()) < 10
-        and abs(px.blue() - badge_qcolor.blue()) < 10
-        for px in badge_pixels
-    ), f"Badge should render in {badge_color_hex}; got {badge_pixels[:3]}"
+        all(
+            abs(a - b) < 10
+            for a, b in zip(img.pixelColor(x, y).getRgb(), green.getRgb(), strict=True)
+        )
+        for x in range(42, 94)
+        for y in range(img.height())
+    )
 
-    assert any(
-        abs(px.red() - path_qcolor.red()) < 10
-        and abs(px.green() - path_qcolor.green()) < 10
-        and abs(px.blue() - path_qcolor.blue()) < 10
-        for px in path_pixels
-    ), f"Path should render in {path_color_hex}; got {path_pixels[:3]}"
 
 
 def test_commit_detail_modified_file_uses_neutral_path(
