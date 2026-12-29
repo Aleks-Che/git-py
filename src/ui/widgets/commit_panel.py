@@ -53,7 +53,7 @@ from PySide6.QtWidgets import (
 
 from src.core.models import FileChange, FileStatus
 from src.ui.dialogs.amend_dialog import AmendDialog
-from src.ui.icons import spinner_icon, toolbar_icon
+from src.ui.icons import spinner_angle, spinner_icon, spinner_timer, toolbar_icon
 from src.ui.widgets.commit_controls import (
     ChangeHeaderWidget,
     CommitBarWidget,
@@ -346,10 +346,7 @@ class CommitPanel(QWidget):
         self._generate_action.triggered.connect(self._main_vm.generate_commit_message)
         self._generate = panel_button(self._generate_action.text())
         self._generate.setDefaultAction(self._generate_action)
-        self._generation_angle = 0
-        self._generation_timer = QTimer(self)
-        self._generation_timer.setInterval(80)
-        self._generation_timer.timeout.connect(self._animate_generation)
+        self._generation_timer = spinner_timer(self, self._animate_generation)
         self._generation_status = QLabel()
         self._generation_status.setWordWrap(True)
         self._generation_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -452,8 +449,8 @@ class CommitPanel(QWidget):
         self._refresh_commit_button()
 
     def _animate_generation(self) -> None:
-        self._generation_angle = (self._generation_angle - 30) % 360
-        self._generate_action.setIcon(spinner_icon(self._generation_angle))
+        if self._generate.isVisible():
+            self._generate_action.setIcon(spinner_icon(spinner_angle()))
 
     def _show_generation_status(self, text: str) -> None:
         self._generation_status.setText(text)

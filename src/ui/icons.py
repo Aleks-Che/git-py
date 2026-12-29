@@ -17,8 +17,9 @@ Toggle buttons may supply a separate colour for the checked state.
 from __future__ import annotations
 
 from collections.abc import Callable
+from time import monotonic_ns
 
-from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QStyle
 
@@ -27,6 +28,7 @@ from src.utils.theme import current_theme
 _ICON_SIZE = 16
 _DPR = 2
 _STROKE = 1.5
+_SPINNER_PERIOD_NS = 960_000_000  # One clockwise revolution in 960 ms.
 
 DrawFn = Callable[[QPainter], None]
 
@@ -398,10 +400,26 @@ def _draw_arrow_down(p: QPainter) -> None:
     _head_down(p, QPointF(8, 13.5), 4.5)
 
 
-def spinner_icon(angle: int) -> QIcon:
+def spinner_timer(parent: QObject, on_frame: Callable[[], None]) -> QTimer:
+    """Request smooth updates only while the owning control is busy."""
+    timer = QTimer(parent)
+    timer.setTimerType(Qt.TimerType.PreciseTimer)
+    timer.setInterval(16)
+    timer.timeout.connect(on_frame)
+    return timer
+
+
+def spinner_angle() -> float:
+    """Keep all indicators in phase even when the GUI misses a frame."""
+    return -360.0 * (monotonic_ns() % _SPINNER_PERIOD_NS) / _SPINNER_PERIOD_NS
+
+
+def spinner_icon(angle: float) -> QIcon:
     """An animated progress arc on the same high-DPI grid as toolbar icons."""
-    pm = _render(lambda p: p.drawArc(QRectF(3, 3, 10, 10), angle * 16, 270 * 16),
-                 current_theme().accent_hover)
+    pm = _render(
+        lambda p: p.drawArc(QRectF(3, 3, 10, 10), round(angle * 16), 270 * 16),
+        current_theme().accent_hover,
+    )
     icon = QIcon(pm)
     icon.addPixmap(pm, QIcon.Mode.Disabled)
     return icon

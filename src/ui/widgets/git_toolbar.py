@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QFrame,
@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.ui.icons import spinner_icon, toolbar_icon
+from src.ui.icons import spinner_angle, spinner_icon, spinner_timer, toolbar_icon
 from src.ui.widgets.button_motion import ButtonMotion
 from src.ui.widgets.search_bar import SearchBar
 from src.utils.theme import Theme, current_theme
@@ -79,11 +79,8 @@ class GitToolbarPanel(QWidget):
         self.search_icon = search.addAction(
             toolbar_icon("search"), QLineEdit.ActionPosition.LeadingPosition,
         )
-        self._spinner = QTimer(self)
-        self._spinner.setInterval(75)
-        self._spinner.timeout.connect(self._tick)
+        self._spinner = spinner_timer(self, self._tick)
         self._spinning: QToolButton | None = None
-        self._angle = 0
         self.set_remote_state(False, None, None)
         self.refresh_icons(current_theme())
         self._place_controls()
@@ -100,6 +97,7 @@ class GitToolbarPanel(QWidget):
                 self._update_tip(key)
         self.search_icon.setIcon(toolbar_icon("search"))
         self._search.refresh_icon()
+        self._tick()
 
     def _update_tip(self, key: str, count: int | None = None) -> None:
         action = self._actions[key]
@@ -149,8 +147,8 @@ class GitToolbarPanel(QWidget):
             self._spinner.start()
 
     def _tick(self) -> None:
-        self._angle = (self._angle - 30) % 360
-        self._spinning.setIcon(spinner_icon(self._angle))
+        if self._spinning is not None and self._spinning.isVisible():
+            self._spinning.setIcon(spinner_icon(spinner_angle()))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)

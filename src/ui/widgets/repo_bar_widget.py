@@ -32,7 +32,6 @@ from PySide6.QtCore import (
     QSignalBlocker,
     QSize,
     Qt,
-    QTimer,
     QVariantAnimation,
     Signal,
 )
@@ -63,7 +62,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.ui.icons import spinner_icon
+from src.ui.icons import spinner_angle, spinner_icon, spinner_timer
 from src.utils.theme import Theme, current_theme, watch_theme
 from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.repo_tabs_viewmodel import RepoTab, RepoTabViewModel
@@ -76,7 +75,7 @@ def globe_icon(*, offline: bool = False) -> QIcon:
     return icon
 
 
-def _globe_pixmap(size: int, angle: int | None = None, *, offline: bool = False) -> QPixmap:
+def _globe_pixmap(size: int, angle: float | None = None, *, offline: bool = False) -> QPixmap:
     pixmap = QPixmap(size * 2, size * 2)
     pixmap.setDevicePixelRatio(2)
     pixmap.fill(Qt.GlobalColor.transparent)
@@ -90,7 +89,7 @@ def _globe_pixmap(size: int, angle: int | None = None, *, offline: bool = False)
         color = QColor(gray, gray, gray)
     painter.setPen(QPen(color, 1.25))
     if angle is not None:
-        painter.drawArc(QRectF(1, 1, 14, 14), angle * 16, 250 * 16)
+        painter.drawArc(QRectF(1, 1, 14, 14), round(angle * 16), 250 * 16)
         painter.translate(2.4, 2.4)
         painter.scale(0.7, 0.7)
     painter.drawEllipse(QRectF(1.5, 1.5, 13, 13))
@@ -558,10 +557,7 @@ class RepoBarWidget(QWidget):
         self._busy_sessions: set[str] = set()
         self._offline_sessions: set[str] = set()
         self._clone_sources: set[str | None] = set()
-        self._angle = 0
-        self._spin_timer = QTimer(self)
-        self._spin_timer.setInterval(80)
-        self._spin_timer.timeout.connect(self._spin)
+        self._spin_timer = spinner_timer(self, self._spin)
         watch_theme(self._refresh_icons)
 
         self._vm.tabs_changed.connect(self._rebuild_tabs)
@@ -690,8 +686,8 @@ class RepoBarWidget(QWidget):
         self._refresh_icons()
 
     def _spin(self) -> None:
-        self._angle = (self._angle - 30) % 360
-        self._refresh_icons(animate=True)
+        if self.isVisible():
+            self._refresh_icons(animate=True)
 
     def _refresh_icons(self, *, animate: bool = False) -> None:
         tabs = self._vm.entries
@@ -705,21 +701,24 @@ class RepoBarWidget(QWidget):
             else:
                 self._spin_timer.stop()
         pending = self._clone_sources.copy()
+        angle = spinner_angle()
         globe = disconnected = remote_spinner = local_spinner = None
         for index, tab in enumerate(tabs):
             key = tab.key
             cloning = key in pending
             if cloning or self.session_busy(key):
                 pending.discard(key)
+                if animate and not self._tab_bar.isTabVisible(index):
+                    continue
                 if tab.target:
                     if remote_spinner is None:
-                        frame = _globe_pixmap(16, self._angle)
+                        frame = _globe_pixmap(16, angle)
                         remote_spinner = QIcon(frame)
                         remote_spinner.addPixmap(frame, QIcon.Mode.Disabled)
                     self._tab_bar.setTabIcon(index, remote_spinner)
                 else:
                     if local_spinner is None:
-                        local_spinner = spinner_icon(self._angle)
+                        local_spinner = spinner_icon(angle)
                     self._tab_bar.setTabIcon(index, local_spinner)
             elif not animate and self.session_offline(key):
                 if disconnected is None:
@@ -736,8 +735,10 @@ class RepoBarWidget(QWidget):
             if not animate:
                 self._update_tab_description(index, tab, label)
             label.update()
-        if pending or not animate:
-            self._add_btn.setIcon(spinner_icon(self._angle) if pending else QIcon())
+        if pending:
+            self._add_btn.setIcon(local_spinner or spinner_icon(angle))
+        elif not animate:
+            self._add_btn.setIcon(QIcon())
         if not animate:
             self._add_btn.setText("" if pending else "+")
             self._add_btn.setToolTip("Cloning repository…" if pending else self._add_tip)
