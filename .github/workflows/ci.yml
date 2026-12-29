@@ -54,7 +54,17 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          python -m pytest -v --tb=short -m "not ssh_live" --junitxml=results.xml 2>&1 | tee pytest.log
+          # Run the desktop integration checks first, then collect all remaining modules.
+          desktop=(
+            tests/ui/test_toolbar_icons.py tests/ui/test_wip_safety.py
+            tests/viewmodels/test_worktree_refresh.py tests/ui/test_main_window_toolbar.py
+            tests/ui/test_repo_bar_widget.py tests/ui/test_file_row_columns.py
+            tests/ui/test_left_panel.py
+          )
+          suite=(python -m pytest -v --tb=short -m "not ssh_live" --junitxml=results.xml)
+          "${suite[@]}" "${desktop[@]}" 2>&1 | tee pytest.log
+          mv results.xml desktop.xml
+          "${suite[@]}" "${desktop[@]/#/--ignore=}" 2>&1 | tee pytest.log
 
       - name: Windows regression suite
         if: runner.os == 'Windows'
@@ -110,14 +120,15 @@ jobs:
           if Path("results.xml").exists():
               cases = list(ElementTree.parse("results.xml").iter("testcase"))
               failures = [c for c in cases if c.find("failure") is not None or c.find("error") is not None]
-              if len(failures) > 10:
-                  names = " ".join(dict.fromkeys(c.get("classname", "") for c in failures))
-                  print(f"::error::{len(failures)} failures in {names[:2000].replace('%', '%25')}")
+              by_module = {}
               for case in failures:
+                  module = case.get("classname", "").replace(".", "/") + ".py"
                   for error in case:
-                      if error.tag not in ("failure", "error"):
-                          continue
-                      module = case.get("classname", "").replace(".", "/") + ".py"
-                      detail = f"{case.get('name')}: {error.get('message', '')[:750]}"
-                      line = " ".join(detail.splitlines()).replace("%", "%25")
-                      print(f"::error file={module}::{line}")
+                      if error.tag in ("failure", "error"):
+                          detail = f"{case.get('name')}: {error.get('message', '')[:420]}"
+                          by_module.setdefault(module, []).append(" ".join(detail.splitlines()))
+              if len(by_module) > 10:
+                  print(f"::error::{len(failures)} failures in {' '.join(by_module)[:2000]}")
+              for module, problems in by_module.items():
+                  line = " | ".join(problems)[:2800].replace("%", "%25")
+                  print(f"::error file={module}::{line}")

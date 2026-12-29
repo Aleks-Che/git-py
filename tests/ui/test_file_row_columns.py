@@ -28,14 +28,21 @@ def _button(view, row=0):
 
 
 def _columns(view, counts):
-    """Measure the first and last painted pixels of each number in a neutral row."""
+    """Measure the first and last painted pixels of each signed count."""
     path = view.model().change_at(0).path
-    view.set_line_stats({path: counts}, (4, 3))
+    # Subpixel antialiasing can give the filename red and green edges. Compare
+    # against the same row with the same column widths and no counts.
+    digits = (4, 3)
+    view.set_line_stats({}, digits)
+    baseline = view.viewport().grab().toImage()
+    view.set_line_stats({path: counts}, digits)
     image = view.viewport().grab().toImage()
     scale = image.devicePixelRatio()
     green, red = [], []
-    for x in range(round(45 * scale), round(_button(view).left() * scale)):
+    for x in range(round(_button(view).left() * scale)):
         for y in range(round(FileListDelegate.ROW_HEIGHT * scale)):
+            if image.pixel(x, y) == baseline.pixel(x, y):
+                continue
             color = image.pixelColor(x, y)
             if color.green() > max(color.blue(), color.red()) + 15:
                 green.append(x)

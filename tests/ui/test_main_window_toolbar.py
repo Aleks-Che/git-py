@@ -12,6 +12,7 @@ from __future__ import annotations
 import time
 
 import pygit2
+import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent, QKeySequence
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -263,7 +264,23 @@ def test_about_links_to_github_owner_and_repository(qtbot, monkeypatch):
     assert 'href="https://github.com/Aleks-Che/git-py"' in text
 
 
-def test_native_quit_still_closes_window_without_a_second_exit_label(qtbot):
+@pytest.mark.parametrize(
+    "binding", [None, "", Qt.Key.Key_Exit, "Ctrl+Q"],
+    ids=["native", "unbound", "exit-key", "shortcut"],
+)
+def test_native_quit_still_closes_window_without_a_second_exit_label(qtbot, monkeypatch, binding):
+    from src.ui.widgets import repository_page
+
+    quit_key = QKeySequence(QKeySequence.StandardKey.Quit if binding is None else binding)
+    if binding is not None:
+        # Exercise platforms without a Quit binding as well as dedicated Exit
+        # keys and regular shortcuts. All other shortcuts keep their Qt values.
+        class PlatformSequence(QKeySequence):
+            def __init__(self, value):
+                super().__init__(quit_key if value == QKeySequence.StandardKey.Quit else value)
+
+        monkeypatch.setattr(repository_page, "QKeySequence", PlatformSequence)
+
     window = MainWindow()
     qtbot.addWidget(window)
     window.show()
@@ -272,10 +289,16 @@ def test_native_quit_still_closes_window_without_a_second_exit_label(qtbot):
     qtbot.waitUntil(window.isActiveWindow)
     headings = window.menuBar().actions()
     exit_action = headings[0].menu().actions()[-1]
-    assert exit_action.shortcut() != QKeySequence(Qt.Key.Key_Exit)
-    key = QKeySequence(QKeySequence.StandardKey.Quit)[0]
-    event = QKeyEvent(QEvent.Type.KeyPress, key.key(), key.keyboardModifiers())
-    QApplication.sendEvent(window, event)
+    assert exit_action.text().replace("&", "") == "Exit"
+    dedicated = quit_key == QKeySequence(Qt.Key.Key_Exit)
+    assert exit_action.shortcut() == (QKeySequence() if dedicated else quit_key)
+    if quit_key.isEmpty():
+        # Offscreen Qt on Linux can provide no native shortcut at all.
+        exit_action.trigger()
+    else:
+        key = quit_key[0]
+        event = QKeyEvent(QEvent.Type.KeyPress, key.key(), key.keyboardModifiers())
+        QApplication.sendEvent(window, event)
     assert not window.isVisible()
 
 

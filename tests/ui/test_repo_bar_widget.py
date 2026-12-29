@@ -23,18 +23,10 @@ Each test drives the synchronous builder
 same builder the live :class:`QMenu` consumes — to avoid blocking on
 ``QMenu.exec`` (which would suspend on user input).
 
-Note on paths
--------------
-``RepoTabViewModel.add_tab`` normalises inputs through
-``Path(path).resolve()``; on Windows that turns ``"/repo/a"`` into
-``"C:/repo/a"``. The tests create matching directories under
-``C:/repo`` (skipping on non-Windows where the path is fine as-is) and
-compare ``vm.tabs`` through a resolved set, so the assertions are
-portable.
+The local repository paths are isolated under each test's temporary directory.
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 from PySide6.QtCore import QPoint
@@ -48,20 +40,13 @@ def _ensure_app() -> None:
     QApplication.instance() or QApplication([])
 
 
-def _make_repo(name: str) -> str:
-    """Materialise ``/repo/<name>`` and return the resolved path string.
-
-    On Windows the absolute drive letter is included; the returned
-    string is what we feed into :meth:`RepoTabViewModel.add_tab`.
-    """
-    repo_root = Path("C:/repo") if sys.platform == "win32" else Path("/repo")
-    target = repo_root / name
-    target.mkdir(parents=True, exist_ok=True)
-    return str(target.resolve())
-
-
-def _resolved_set(vm: RepoTabViewModel) -> set[str]:
-    return {Path(p).resolve().as_posix() for p in vm.tabs}
+def _make_tabs(tmp_path: Path, *names: str) -> RepoTabViewModel:
+    vm = RepoTabViewModel()
+    for name in names:
+        path = tmp_path / name
+        path.mkdir()
+        vm.add_tab(str(path))
+    return vm
 
 
 def _action_labels(actions: list[QAction]) -> list[str]:
@@ -77,17 +62,15 @@ def _enabled(actions: list[QAction]) -> dict[str, bool]:
 # ----- menu structure ----------------------------------------------------
 
 
-def test_context_menu_lists_all_five_user_actions(qtbot) -> None:
+def test_context_menu_lists_all_five_user_actions(qtbot, tmp_path: Path) -> None:
     """All five actions must appear in the documented order."""
     _ensure_app()
-    vm = RepoTabViewModel()
-    vm.add_tab(_make_repo("a"))
-    vm.add_tab(_make_repo("b"))
+    vm = _make_tabs(tmp_path, "a", "b")
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
     actions = bar._build_tab_context_menu_actions(  # noqa: SLF001
-        index=0, path="/repo/a", tab_count=2,
+        index=0, path=vm.tabs[0], tab_count=vm.count,
     )
     labels = _action_labels(actions)
     assert labels == [
@@ -99,16 +82,15 @@ def test_context_menu_lists_all_five_user_actions(qtbot) -> None:
     ]
 
 
-def test_context_menu_has_exactly_one_separator(qtbot) -> None:
+def test_context_menu_has_exactly_one_separator(qtbot, tmp_path: Path) -> None:
     """A single separator separates "paths" from "tab ops"."""
     _ensure_app()
-    vm = RepoTabViewModel()
-    vm.add_tab(_make_repo("a"))
+    vm = _make_tabs(tmp_path, "a")
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
     actions = bar._build_tab_context_menu_actions(  # noqa: SLF001
-        index=0, path="/repo/a", tab_count=1,
+        index=0, path=vm.tabs[0], tab_count=vm.count,
     )
     seps = [a for a in actions if a.isSeparator()]
     assert len(seps) == 1
@@ -117,16 +99,15 @@ def test_context_menu_has_exactly_one_separator(qtbot) -> None:
 # ----- disabled-state rules ---------------------------------------------
 
 
-def test_close_other_tabs_disabled_when_only_one(qtbot) -> None:
+def test_close_other_tabs_disabled_when_only_one(qtbot, tmp_path: Path) -> None:
     """With a single tab, 'Close other tabs' is meaningless — disabled."""
     _ensure_app()
-    vm = RepoTabViewModel()
-    vm.add_tab(_make_repo("only"))
+    vm = _make_tabs(tmp_path, "only")
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
     actions = bar._build_tab_context_menu_actions(  # noqa: SLF001
-        index=0, path="/repo/only", tab_count=1,
+        index=0, path=vm.tabs[0], tab_count=vm.count,
     )
     enabled = _enabled(actions)
     assert enabled["Close other tabs"] is False
@@ -138,18 +119,15 @@ def test_close_other_tabs_disabled_when_only_one(qtbot) -> None:
     assert enabled["Copy repo path"] is True
 
 
-def test_close_to_right_disabled_on_rightmost_tab(qtbot) -> None:
+def test_close_to_right_disabled_on_rightmost_tab(qtbot, tmp_path: Path) -> None:
     """Right-click on the last tab — nothing to the right."""
     _ensure_app()
-    vm = RepoTabViewModel()
-    vm.add_tab(_make_repo("a"))
-    vm.add_tab(_make_repo("b"))
-    vm.add_tab(_make_repo("c"))
+    vm = _make_tabs(tmp_path, "a", "b", "c")
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
     actions = bar._build_tab_context_menu_actions(  # noqa: SLF001
-        index=2, path="/repo/c", tab_count=3,
+        index=2, path=vm.tabs[2], tab_count=vm.count,
     )
     enabled = _enabled(actions)
     assert enabled["Close tabs to the right"] is False
@@ -157,16 +135,14 @@ def test_close_to_right_disabled_on_rightmost_tab(qtbot) -> None:
     assert enabled["Close other tabs"] is True
 
 
-def test_close_to_right_enabled_on_non_rightmost(qtbot) -> None:
+def test_close_to_right_enabled_on_non_rightmost(qtbot, tmp_path: Path) -> None:
     _ensure_app()
-    vm = RepoTabViewModel()
-    vm.add_tab(_make_repo("a"))
-    vm.add_tab(_make_repo("b"))
+    vm = _make_tabs(tmp_path, "a", "b")
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
     actions = bar._build_tab_context_menu_actions(  # noqa: SLF001
-        index=0, path="/repo/a", tab_count=2,
+        index=0, path=vm.tabs[0], tab_count=vm.count,
     )
     enabled = _enabled(actions)
     assert enabled["Close tabs to the right"] is True
@@ -175,12 +151,10 @@ def test_close_to_right_enabled_on_non_rightmost(qtbot) -> None:
 # ----- action triggers ---------------------------------------------------
 
 
-def test_show_folder_action_emits_signal_with_clicked_path(qtbot) -> None:
+def test_show_folder_action_emits_signal_with_clicked_path(qtbot, tmp_path: Path) -> None:
     """Triggering Show repo folder emits the clicked tab's path."""
     _ensure_app()
-    vm = RepoTabViewModel()
-    vm.add_tab(_make_repo("first"))
-    vm.add_tab(_make_repo("second"))
+    vm = _make_tabs(tmp_path, "first", "second")
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
@@ -188,17 +162,16 @@ def test_show_folder_action_emits_signal_with_clicked_path(qtbot) -> None:
     bar.show_folder_requested.connect(captured.append)
 
     actions = bar._build_tab_context_menu_actions(  # noqa: SLF001
-        index=1, path="/repo/second", tab_count=2,
+        index=1, path=vm.tabs[1], tab_count=vm.count,
     )
     show = next(a for a in actions if a.text() == "Show repo folder")
     show.trigger()
-    assert captured == ["/repo/second"]
+    assert captured == [(tmp_path / "second").resolve().as_posix()]
 
 
-def test_copy_path_action_emits_signal_with_clicked_path(qtbot) -> None:
+def test_copy_path_action_emits_signal_with_clicked_path(qtbot, tmp_path: Path) -> None:
     _ensure_app()
-    vm = RepoTabViewModel()
-    vm.add_tab(_make_repo("only"))
+    vm = _make_tabs(tmp_path, "only")
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
@@ -206,82 +179,63 @@ def test_copy_path_action_emits_signal_with_clicked_path(qtbot) -> None:
     bar.copy_path_requested.connect(captured.append)
 
     actions = bar._build_tab_context_menu_actions(  # noqa: SLF001
-        index=0, path="/repo/only", tab_count=1,
+        index=0, path=vm.tabs[0], tab_count=vm.count,
     )
     copy = next(a for a in actions if a.text() == "Copy repo path")
     copy.trigger()
-    assert captured == ["/repo/only"]
+    assert captured == [(tmp_path / "only").resolve().as_posix()]
 
 
-def test_close_repo_tab_action_invokes_remove_tab(qtbot) -> None:
+def test_close_repo_tab_action_invokes_remove_tab(qtbot, tmp_path: Path) -> None:
     """Triggering Close repo tab forwards the clicked index to the VM."""
     _ensure_app()
-    vm = RepoTabViewModel()
-    path_a = _make_repo("rt_a")
-    path_b = _make_repo("rt_b")
-    path_c = _make_repo("rt_c")
-    vm.add_tab(path_a)
-    vm.add_tab(path_b)
-    vm.add_tab(path_c)
+    vm = _make_tabs(tmp_path, "rt_a", "rt_b", "rt_c")
+    path_a, _, path_c = vm.tabs
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
     actions = bar._build_tab_context_menu_actions(  # noqa: SLF001
-        index=1, path="/repo/rt_b", tab_count=3,
+        index=1, path=vm.tabs[1], tab_count=vm.count,
     )
     close = next(a for a in actions if a.text() == "Close repo tab")
     close.trigger()
-    assert _resolved_set(vm) == {Path(path_a).resolve().as_posix(),
-                                  Path(path_c).resolve().as_posix()}
+    assert vm.tabs == [path_a, path_c]
 
 
-def test_close_other_tabs_action_invokes_close_others(qtbot) -> None:
+def test_close_other_tabs_action_invokes_close_others(qtbot, tmp_path: Path) -> None:
     _ensure_app()
-    vm = RepoTabViewModel()
-    path_a = _make_repo("co_a")
-    path_b = _make_repo("co_b")
-    path_c = _make_repo("co_c")
-    vm.add_tab(path_a)
-    vm.add_tab(path_b)
-    vm.add_tab(path_c)
+    vm = _make_tabs(tmp_path, "co_a", "co_b", "co_c")
+    _, path_b, _ = vm.tabs
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
     actions = bar._build_tab_context_menu_actions(  # noqa: SLF001
-        index=1, path="/repo/co_b", tab_count=3,
+        index=1, path=vm.tabs[1], tab_count=vm.count,
     )
     close = next(a for a in actions if a.text() == "Close other tabs")
     close.trigger()
-    assert _resolved_set(vm) == {Path(path_b).resolve().as_posix()}
+    assert vm.tabs == [path_b]
 
 
-def test_close_tabs_to_right_action_invokes_close_to_right(qtbot) -> None:
+def test_close_tabs_to_right_action_invokes_close_to_right(qtbot, tmp_path: Path) -> None:
     _ensure_app()
-    vm = RepoTabViewModel()
-    path_a = _make_repo("cr_a")
-    path_b = _make_repo("cr_b")
-    path_c = _make_repo("cr_c")
-    path_d = _make_repo("cr_d")
-    vm.add_tab(path_a)
-    vm.add_tab(path_b)
-    vm.add_tab(path_c)
-    vm.add_tab(path_d)
+    vm = _make_tabs(tmp_path, "cr_a", "cr_b", "cr_c", "cr_d")
+    path_a, path_b, _, _ = vm.tabs
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
     actions = bar._build_tab_context_menu_actions(  # noqa: SLF001
-        index=1, path="/repo/cr_b", tab_count=4,
+        index=1, path=vm.tabs[1], tab_count=vm.count,
     )
     close = next(a for a in actions if a.text() == "Close tabs to the right")
     close.trigger()
-    assert _resolved_set(vm) == {Path(path_a).resolve().as_posix(),
-                                  Path(path_b).resolve().as_posix()}
+    assert vm.tabs == [path_a, path_b]
 
 
 # ----- right click on empty space ---------------------------------------
 
 
-def test_on_tab_context_menu_skips_when_no_tab_hit(qtbot) -> None:
+def test_on_tab_context_menu_skips_when_no_tab_hit(qtbot, tmp_path: Path) -> None:
     """A right click that misses every tab must not show a menu.
 
     The ``customContextMenuRequested`` slot resolves the tab through
@@ -290,8 +244,7 @@ def test_on_tab_context_menu_skips_when_no_tab_hit(qtbot) -> None:
     with bogus data.
     """
     _ensure_app()
-    vm = RepoTabViewModel()
-    vm.add_tab(_make_repo("only_for_miss"))
+    vm = _make_tabs(tmp_path, "only_for_miss")
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 
@@ -306,7 +259,7 @@ def test_on_tab_context_menu_skips_when_no_tab_hit(qtbot) -> None:
     assert emitted_copy == []
 
 
-def test_on_tab_context_menu_skips_when_tab_data_empty(qtbot) -> None:
+def test_on_tab_context_menu_skips_when_tab_data_empty(qtbot, tmp_path: Path) -> None:
     """Defensive guard: a tab whose data is missing/empty must not crash.
 
     During a brief moment between ``_rebuild_tabs`` and the actual
@@ -315,8 +268,7 @@ def test_on_tab_context_menu_skips_when_tab_data_empty(qtbot) -> None:
     clear the clipboard / fail to open Explorer.
     """
     _ensure_app()
-    vm = RepoTabViewModel()
-    vm.add_tab(_make_repo("empty_data"))
+    vm = _make_tabs(tmp_path, "empty_data")
     bar = RepoBarWidget(vm)
     qtbot.addWidget(bar)
 

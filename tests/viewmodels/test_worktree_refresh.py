@@ -98,7 +98,7 @@ def test_slow_monitor_is_bounded_and_cannot_overwrite_newer_state(
         snapshot = read_worktree_status(reader, selected, staged)
         calls.append(get_ident())
         started.set()
-        assert release.wait(5)
+        assert release.wait(15)
         return snapshot
 
     monkeypatch.setattr("src.viewmodels.session_refresh.read_worktree_status", slow_read)
@@ -110,6 +110,11 @@ def test_slow_monitor_is_bounded_and_cannot_overwrite_newer_state(
         assert len(calls) == 1 and calls[0] != gui_thread
         if action == "stage":
             vm.stage_file("hello.txt")
+            # Hold the old scan until the newer write has actually reached the panel.
+            qtbot.waitUntil(
+                lambda: not vm.is_busy() and panel.staged_files() == ["hello.txt"], timeout=10000,
+            )
+            assert panel.unstaged_paths() == []
         elif action == "switch":
             vm.set_repository(None)
         elif action == "stop":
