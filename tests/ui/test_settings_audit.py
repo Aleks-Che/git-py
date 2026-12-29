@@ -217,6 +217,7 @@ def test_interface_settings_apply_to_open_window_and_survive_restart(
             for key, sequence in (
                 ("find_commits", "Alt+F3"), ("fetch", "Alt+F6"),
                 ("save_file", "Ctrl+Alt+S"), ("rebase_earlier", "Alt+F5"),
+                ("commit", "Ctrl+Alt+Return"),
             ):
                 dialog._shortcuts._editors[key].setKeySequence(QKeySequence(sequence))
             assert current_theme() == DARK_THEME
@@ -242,6 +243,9 @@ def test_interface_settings_apply_to_open_window_and_survive_restart(
         assert view._action_find_commits.shortcut() == QKeySequence("Alt+F3")
         assert "Alt+F6" in view._action_fetch.toolTip()
         assert view._diff_view._save_shortcut.key() == QKeySequence("Ctrl+Alt+S")
+        for panel in (view._right_panel._commit_input, view._remote_panel):
+            assert panel._commit_shortcut.key() == QKeySequence("Ctrl+Alt+Return")
+            assert panel._commit_shortcut.context() == Qt.ShortcutContext.WidgetWithChildrenShortcut
 
     check(window)
     window.activateWindow()
@@ -328,15 +332,14 @@ def test_window_palette_matches_painted_graph_and_wip_rows_on_start_and_toggle(
             assert view.count() == 1
             row = view.visualRect(view.model().index(0, 0))
             assert pixel(view.viewport(), row.center().x(), row.center().y()) == QColor(theme.bg)
-        for button, fill in (
-            (cp._stage_all_button, theme.stage.bg),
-            (cp._commit_button, theme.commit_bg),
-            (cp._unstage_all_button, theme.discard.bg),
-            (cp._discard_all_button, theme.discard.bg),
-        ):
+        for button in (cp._stage_all_button, cp._unstage_all_button):
             assert button.isEnabled()
-            assert pixel(button, 5, button.height() // 2) == QColor(fill)
-        icon = cp._discard_all_button.icon().pixmap(14, 14).toImage()
+            assert button.palette().buttonText().color() == QColor(theme.link)
+        assert cp._commit_button.isEnabled()
+        commit = cp._commit_button
+        assert pixel(commit, 5, commit.height() // 2) == QColor(theme.commit_bg)
+        assert cp._discard_action.isEnabled()
+        icon = cp._discard_action.icon().pixmap(14, 14).toImage()
         assert icon.pixelColor(icon.width() // 2, 2) == QColor(theme.discard.text)
 
     check(first)

@@ -83,6 +83,7 @@ _DEFAULT_CONFIG: dict[str, Any] = {
         "undo": "Ctrl+Z",
         "redo": "Ctrl+Y",
         "save_file": "Ctrl+S",
+        "commit": "Ctrl+Return",
         "command_palette": "Ctrl+K",
         "find_commits": "Ctrl+F",
         "rebase_earlier": "Alt+Up",
@@ -630,7 +631,7 @@ def load_splitter_sizes(config: dict[str, Any]) -> dict[str, list[int]]:
 
 
 HOTKEY_LABELS = {
-    "undo": "Undo", "redo": "Redo", "save_file": "Save file",
+    "undo": "Undo", "redo": "Redo", "save_file": "Save file", "commit": "Commit",
     "command_palette": "Command palette", "find_commits": "Find commits",
     "rebase_earlier": "Move earlier in rebase", "rebase_later": "Move later in rebase",
     "fetch": "Fetch", "pull": "Pull", "push": "Push",

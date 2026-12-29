@@ -1,6 +1,8 @@
 """Shared hover and press feedback for toolbar buttons."""
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import (
     QAbstractAnimation,
     QEasingCurve,
@@ -11,53 +13,64 @@ from PySide6.QtCore import (
     QVariantAnimation,
 )
 from PySide6.QtGui import QColor, QPainter, QPen
-from PySide6.QtWidgets import QStyle, QStyleOptionToolButton, QToolButton
+from PySide6.QtWidgets import (
+    QPushButton,
+    QStyle,
+    QStyleOptionButton,
+    QStyleOptionToolButton,
+    QToolButton,
+    QWidget,
+)
 
 from src.utils.theme import current_theme
+
+
+def make_animation(parent: QObject, duration: int, update: Callable) -> QVariantAnimation:
+    """Share the toolbar's timing curve with controls painted by item delegates."""
+    animation = QVariantAnimation(parent)
+    animation.setStartValue(0.0)
+    animation.setEndValue(1.0)
+    animation.setDuration(duration)
+    animation.setEasingCurve(QEasingCurve.Type.InOutQuad)
+    animation.valueChanged.connect(update)
+    return animation
+
+
+def transition(widget: QWidget, animation: QVariantAnimation, active: bool) -> None:
+    """Reverse in place and respect the platform's reduced motion setting."""
+    direction = QAbstractAnimation.Direction
+    animation.setDirection(direction.Forward if active else direction.Backward)
+    target = animation.duration() if active else 0
+    if animation.currentTime() == target:
+        return
+    hint = QStyle.StyleHint.SH_Widget_Animation_Duration
+    if not widget.style().styleHint(hint, None, widget):
+        animation.setCurrentTime(target)
+    elif animation.state() != QAbstractAnimation.State.Running:
+        animation.start()
 
 
 class ButtonMotion(QObject):
     """Animate only the painting of a toolbar-owned button, keeping its hit area fixed."""
 
-    def __init__(self, button: QToolButton):
+    def __init__(self, button: QToolButton | QPushButton):
         super().__init__(button)
         self._button = button
-        self._hover = self._animation(150)
-        self._press = self._animation(75)
+        self._hover = make_animation(self, 150, button.update)
+        self._press = make_animation(self, 75, button.update)
         button.installEventFilter(self)
         button.pressed.connect(self._press_in)
         button.released.connect(self._release)
         self._press.finished.connect(self._release)
 
-    def _animation(self, duration: int) -> QVariantAnimation:
-        animation = QVariantAnimation(self)
-        animation.setStartValue(0.0)
-        animation.setEndValue(1.0)
-        animation.setDuration(duration)
-        animation.setEasingCurve(QEasingCurve.Type.InOutQuad)
-        animation.valueChanged.connect(self._button.update)
-        return animation
-
-    def _transition(self, animation: QVariantAnimation, active: bool) -> None:
-        direction = QAbstractAnimation.Direction
-        animation.setDirection(direction.Forward if active else direction.Backward)
-        target = animation.duration() if active else 0
-        if animation.currentTime() == target:
-            return
-        hint = QStyle.StyleHint.SH_Widget_Animation_Duration
-        if not self._button.style().styleHint(hint, None, self._button):
-            animation.setCurrentTime(target)
-        elif animation.state() != QAbstractAnimation.State.Running:
-            animation.start()
-
     def _press_in(self) -> None:
-        self._transition(self._press, True)
+        transition(self._button, self._press, True)
 
     def _release(self) -> None:
         # A quick tap can finish between two frames. Complete the visual press
         # even then, without delaying the QAction or triggering it ourselves.
         if not self._button.isDown() and self._press.state() == QAbstractAnimation.State.Stopped:
-            self._transition(self._press, False)
+            transition(self._button, self._press, False)
 
     def eventFilter(self, button, event) -> bool:  # noqa: N802
         kind = event.type()
@@ -69,21 +82,22 @@ class ButtonMotion(QObject):
         elif not button.isEnabled():
             return False
         elif kind in (QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.EnabledChange):
-            self._transition(self._hover, button.underMouse())
+            transition(button, self._hover, button.underMouse())
         elif kind == QEvent.Type.MouseButtonRelease:
             # A release outside the hit area can skip QAbstractButton.released.
             if event.button() == Qt.MouseButton.LeftButton and not button.rect().contains(
                 event.position().toPoint()
             ):
-                self._transition(self._press, False)
-                self._transition(self._hover, False)
+                transition(button, self._press, False)
+                transition(button, self._hover, False)
         elif kind == QEvent.Type.Paint:
             self._paint(button)
             return True
         return False
 
-    def _paint(self, button: QToolButton) -> None:
-        option = QStyleOptionToolButton()
+    def _paint(self, button: QToolButton | QPushButton) -> None:
+        primary = isinstance(button, QPushButton)
+        option = QStyleOptionButton() if primary else QStyleOptionToolButton()
         button.initStyleOption(option)
         # Qt's instantaneous hover/pressed styles would flash through a fade.
         state = QStyle.StateFlag
@@ -92,14 +106,19 @@ class ButtonMotion(QObject):
             painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
             hover = self._hover.currentValue()
             self._draw_feedback(painter, hover, self._press.currentValue())
-            control = QStyle.ComplexControl.CC_ToolButton
-            button.style().drawComplexControl(control, option, painter, button)
-            # A checked button's opaque accent covers the usual hover layer.
+            if primary:
+                draw = button.style().drawControl
+                control = QStyle.ControlElement.CE_PushButton
+            else:
+                draw = button.style().drawComplexControl
+                control = QStyle.ComplexControl.CC_ToolButton
+            draw(control, option, painter, button)
+            # An opaque accent covers the usual hover layer.
             # Fade in its themed hover state over the same button geometry.
-            if hover and button.isChecked():
+            if hover and (button.isChecked() or primary):
                 option.state |= state.State_MouseOver
                 painter.setOpacity(hover)
-                button.style().drawComplexControl(control, option, painter, button)
+                draw(control, option, painter, button)
 
     def _draw_feedback(self, painter: QPainter, hover: float, press: float) -> None:
         if not (hover or press):

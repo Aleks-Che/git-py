@@ -54,11 +54,11 @@ def test_saved_staged_file_appears_on_both_sides_without_focus_or_manual_refresh
     assert widget._unstaged_list.model().rowCount() == 2
     assert widget._staged_list.model().rowCount() == 1
     assert panel.staged_files() == ["hello.txt"]
-    qtbot.waitUntil(lambda: displayed_label_text(widget._staged_line_stats) == "+1 | -1")
-    qtbot.waitUntil(lambda: displayed_label_text(widget._unstaged_line_stats) == "+2 | -1")
+    qtbot.waitUntil(lambda: displayed_label_text(widget._staged_line_stats) == "+1 −1")
+    qtbot.waitUntil(lambda: displayed_label_text(widget._unstaged_line_stats) == "+2 −1")
     (nested / "file.txt").write_bytes(b"one\ntwo\nthree")
-    qtbot.waitUntil(lambda: displayed_label_text(widget._unstaged_line_stats) == "+4 | -1")
-    assert displayed_label_text(widget._staged_line_stats) == "+1 | -1"
+    qtbot.waitUntil(lambda: displayed_label_text(widget._unstaged_line_stats) == "+4 −1")
+    assert displayed_label_text(widget._staged_line_stats) == "+1 −1"
     fresh = pygit2.Repository(str(root))
     assert fresh.index.write_tree() == staged_tree
     assert panel.commit_summary() == "Keep my message"
@@ -93,11 +93,11 @@ def test_staging_discards_an_older_line_count(qtbot, monitored, monkeypatch):
     try:
         qtbot.waitUntil(started.is_set)
         widget._stage_all_button.click()
-        qtbot.waitUntil(lambda: displayed_label_text(widget._staged_line_stats) == "+2 | -0")
+        qtbot.waitUntil(lambda: displayed_label_text(widget._staged_line_stats) == "+2 −0")
     finally:
         release.set()
         qtbot.waitUntil(lambda: not panel._stats_loader._workers)
     assert widget._unstaged_line_stats.isHidden()
-    assert displayed_label_text(widget._staged_line_stats) == "+2 | -0"
+    assert displayed_label_text(widget._staged_line_stats) == "+2 −0"
 
 

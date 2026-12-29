@@ -84,7 +84,7 @@ def test_refusing_discard_preserves_both_versions(
     if selection == "graph":
         window._graph_table.discard_changes_requested.emit(WIP_SHA)
     else:
-        panel._discard_all_button.click()
+        panel._discard_action.trigger()
     (title, text, detail), = questions
     assert "Stash All" in detail and "staged, unstaged and untracked" in detail
     assert "outside the selection" in detail
@@ -159,7 +159,7 @@ def test_dismiss_real_discard_prompt(qtbot, dirty_window, escape):
         dismissed.append(True)
 
     QTimer.singleShot(0, cancel)
-    panel._discard_all_button.click()
+    panel._discard_action.trigger()
     assert dismissed
     assert (root / "hello.txt").read_bytes() == b"working"
     assert not window._main_vm.command_processor().can_undo
@@ -169,7 +169,7 @@ def test_dismiss_real_discard_prompt(qtbot, dirty_window, escape):
 def test_discard_all_preserves_untracked(qtbot, dirty_window):
     window, panel, root = dirty_window
     _answer()
-    panel._discard_all_button.click()
+    panel._discard_action.trigger()
     qtbot.waitUntil(lambda: not window._main_vm.is_busy())
     assert (root / "other.txt").read_bytes() == b"untracked"
     assert (root / "hello.txt").read_text() == "hello, world\n"
@@ -208,7 +208,7 @@ def test_stash_all_saves_every_version_without_discard(
     else:
         if source != "all":
             _select(getattr(panel, f"_{source}_list"), "hello.txt")
-        panel._discard_all_button.click()
+        panel._discard_action.trigger()
     assert vm.is_busy() and vm.checkout_activity
     assert "3 files" in questions[0][2]
     qtbot.waitUntil(lambda: not vm.is_busy())
@@ -311,7 +311,7 @@ def test_stash_all_failure_does_not_discard_or_report_success(
 
     monkeypatch.setattr(pygit2.Repository, "stash", fail)
     _answer("stashAllButton")
-    panel._discard_all_button.click()
+    panel._discard_action.trigger()
     qtbot.waitUntil(lambda: not vm.is_busy())
     assert len(errors) == 1
     assert any("ERROR" in log and "simulated stash failure" in log for log in logs)
@@ -347,7 +347,7 @@ def test_completed_stash_is_recorded_even_if_gui_index_read_fails(
 
     monkeypatch.setattr(pygit2.Index, "read", cannot_refresh)
     _answer("stashAllButton")
-    panel._discard_all_button.click()
+    panel._discard_action.trigger()
     qtbot.waitUntil(lambda: not vm.is_busy())
     assert failure and any("completed" in error and "index refresh" in error for error in errors)
     assert not vm.commit_panel_view_model().file_changes()
@@ -369,7 +369,7 @@ def test_stash_all_undo_redo_protect_external_edits(
     vm.error_occurred.connect(errors.append)
     request = vm.prepare_discard()
     _answer("stashAllButton")
-    panel._discard_all_button.click()
+    panel._discard_action.trigger()
     assert vm.is_busy()
     vm.stash_all(request)
     assert errors and "in progress" in errors[-1]
@@ -407,7 +407,7 @@ def test_switch_to_unstaged_selection_removes_old_staged_selection(dirty_window)
     vm.select_file("other.txt")
     assert panel._unstaged_list.selected_paths() == ["other.txt"]
     assert not panel._staged_list.selected_paths()
-    assert panel._discard_all_button.text() == "Discard Selected (1)"
+    assert panel._discard_action.text() == "Discard Selected (1)"
 
 
 def test_staged_deletion_does_not_authorize_discard_of_replacement(
@@ -420,7 +420,7 @@ def test_staged_deletion_does_not_authorize_discard_of_replacement(
     index.write()
     vm.commit_panel_view_model().refresh_status()
     assert vm.prepare_discard() is None
-    assert not panel._discard_all_button.isEnabled()
+    assert not panel._discard_action.isEnabled()
     request = vm.prepare_discard(["hello.txt"])
     assert request.untracked == request.staged == ("hello.txt",)
     assert (root / "hello.txt").read_bytes() == b"working"
@@ -442,7 +442,7 @@ def test_ignored_replacement_blocks_discard(qtbot, dirty_window, committed_repo)
         assert not prompt.findChild(QPushButton, "stashAllButton").isEnabled()
 
     _answer(None, inspect)
-    panel._discard_all_button.click()
+    panel._discard_action.trigger()
     vm.discard_changes()
     qtbot.waitUntil(lambda: not vm.is_busy())
     assert errors and "unlisted file" in errors[-1]
@@ -459,7 +459,7 @@ def test_rebinding_invalidates_open_question(dirty_window, committed_repo, butto
         window.set_repository(committed_repo)
 
     _answer(button, change_tab)
-    panel._discard_all_button.click()
+    panel._discard_action.trigger()
     assert not window._main_vm.is_busy()
     assert (root / "hello.txt").read_bytes() == b"working"
     assert not window._main_vm.command_processor().can_undo
@@ -481,7 +481,7 @@ def test_unstaging_a_new_file_during_prompt_blocks_entire_discard(
         index.write()
 
     _answer(before_click=unstage_elsewhere)
-    panel._discard_all_button.click()
+    panel._discard_action.trigger()
     qtbot.waitUntil(lambda: not vm.is_busy())
     assert errors and "changed" in errors[-1]
     assert (root / "other.txt").read_bytes() == b"untracked"
@@ -499,7 +499,7 @@ def test_close_or_reopen_during_async_discard_preserves_undo(
     errors = []
     vm.error_occurred.connect(errors.append)
     _answer()
-    panel._discard_all_button.click()
+    panel._discard_action.trigger()
     assert vm.is_busy()
     # Completing a concurrent history read must not release the mutation guard.
     vm.graph_view_model().history_loading_changed.emit(True)

@@ -1,22 +1,8 @@
 """Right-panel commit-input view: WIP / staging area for the next commit.
 
-Shown when the user clicks the WIP node in the graph (or otherwise
-selects the WIP state). Structure (top-to-bottom):
-
-* **Discard All Changes** — red button with a trash icon above the
-  unstaged list. Discards all working-tree and index changes at once.
-* **Unstaged Files (N)** — collapsible list, with a green *Stage All
-  Changes* button on the right of the header. Each row shows the
-  file's status badge and path; hovering the row reveals a green
-  *Stage File* button on the right.
-* **Staged Files (N)** — collapsible list. Each row shows the badge
-  and path; hovering reveals a red *Unstage File* button on the right.
-* **Commit block** — sticky at the bottom:
-    * Commit Summary (single-line ``QLineEdit``)
-    * Description (multi-line ``QPlainTextEdit``)
-    * Green *Commit Changes to (N) File(s)* button, enabled once at
-      least one of the two fields is non-empty **and** there is at
-      least one staged file.
+The header links to HEAD and keeps discard behind a confirmation menu.
+Two collapsible lists share aligned line counters. The draft stays pinned
+below them, including the message generator, hooks and amend controls.
 
 Both the unstaged and staged file lists have right-click context menus
 with actions: Stage/Unstage, Discard Changes, Ignore (with sub-menu),
@@ -44,7 +30,7 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QColor, QIcon, QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -57,6 +43,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QSizePolicy,
     QToolButton,
     QToolTip,
     QVBoxLayout,
@@ -66,8 +53,15 @@ from PySide6.QtWidgets import (
 from src.core.models import FileChange, FileStatus
 from src.ui.dialogs.amend_dialog import AmendDialog
 from src.ui.icons import spinner_icon, toolbar_icon
+from src.ui.widgets.commit_controls import (
+    ChangeHeaderWidget,
+    CommitButtonWidget,
+    panel_button,
+    set_chevron,
+)
 from src.ui.widgets.file_list_model import (
     FileChangeRole,
+    FileLineStatsRole,
     FileListDelegate,
     FileListModel,
 )
@@ -204,124 +198,176 @@ class CommitPanel(QWidget):
         self._refresh_all()
         watch_theme(self._apply_theme)
 
-    def _apply_theme(self, theme: Theme) -> None:
-        self._discard_all_button.setIcon(_trash_icon(theme))
-        self._refresh_line_stats()
-        if not self._generation_timer.isActive():
-            self._generate_action.setIcon(toolbar_icon("sparkles"))
+    def set_commit_shortcut(self, sequence: QKeySequence) -> None:
+        self._commit_shortcut.setKey(sequence)
+        self._commit_button.set_sequence(sequence)
 
-    # ----- construction -----------------------------------------------
+    def _apply_theme(self, theme: Theme) -> None:
+        self._discard_action.setIcon(_trash_icon(theme))
+        self._branch_icon.setPixmap(toolbar_icon("branch", color=theme.link).pixmap(15, 15))
+        self._history.setIcon(toolbar_icon("history", color=theme.text_dim))
+        self._more.setIcon(toolbar_icon("more", color=theme.text_dim))
+        self._unstaged_header.apply_theme(theme, "plus")
+        self._staged_header.apply_theme(theme, "minus")
+        self._commit_button.setIcon(toolbar_icon("commit", color=theme.text_on_accent))
+        set_chevron(self._toggle_description)
+        self._refresh_line_stats()
+        self._refresh_commit_button()
+        if not self._generation_timer.isActive():
+            self._generate_action.setIcon(toolbar_icon("sparkles", color=theme.stash_text))
 
     def _build_ui(self) -> None:
-        # --- Discard All Changes button ---------------------------------
-        self._discard_all_button = QPushButton("Discard All Tracked", self)
-        self._discard_all_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._discard_all_button.setIcon(_trash_icon(current_theme()))
-        self._discard_all_button.setProperty("role", "discard")
-        self._discard_all_button.setEnabled(False)
-        self._discard_all_button.clicked.connect(self._on_discard_all_clicked)
+        self.setObjectName("changesPanel")
+        # A newly shown splitter pane can be zero-width until its first layout pass.
+        self.setMinimumWidth(200)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(self._build_header())
 
-        discard_row = QHBoxLayout()
-        discard_row.setContentsMargins(0, 0, 0, 0)
-        discard_row.addStretch(1)
-        discard_row.addWidget(self._discard_all_button)
-
-        # --- Unstaged Files block ---
-        self._unstaged_expander = QToolButton(self)
-        self._unstaged_expander.setCheckable(True)
-        self._unstaged_expander.setChecked(True)
-        self._unstaged_expander.setStyleSheet(
-            "QToolButton { border: none; background: transparent; "
-            "font-weight: bold; padding: 4px 0; } "
-            "QToolButton:pressed { background: transparent; }",
-        )
-        self._unstaged_expander.setArrowType(Qt.ArrowType.DownArrow)
-        self._unstaged_expander.setToolButtonStyle(
-            Qt.ToolButtonStyle.ToolButtonTextBesideIcon,
-        )
-        self._unstaged_expander.toggled.connect(self._on_unstaged_toggled)
-
-        self._unstaged_header = QLabel("Unstaged Files (0)", self)
-        self._unstaged_header.setStyleSheet(
-            "font-weight: bold; padding: 4px 0; ",
-        )
-        self._unstaged_header.setVisible(False)
-
-        self._stage_all_button = QPushButton("Stage All", self)
-        self._stage_all_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._stage_all_button.setProperty("role", "stage")
-        self._stage_all_button.setEnabled(False)
+        self._unstaged_header = ChangeHeaderWidget("Unstaged", "Stage", self)
+        self._staged_header = ChangeHeaderWidget("Staged", "Unstage", self)
+        self._stage_all_button = self._unstaged_header.action
+        self._unstage_all_button = self._staged_header.action
+        self._unstaged_line_stats = self._unstaged_header.stats
+        self._staged_line_stats = self._staged_header.stats
         self._stage_all_button.clicked.connect(self._on_stage_all_clicked)
-
-        unstaged_header_row = QHBoxLayout()
-        unstaged_header_row.setContentsMargins(0, 0, 0, 0)
-        unstaged_header_row.setSpacing(8)
-        self._unstaged_expander.setSizePolicy(
-            self._unstaged_expander.sizePolicy().horizontalPolicy(),
-            self._unstaged_expander.sizePolicy().verticalPolicy(),
-        )
-        unstaged_header_row.addWidget(self._unstaged_expander, stretch=1)
-        self._unstaged_line_stats = QLabel(self)
-        self._unstaged_line_stats.setToolTip("Lines added and removed in unstaged files")
-        unstaged_header_row.addWidget(self._stage_all_button)
+        self._unstage_all_button.clicked.connect(self._on_unstage_all_clicked)
 
         self._unstaged_list = FileListView(
             staged=False, parent=self, can_stop_tracking=self._main_vm.can_stop_tracking,
         )
-        self._unstaged_list.clicked.connect(self._on_unstaged_index_clicked)
-        self._unstaged_list.stage_file_requested.connect(self._on_stage_file)
-        self._unstaged_list.context_action_requested.connect(
-            self._on_unstaged_context_action,
-        )
-
-        # --- Staged Files block ---
-        self._staged_expander = QToolButton(self)
-        self._staged_expander.setCheckable(True)
-        self._staged_expander.setChecked(True)
-        self._staged_expander.setStyleSheet(self._unstaged_expander.styleSheet())
-        self._staged_expander.setArrowType(Qt.ArrowType.DownArrow)
-        self._staged_expander.setToolButtonStyle(
-            Qt.ToolButtonStyle.ToolButtonTextBesideIcon,
-        )
-        self._staged_expander.toggled.connect(self._on_staged_toggled)
-
-        self._unstage_all_button = QPushButton("Unstage All", self)
-        self._unstage_all_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._unstage_all_button.setProperty("role", "discard")
-        self._unstage_all_button.setEnabled(False)
-        self._unstage_all_button.clicked.connect(self._on_unstage_all_clicked)
-
-        staged_header_row = QHBoxLayout()
-        staged_header_row.setContentsMargins(0, 0, 0, 0)
-        staged_header_row.setSpacing(8)
-        self._staged_expander.setSizePolicy(
-            self._staged_expander.sizePolicy().horizontalPolicy(),
-            self._staged_expander.sizePolicy().verticalPolicy(),
-        )
-        staged_header_row.addWidget(self._staged_expander, stretch=1)
-        self._staged_line_stats = QLabel(self)
-        self._staged_line_stats.setToolTip("Lines added and removed in staged files")
-        staged_header_row.addWidget(self._unstage_all_button)
-
         self._staged_list = FileListView(
             staged=True, parent=self, can_stop_tracking=self._main_vm.can_stop_tracking,
         )
+        self._unstaged_list.clicked.connect(self._on_unstaged_index_clicked)
         self._staged_list.clicked.connect(self._on_staged_index_clicked)
+        self._unstaged_list.stage_file_requested.connect(self._on_stage_file)
         self._staged_list.stage_file_requested.connect(self._on_unstage_file)
-        self._staged_list.context_action_requested.connect(
-            self._on_staged_context_action,
-        )
+        self._unstaged_list.context_action_requested.connect(self._on_unstaged_context_action)
+        self._staged_list.context_action_requested.connect(self._on_staged_context_action)
+        for header, view in (
+            (self._unstaged_header, self._unstaged_list),
+            (self._staged_header, self._staged_list),
+        ):
+            header.expander.toggled.connect(view.setVisible)
+            header.expander.toggled.connect(self._sync_spacer)
+            outer.addWidget(header)
+            outer.addWidget(view, 1)
+        self._spacer = QWidget()
+        self._spacer.hide()
+        outer.addWidget(self._spacer, 1)
+        self._commit_container = self._build_editor()
+        outer.addWidget(self._commit_container)
+        self._commit_shortcut = QShortcut(self._commit_container)
+        self._commit_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._commit_shortcut.setAutoRepeat(False)
+        self._commit_shortcut.activated.connect(self._commit_button.click)
+        self._apply_theme(current_theme())
 
-        # --- Commit block (sticky at the bottom) ---
-        self._summary = QLineEdit(self)
-        self._summary.setPlaceholderText("Commit Summary")
+    def _sync_spacer(self) -> None:
+        self._spacer.setVisible(self._unstaged_list.isHidden() and self._staged_list.isHidden())
+
+    def _build_header(self) -> QWidget:
+        bar = QWidget(self)
+        bar.setObjectName("changesBar")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(10, 8, 7, 8)
+        layout.setSpacing(3)
+        title = QLabel("Changes")
+        title.setObjectName("changesTitle")
+        layout.addWidget(title)
+        layout.addSpacing(5)
+        self._branch_icon = QLabel()
+        self._branch = QLabel()
+        self._branch.setObjectName("changesBranch")
+        self._branch.setTextFormat(Qt.TextFormat.PlainText)
+        self._branch.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        layout.addWidget(self._branch_icon)
+        layout.addWidget(self._branch, 1)
+        self._history = panel_button("View latest commit")
+        self._history.clicked.connect(self._open_head)
+        self._more = panel_button("More actions")
+        menu = QMenu(self._more)
+        menu.setToolTipsVisible(True)
+        self._discard_action = menu.addAction("Discard All Tracked")
+        self._discard_action.triggered.connect(self._on_discard_all_clicked)
+        self._more.setMenu(menu)
+        self._more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        layout.addWidget(self._history)
+        layout.addWidget(self._more)
+        self._main_vm.branch_panel_view_model().references_changed.connect(self._refresh_branch)
+        self._main_vm.busy_changed.connect(self._refresh_branch)
+        self._refresh_branch()
+        return bar
+
+    def _refresh_branch(self) -> None:
+        branches = self._main_vm.branch_panel_view_model()
+        name = branches.current_branch_name() or ""
+        if name == "HEAD" and branches.head_sha:
+            name = f"HEAD · {branches.head_sha[:8]}"
+        self._branch.setToolTip(name)
+        self._fit_branch_name()
+        self._branch_icon.setVisible(bool(name))
+        self._history.setEnabled(bool(branches.head_sha) and not self._main_vm.is_busy())
+
+    def _fit_branch_name(self) -> None:
+        self._branch.setText(self._branch.fontMetrics().elidedText(
+            self._branch.toolTip(), Qt.TextElideMode.ElideMiddle, self._branch.width(),
+        ))
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit_branch_name()
+        self._fit_options()
+
+    def _fit_options(self) -> None:
+        # Leave room for the published warning and keep hook settings reachable.
+        target = self._vm.amend_preview
+        caption = "Amend last commit"
+        if target is not None:
+            caption = f"Amend {target.sha[:8]}"
+            if target.published:
+                caption += "  ·  Published"
+                if self._amend.fontMetrics().horizontalAdvance(caption) + 82 > self.width():
+                    caption = "Amend · Published"
+        self._amend.setText(caption)
+        style = Qt.ToolButtonStyle
+        width = self._hooks.fontMetrics().horizontalAdvance(self._hooks.text()) + 40
+        compact = self.width() < self._amend.sizeHint().width() + width + 24
+        desired = style.ToolButtonIconOnly if compact else style.ToolButtonTextBesideIcon
+        if self._hooks.toolButtonStyle() != desired:
+            self._hooks.setToolButtonStyle(desired)
+
+    def _open_head(self) -> None:
+        sha = self._main_vm.branch_panel_view_model().head_sha
+        if sha and not self._main_vm.is_busy():
+            self._main_vm.set_selected_commit(sha)
+
+    def _build_editor(self) -> QWidget:
+        container = QWidget(self)
+        container.setObjectName("commit-block")
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(0)
+        editor = QWidget()
+        editor.setObjectName("commitEditor")
+        fields = QVBoxLayout(editor)
+        fields.setContentsMargins(1, 1, 1, 1)
+        fields.setSpacing(0)
+        summary_row = QHBoxLayout()
+        summary_row.setContentsMargins(4, 3, 4, 3)
+        summary_row.setSpacing(2)
+        self._summary = QLineEdit()
+        self._summary.setPlaceholderText("Commit summary")
+        self._summary.setAccessibleName("Commit summary")
         self._summary.setClearButtonEnabled(True)
-        self._generate_action = self._summary.addAction(
-            toolbar_icon("sparkles"), QLineEdit.ActionPosition.TrailingPosition,
-        )
-        self._generate_action.setText("Generate commit message with AI")
+        self._generate_action = QAction("Generate commit message with AI", self)
         self._generate_action.setToolTip("Generate summary and description from staged changes")
         self._generate_action.triggered.connect(self._main_vm.generate_commit_message)
+        self._generate = panel_button(self._generate_action.text())
+        self._generate.setDefaultAction(self._generate_action)
         self._generation_angle = 0
         self._generation_timer = QTimer(self)
         self._generation_timer.setInterval(80)
@@ -331,65 +377,54 @@ class CommitPanel(QWidget):
         self._generation_status.setTextFormat(Qt.TextFormat.PlainText)
         self._generation_status.hide()
 
-        self._description = QPlainTextEdit(self)
+        self._toggle_description = panel_button("Hide description")
+        self._toggle_description.setCheckable(True)
+        self._toggle_description.setChecked(True)
+        self._toggle_description.toggled.connect(self._set_description_visible)
+        summary_row.addWidget(self._summary, 1)
+        summary_row.addWidget(self._generate)
+        summary_row.addWidget(self._toggle_description)
+        fields.addLayout(summary_row)
+        self._description = QPlainTextEdit()
         self._description.setPlaceholderText("Description")
+        self._description.setAccessibleName("Description")
         self._description.setTabChangesFocus(True)
-        # A compact window still needs room for both lists when the toolbar wraps.
-        self._description.setMinimumHeight(2 * self._description.fontMetrics().lineSpacing() + 12)
-        self._description.setMaximumHeight(120)
+        self._description.setMinimumHeight(self._description.fontMetrics().lineSpacing() + 12)
+        self._description.setMaximumHeight(56)
+        fields.addWidget(self._description)
+        layout.addWidget(editor)
+        layout.addWidget(self._generation_status)
 
-        self._amend = QCheckBox("Amend last commit", self)
+        options = QHBoxLayout()
+        options.setContentsMargins(0, 4, 0, 4)
+        self._amend = QCheckBox("Amend last commit")
+        self._amend.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._amend.setToolTip(
             "Edit the latest commit and include staged changes. Your ordinary draft is kept.",
         )
         self._amend.clicked.connect(self._vm.set_amend_mode)
-        self._hooks = QToolButton(self)
-        self._hooks.setToolTip("Configure Git hooks for commit and amend in this working copy.")
+        self._hooks = panel_button("Configure Git hooks for commit and amend", text="Hooks off")
+        self._hooks.setObjectName("commitHooks")
         self._hooks.clicked.connect(lambda: self._main_vm.commit_hooks.settings_requested.emit())
-
-        self._commit_button = QPushButton("Commit Changes to 0 File", self)
-        self._commit_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._commit_button.setProperty("role", "stage")
-        self._commit_button.setObjectName("commitChanges")
-        self._commit_button.setEnabled(False)
-        self._commit_button.clicked.connect(self._on_commit_clicked)
-
-        commit_layout = QVBoxLayout()
-        commit_layout.setContentsMargins(0, 0, 0, 0)
-        commit_layout.setSpacing(4)
-        options = QHBoxLayout()
         options.addWidget(self._amend, 1)
         options.addWidget(self._hooks)
-        commit_layout.addLayout(options)
-        commit_layout.addWidget(self._summary)
-        commit_layout.addWidget(self._description, stretch=1)
-        commit_layout.addWidget(self._generation_status)
-        commit_layout.addWidget(self._commit_button)
+        layout.addLayout(options)
+        self._commit_button = CommitButtonWidget(container)
+        self._commit_button.clicked.connect(self._on_commit_clicked)
+        layout.addWidget(self._commit_button)
+        return container
 
-        commit_container = QWidget(self)
-        commit_container.setObjectName("commit-block")
-        commit_container.setLayout(commit_layout)
-        self._commit_container = commit_container
-
-        # --- Outer layout: scrollable lists on top, commit block pinned ---
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(8, 8, 8, 8)
-        outer.setSpacing(2)
-        outer.addLayout(discard_row)
-        outer.addLayout(unstaged_header_row)
-        outer.addWidget(self._unstaged_line_stats)
-        outer.addWidget(self._unstaged_list, stretch=1)
-        outer.addLayout(staged_header_row)
-        outer.addWidget(self._staged_line_stats)
-        outer.addWidget(self._staged_list, stretch=1)
-        outer.addSpacing(4)
-        outer.addWidget(commit_container)
+    def _set_description_visible(self, visible: bool) -> None:
+        self._description.setVisible(visible)
+        label = "Hide description" if visible else "Show description"
+        self._toggle_description.setToolTip(label)
+        self._toggle_description.setAccessibleName(label)
+        set_chevron(self._toggle_description)
 
     def _wire_signals(self) -> None:
         self._summary.textChanged.connect(self._on_summary_changed)
         self._description.textChanged.connect(self._on_description_changed)
         self._vm.file_changes_changed.connect(self._refresh_file_lists)
-        self._vm.staged_files_changed.connect(self._refresh_file_lists)
         self._vm.line_stats_changed.connect(self._refresh_line_stats)
         self._vm.commit_summary_changed.connect(self._on_summary_from_vm)
         self._vm.commit_description_changed.connect(self._on_description_from_vm)
@@ -434,7 +469,8 @@ class CommitPanel(QWidget):
             self._animate_generation()
         else:
             self._generation_timer.stop()
-            self._generate_action.setIcon(toolbar_icon("sparkles"))
+            icon = toolbar_icon("sparkles", color=current_theme().stash_text)
+            self._generate_action.setIcon(icon)
         self._refresh_commit_button()
 
     def _animate_generation(self) -> None:
@@ -454,6 +490,18 @@ class CommitPanel(QWidget):
     def _refresh_line_stats(self) -> None:
         stats = self._vm.line_stats
         theme = current_theme()
+        unstaged = stats.unstaged_by_path if stats else {}
+        staged = stats.staged_by_path if stats else {}
+        # The same two column widths must apply even when a group is collapsed.
+        max_added = max_removed = 0
+        for group in (unstaged, staged):
+            for pair in group.values():
+                if pair:
+                    max_added = max(max_added, pair[0])
+                    max_removed = max(max_removed, pair[1])
+        digits = max(2, len(str(max_added))), max(2, len(str(max_removed)))
+        self._unstaged_list.set_line_stats(unstaged, digits)
+        self._staged_list.set_line_stats(staged, digits)
         for label, counts in (
             (self._unstaged_line_stats, stats.unstaged if stats else None),
             (self._staged_line_stats, stats.staged if stats else None),
@@ -464,8 +512,8 @@ class CommitPanel(QWidget):
                 continue
             added, removed = counts
             label.setText(
-                f'<span style="color: {theme.diff_added_text.lower()}">+{added}</span> | '
-                f'<span style="color: {theme.diff_removed_text.lower()}">-{removed}</span>'
+                f'<span style="color: {theme.diff_added_text.lower()}">+{added}</span>&nbsp;'
+                f'<span style="color: {theme.diff_removed_text.lower()}">−{removed}</span>'
             )
 
     def _refresh_file_lists(self) -> None:
@@ -476,27 +524,11 @@ class CommitPanel(QWidget):
         self._unstaged_list.populate(unstaged)
         self._staged_list.populate(staged)
 
-        n_unstaged = len(unstaged)
-        n_staged = len(staged)
-
-        self._unstaged_expander.setText(f"  Unstaged Files ({n_unstaged})")
-        self._staged_expander.setText(f"  Staged Files ({n_staged})")
-        self._unstaged_header.setText(f"Unstaged Files ({n_unstaged})")
+        self._unstaged_header.set_count(len(unstaged))
+        self._staged_header.set_count(len(staged))
         self._highlight_selected_file()
         self._on_selection_changed()
         self._refresh_commit_button()
-
-    def _on_unstaged_toggled(self, checked: bool) -> None:
-        self._unstaged_list.setVisible(checked)
-        self._unstaged_expander.setArrowType(
-            Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow,
-        )
-
-    def _on_staged_toggled(self, checked: bool) -> None:
-        self._staged_list.setVisible(checked)
-        self._staged_expander.setArrowType(
-            Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow,
-        )
 
     def _on_summary_changed(self, text: str) -> None:
         self._vm.set_commit_summary(text)
@@ -518,6 +550,8 @@ class CommitPanel(QWidget):
     def _on_description_from_vm(self, text: str) -> None:
         if self._description.toPlainText() == text:
             return
+        if text:
+            self._toggle_description.setChecked(True)
         self._description.blockSignals(True)
         try:
             self._description.setPlainText(text)
@@ -606,17 +640,17 @@ class CommitPanel(QWidget):
             (self._stage_all_button, "Stage", len(unstaged_selected)),
             (self._unstage_all_button, "Unstage", len(staged_selected)),
         ):
-            button.setText(f"{verb} {count}" if count >= 2 else f"{verb} All")
+            button.setText(f"{verb} {count}" if count >= 2 else f"{verb} all")
             label = f"{verb} {count} Selected Files" if count >= 2 else f"{verb} All Changes"
             button.setToolTip(label if exact else hint)
             button.setAccessibleName(label)
-        self._discard_all_button.setText(
+        self._discard_action.setText(
             f"Discard Selected ({total})" if total else "Discard All Tracked",
         )
         working = self._vm.unstaged_files()
         untracked = {item.path for item in working if item.status == FileStatus.UNTRACKED}
-        self._discard_all_button.setToolTip("" if exact else hint)
-        self._discard_all_button.setEnabled(exact and (
+        self._discard_action.setToolTip("" if exact else hint)
+        self._discard_action.setEnabled(exact and (
             bool(total or self._vm.staged_paths_set() - untracked)
             or any(item.status != FileStatus.UNTRACKED for item in working)
         ))
@@ -775,6 +809,9 @@ class CommitPanel(QWidget):
         hooks = self._main_vm.commit_hooks
         busy = self._main_vm.is_busy() or self._vm.amend_loading or hooks.active
         self._hooks.setText("Hooks on" if hooks.enabled else "Hooks off")
+        theme = current_theme()
+        color = theme.success if hooks.enabled else theme.text_dim
+        self._hooks.setIcon(toolbar_icon("hooks", color=color))
         self._hooks.setEnabled(not busy and hooks.workdir is not None)
         self._staged_list.setDisabled(hooks.active)
         self._unstaged_list.setDisabled(hooks.active)
@@ -787,21 +824,14 @@ class CommitPanel(QWidget):
             self._vm.amend_loading or hooks.active or (busy and target is not None),
         )
         self._description.setReadOnly(self._summary.isReadOnly())
-        caption = "Amend last commit"
-        if target is not None:
-            caption = f"Amend {target.sha[:8]}" + ("  ·  Published" if target.published else "")
-        self._amend.setText(caption)
-        label = (
-            f"Commit Changes to {staged_count} File"
-            if staged_count == 1
-            else f"Commit Changes to {staged_count} Files"
-        )
+        self._fit_options()
+        label = f"Commit {_file_count(staged_count)}"
         if self._vm.amend_loading:
             label = "Reading commit and index…"
         elif target is not None:
             detail = f"{staged_count} staged" if staged_count else "message only"
             label = f"Review amend · {detail}…"
-        self._commit_button.setText(label)
+        self._commit_button.set_caption(label)
         allowed = staged_count > 0 if target is None else not self._vm.is_generating
         self._commit_button.setEnabled(has_input and allowed and not busy)
         self._generate_action.setEnabled(
@@ -835,7 +865,7 @@ class FileListView(QListView):
     TOOLTIP_DELAY_MS = 1000
 
     stage_file_requested = Signal(str)
-    """Forwarded from :class:`FileListDelegate`."""
+    """A left press and release on the same painted action."""
 
     context_action_requested = Signal(str, str)
     """Emitted with ``(action, path)`` when a context-menu item is chosen."""
@@ -865,8 +895,6 @@ class FileListView(QListView):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._on_context_menu)
         self.viewport().setAutoFillBackground(False)
-        self.entered.connect(self._on_entered)
-        self._delegate.stage_file_requested.connect(self.stage_file_requested)
         self.viewport().setMouseTracking(True)
 
         self._tooltip_timer = QTimer(self)
@@ -875,6 +903,8 @@ class FileListView(QListView):
         self._tooltip_timer.timeout.connect(self._on_tooltip_timer)
         self._tooltip_index = QModelIndex()
         self._tooltip_pos = QPoint()
+        self.verticalScrollBar().valueChanged.connect(self._reset_feedback)
+        self._model.modelAboutToBeReset.connect(self._reset_feedback)
 
     # -- public API -------------------------------------------------------
 
@@ -882,9 +912,16 @@ class FileListView(QListView):
         """Replace all rows with the supplied *changes*."""
         self._model.set_changes(changes)
 
+    def set_line_stats(
+        self, by_path: dict[str, tuple[int, int] | None], digits: tuple[int, int],
+    ) -> None:
+        self._delegate.set_column_digits(digits)
+        self._model.set_line_stats(by_path)
+
     def set_staging_enabled(self, enabled: bool) -> None:
         if enabled != self._delegate.staging_enabled:
             self._delegate.staging_enabled = enabled
+            self._reset_feedback()
             self.viewport().update()
 
     def count(self) -> int:
@@ -931,7 +968,10 @@ class FileListView(QListView):
         menu = self._build_context_menu(selected)
         if menu is None:
             return
-        menu.exec(self.viewport().mapToGlobal(position))
+        try:
+            menu.exec(self.viewport().mapToGlobal(position))
+        finally:
+            menu.deleteLater()
 
     def _add_stop_tracking_action(self, menu: QMenu, selected: list[str]) -> None:
         if self._can_stop_tracking is None or not self._can_stop_tracking(selected):
@@ -1140,33 +1180,55 @@ class FileListView(QListView):
             )
         return menu
 
-    # -- hover forwarding to delegate -------------------------------------
+    # -- painted actions use the same bounds for painting and hit testing --
 
-    def _on_entered(self, index: QModelIndex) -> None:
-        self._delegate.set_hovered_index(index)
-        self._schedule_tooltip(index, QPoint())
-        self.viewport().update()
+    def _over_button(self, index: QModelIndex, pos: QPoint) -> bool:
+        return index.isValid() and self._delegate.button_rect(self.visualRect(index)).contains(pos)
+
+    def _reset_feedback(self) -> None:
+        self._delegate.reset_feedback()
+        self._cancel_tooltip()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            pos = event.position().toPoint()
+            index = self.indexAt(pos)
+            if self._over_button(index, pos):
+                self._cancel_tooltip()
+                if self._delegate.staging_enabled:
+                    self._delegate.set_pressed_row(index.row())
+                return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        pressed = self._delegate.pressed_row
+        if event.button() == Qt.MouseButton.LeftButton and pressed is not None:
+            pos = event.position().toPoint()
+            index = self.indexAt(pos)
+            self._delegate.set_pressed_row(None)
+            if index.row() == pressed and self._over_button(index, pos):
+                self.stage_file_requested.emit(index.data(FileChangeRole).path)
+            else:
+                self._delegate.set_button_row(None)
+            return
+        super().mouseReleaseEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        super().mouseMoveEvent(event)
-        index = self.indexAt(event.pos())
-        if index.isValid():
-            item_rect = self.visualRect(index)
-            btn_rect = self._button_rect(item_rect)
-            over = btn_rect.contains(event.pos())
-            self._delegate.set_button_row(index.row() if over else None)
-            self._schedule_tooltip(index, event.pos())
-        else:
-            self._delegate.set_button_row(None)
-            self._cancel_tooltip()
-        self.viewport().update()
+        pos = event.position().toPoint()
+        index = self.indexAt(pos)
+        pressed = self._delegate.pressed_row
+        over = self._delegate.staging_enabled and self._over_button(index, pos)
+        self._delegate.set_button_row(
+            index.row() if over and pressed in (None, index.row()) else None,
+        )
+        if pressed is None:
+            super().mouseMoveEvent(event)
+            self._schedule_tooltip(index, pos)
 
     def leaveEvent(self, event) -> None:  # noqa: N802
         super().leaveEvent(event)
-        self._delegate.set_hovered_index(QModelIndex())
         self._delegate.set_button_row(None)
         self._cancel_tooltip()
-        self.viewport().update()
 
     def viewportEvent(self, event) -> bool:  # noqa: N802
         """Suppress Qt's style-driven tooltip — we manage our own delay."""
@@ -1181,29 +1243,30 @@ class FileListView(QListView):
             QEvent.Type.Hide,
             QEvent.Type.FocusOut,
         ):
-            self._cancel_tooltip()
+            self._reset_feedback()
         return super().event(event)
 
     # -- tooltip helpers --------------------------------------------------
 
     def _schedule_tooltip(self, index: QModelIndex, pos: QPoint) -> None:
-        """Restart the 1.5 s timer for *index*; small movements within the
-        same row do not reset it.
-        """
+        """Only restart when the hovered row or action changes."""
         if not index.isValid():
             self._cancel_tooltip()
             return
         same_row = (
             self._tooltip_index.isValid()
             and self._tooltip_index.row() == index.row()
-            and self._tooltip_timer.isActive()
+            and self._over_button(index, self._tooltip_pos) == self._over_button(index, pos)
         )
         if not same_row:
+            self._cancel_tooltip()
             self._tooltip_index = QModelIndex(index)
             self._tooltip_timer.start()
         self._tooltip_pos = pos
 
     def _cancel_tooltip(self) -> None:
+        if not self._tooltip_index.isValid():
+            return
         self._tooltip_timer.stop()
         self._tooltip_index = QModelIndex()
         QToolTip.hideText()
@@ -1211,20 +1274,18 @@ class FileListView(QListView):
     def _on_tooltip_timer(self) -> None:
         if not self._tooltip_index.isValid():
             return
-        text = self._tooltip_index.data(Qt.ItemDataRole.ToolTipRole)
-        if not text:
-            return
+        index = self._tooltip_index
+        path = escape(index.data(FileChangeRole).path)
+        if self._over_button(index, self._tooltip_pos):
+            verb = "Unstage" if self._staged else "Stage"
+            text = f"{verb} {path}" if self._delegate.staging_enabled else f"{verb} unavailable"
+        else:
+            text = f"{path}<br>{index.data(Qt.ItemDataRole.ToolTipRole)}"
+            counts = index.data(FileLineStatsRole)
+            if counts is not None:
+                text += f" · {counts[0]} added, {counts[1]} removed"
         global_pos = self.viewport().mapToGlobal(self._tooltip_pos)
-        QToolTip.showText(global_pos, text, self.viewport())
-
-    @staticmethod
-    def _button_rect(item_rect):
-        m = FileListDelegate.MARGIN
-        bs = FileListDelegate.BUTTON_SIZE
-        rh = FileListDelegate.ROW_HEIGHT
-        btn_x = item_rect.right() - m - bs
-        btn_y = item_rect.top() + (rh - bs) // 2
-        return QRect(btn_x, btn_y, bs, bs)
+        QToolTip.showText(global_pos, f"<qt>{text}</qt>", self.viewport())
 
 
 __all__ = ["CommitPanel", "FileListView"]

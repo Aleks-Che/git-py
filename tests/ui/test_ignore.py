@@ -50,7 +50,7 @@ def test_ignore_directory_menu_updates_unstaged_immediately(
     expected = {path for path in before if not path.startswith(directory)}
     assert _paths(panel._unstaged_list) == expected
     assert set(panel_vm.unstaged_paths()) == expected
-    assert panel._unstaged_expander.text().strip() == f"Unstaged Files ({len(expected)})"
+    assert panel._unstaged_header.count.text() == str(len(expected))
     assert panel_vm.selected_file() is None
     assert (root / ".gitignore").read_text(encoding="utf-8").splitlines() == ["*.log", directory]
 

@@ -264,7 +264,7 @@ def test_sparkles_generate_both_fields_and_enable_commit(
         return CommitMessage("feat: staged change", "Details of the staged change")
 
     monkeypatch.setattr(AIClient, "generate_commit_message", generate)
-    assert panel._generate_action in panel._summary.actions()
+    assert panel._generate.defaultAction() is panel._generate_action
     assert panel._generate_action.isEnabled()
     assert not panel._commit_button.isEnabled()
     head = manager.head_info()

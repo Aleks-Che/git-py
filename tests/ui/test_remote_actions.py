@@ -35,6 +35,25 @@ def _open(qtbot, tmp_path):
     return win, vm, panel
 
 
+def test_commit_shortcut_is_scoped_to_the_ssh_form(qtbot, tmp_path, committed_repo, monkeypatch):
+    root = Path(committed_repo.path)
+    (root / "hello.txt").write_bytes(b"edited")
+    committed_repo.stage_file("hello.txt")
+    monkeypatch.setattr(_FACTORY, lambda *a, **k: LocalTransport(root))
+    win, vm, panel = _open(qtbot, tmp_path)
+    submitted = []
+    monkeypatch.setattr(vm, "commit_changes", submitted.append)
+    win.activateWindow()
+    qtbot.waitUntil(win.isActiveWindow)
+    panel._summary.setText("Commit from form")
+    assert panel._commit_button.isEnabled()
+    for field in (panel._server, panel._description):
+        field.setFocus()
+        qtbot.waitUntil(field.hasFocus)
+        qtbot.keyClick(field, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        assert submitted == (["Commit from form"] if field is panel._description else [])
+
+
 def test_server_shell_line_stage_commit_history(qtbot, tmp_path, ssh_shell, committed_repo):
     path = Path(committed_repo.path) / "hello.txt"
     path.write_bytes(path.read_bytes() + b"second line\n")

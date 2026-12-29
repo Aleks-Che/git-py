@@ -143,7 +143,7 @@ DARK_THEME = Theme(
                        row_fills=("#3FB950", "#46C75A")),
     discard=ActionColors("#B43137", "#99262C", "#99262C", "#B43137", "#FFFFFF",
                          row_fills=("#E8685A", "#ED7A6E")),
-    commit_bg="#19763B",
+    commit_bg="#007ACC",
     stash_text="#D9C4FF", stash_hover="#403558",
 )
 
@@ -176,7 +176,7 @@ LIGHT_THEME = Theme(
     path_added="#0F6330", path_removed="#A32936",
     stage=ActionColors("#C5F2D9", "#94E7B8", "#72DCA3", "#71C99A", "#105937"),
     discard=ActionColors("#FFD6D8", "#FFC0C3", "#FFB0B7", "#F39CA2", "#932733"),
-    commit_bg="#A8EFC7",
+    commit_bg="#145FA3",
     stash_text="#6041A1", stash_hover="#EBE5FF",
     branch_colors=_LIGHT_LANES,
 )
@@ -647,16 +647,12 @@ QPushButton[role="stage"], QPushButton[role="discard"] {{
     padding: 4px 10px;
     font-weight: 600;
 }}
-QPushButton#commitChanges {{ padding: 8px 14px; font-size: 12px; }}
 QPushButton[role="stage"]:enabled {{
     background-color: {stage.bg};
     color: {stage.text};
     border-color: {stage.border};
 }}
-QPushButton#commitChanges:enabled {{ background-color: {commit_bg}; }}
-QPushButton#commitChanges:enabled:hover,
 QPushButton[role="stage"]:enabled:hover {{ background-color: {stage.hover}; }}
-QPushButton#commitChanges:enabled:pressed,
 QPushButton[role="stage"]:enabled:pressed {{ background-color: {stage.pressed}; }}
 QPushButton[role="discard"]:enabled {{
     background-color: {discard.bg};
@@ -668,10 +664,70 @@ QPushButton[role="discard"]:enabled:pressed {{ background-color: {discard.presse
 QPushButton[role="stage"]:enabled:focus,
 QPushButton[role="discard"]:enabled:focus {{ border-color: {border_focus}; }}
 
+/* --- working tree and commit draft --- */
+QWidget#changesPanel, QWidget#changeHeader, QWidget#changesPanel QListView {{
+    background-color: {bg};
+    border: none;
+}}
+QWidget#changesBar {{ background-color: {bg_panel}; }}
+QLabel#changesTitle {{ font-size: 15px; font-weight: 600; }}
+QLabel#changesBranch {{ color: {link}; font-size: 12px; }}
+QWidget#changeHeader {{ border-top: 1px solid {border}; }}
+QWidget#changeHeader QLabel {{ font-size: 12px; }}
+QWidget#changeHeader QLabel#groupSize {{
+    background: {bg_hover};
+    border-radius: 4px;
+    padding: 0 4px;
+}}
+QToolButton[panelButton="true"] {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    padding: 1px 3px;
+    font-size: 13px;
+    font-weight: 600;
+}}
+QToolButton[panelButton="true"]:focus {{ border-color: {border_focus}; }}
+QToolButton[panelButton="true"]::menu-indicator {{ image: none; width: 0; }}
+QToolButton#stageGroup, QToolButton#commitHooks {{
+    font-size: 12px;
+    font-weight: 400;
+}}
+QToolButton#stageGroup:enabled {{ color: {link}; }}
+QToolButton#commitHooks:enabled {{ color: {text_dim}; }}
 QWidget#commit-block {{
     background-color: {bg_panel};
     border-top: 1px solid {border};
 }}
+QWidget#commit-block QCheckBox {{ font-size: 12px; }}
+QWidget#commitEditor {{
+    background: {bg_input};
+    border: 1px solid {border};
+    border-radius: 5px;
+}}
+QWidget#commitEditor QLineEdit, QWidget#commitEditor QPlainTextEdit {{
+    font-family: "Segoe UI", sans-serif;
+    font-size: 13px;
+    padding: 4px;
+    border: none;
+    border-radius: 0;
+}}
+QWidget#commitEditor QPlainTextEdit {{
+    padding: 4px 6px;
+    border-top: 1px solid {border};
+}}
+QWidget#commitEditor QLineEdit:focus, QWidget#commitEditor QPlainTextEdit:focus {{
+    border-bottom: 1px solid {border_focus};
+}}
+QPushButton#commitChanges {{ padding: 5px; font-weight: 600; font-size: 13px; border-radius: 5px; }}
+QPushButton#commitChanges:enabled {{ background: {commit_bg}; border-color: {commit_bg}; }}
+QPushButton#commitChanges:enabled:hover {{
+    background: {accent_hover};
+    border-color: {accent_hover};
+}}
+QPushButton#commitChanges:enabled:focus {{ border-color: {text_on_accent}; }}
+QPushButton#commitChanges QLabel {{ font-size: 11px; color: {text_on_accent}; }}
+QPushButton#commitChanges QLabel:disabled {{ color: {text_disabled}; }}
 QWidget#bisectPanel, QWidget#bisectBody, QScrollArea#bisectScroll, QWidget#submoduleDetails {{
     background-color: {bg};
 }}

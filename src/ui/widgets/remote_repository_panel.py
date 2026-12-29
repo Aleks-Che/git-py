@@ -427,16 +427,23 @@ class RemoteRepositoryPanel(QWidget):
         self._description.setMaximumHeight(72)
         self._commit_button = QPushButton("Commit staged changes")
         self._commit_button.setProperty("role", "stage")
-        commit_key = QShortcut(QKeySequence("Ctrl+Return"), self._form)
-        commit_key.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-        commit_key.activated.connect(self._commit_button.click)
-        self._commit_button.setToolTip("Commit on this SSH server. Git hooks are disabled.")
+        self._commit_shortcut = QShortcut(self._form)
+        self._commit_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._commit_shortcut.setAutoRepeat(False)
+        self._commit_shortcut.activated.connect(self._commit_button.click)
         self._commit_button.clicked.connect(self._commit)
         form.addWidget(self._summary)
         form.addWidget(self._description)
         form.addWidget(self._commit_button)
         layout.addWidget(self._form)
         return panel
+
+    def set_commit_shortcut(self, sequence: QKeySequence) -> None:
+        self._commit_shortcut.setKey(sequence)
+        shortcut = sequence.toString(QKeySequence.SequenceFormat.NativeText)
+        self._commit_button.setToolTip(
+            f"Commit on this SSH server ({shortcut}). Git hooks are disabled."
+        )
 
     def set_tab(self, tab: RepoTab) -> None:
         self._search_bar.clear()

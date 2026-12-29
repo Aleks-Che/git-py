@@ -197,7 +197,7 @@ def test_text_and_branch_labels_have_readable_contrast(theme):
         (theme.diff_info_text, theme.bg_info),
     ]
     pairs.extend((contrast_text(c), c) for c in (*theme.branch_colors, "#FFFFFF", "#000000"))
-    pairs.append((theme.stage.text, theme.commit_bg))
+    pairs.append((theme.text_on_accent, theme.commit_bg))
     for action in (theme.stage, theme.discard):
         pairs.extend((action.text, bg) for bg in (action.bg, action.hover, action.pressed))
         for hover in (False, True):
@@ -220,7 +220,8 @@ def test_light_graph_and_commit_actions_use_pastels_and_preserve_dark_palette():
     assert len({c.name() for c in fills}) == len(BRANCH_PALETTE)
     for action in (LIGHT_THEME.stage, LIGHT_THEME.discard):
         fills.extend(QColor(c) for c in (action.bg, action.hover, action.pressed))
-    fills.append(QColor(LIGHT_THEME.commit_bg))
+    for theme in (LIGHT_THEME, DARK_THEME):
+        assert theme.commit_bg == theme.accent
     assert all(c.lightnessF() > 0.62 for c in fills)
 
 

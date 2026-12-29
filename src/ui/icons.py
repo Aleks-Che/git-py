@@ -259,6 +259,54 @@ def _draw_cancel(p: QPainter) -> None:
     p.drawLine(QPointF(4, 16), QPointF(16, 4))
 
 
+def _draw_branch(p: QPainter) -> None:
+    p.drawLine(QPointF(4, 2), QPointF(4, 10))
+    p.drawEllipse(QPointF(4, 12), 2, 2)
+    p.drawEllipse(QPointF(12, 4), 2, 2)
+    path = QPainterPath(QPointF(12, 6))
+    path.cubicTo(12, 10, 4, 7, 4, 10)
+    p.drawPath(path)
+
+
+def _draw_commit(p: QPainter) -> None:
+    p.drawLine(QPointF(1, 8), QPointF(4.5, 8))
+    p.drawEllipse(QPointF(8, 8), 3.5, 3.5)
+    p.drawLine(QPointF(11.5, 8), QPointF(15, 8))
+
+
+def _draw_more(p: QPainter) -> None:
+    for x in (3, 8, 13):
+        p.drawEllipse(QPointF(x, 8), 0.6, 0.6)
+
+
+def _draw_minus(p: QPainter) -> None:
+    p.drawLine(QPointF(2.5, 8), QPointF(13.5, 8))
+
+
+def _draw_back(p: QPainter) -> None:
+    _draw_minus(p)
+    p.drawPolyline([QPointF(7, 3.5), QPointF(2.5, 8), QPointF(7, 12.5)])
+
+
+def _draw_plus(p: QPainter) -> None:
+    _draw_minus(p)
+    p.drawLine(QPointF(8, 2.5), QPointF(8, 13.5))
+
+
+def _draw_hooks(p: QPainter) -> None:
+    p.drawPolyline([QPointF(4, 5), QPointF(1, 8), QPointF(4, 11)])
+    p.drawPolyline([QPointF(12, 5), QPointF(15, 8), QPointF(12, 11)])
+    p.drawLine(QPointF(9.5, 2.5), QPointF(6.5, 13.5))
+
+
+def _draw_expand(p: QPainter) -> None:
+    p.drawPolyline([QPointF(3, 6), QPointF(8, 11), QPointF(13, 6)])
+
+
+def _draw_collapsed(p: QPainter) -> None:
+    p.drawPolyline([QPointF(6, 3), QPointF(11, 8), QPointF(6, 13)])
+
+
 def spinner_icon(angle: int) -> QIcon:
     """An animated progress arc on the same high-DPI grid as toolbar icons."""
     pm = _render(lambda p: p.drawArc(QRectF(3, 3, 10, 10), angle * 16, 270 * 16),
@@ -284,6 +332,15 @@ _DIFF_DRAWERS: dict[str, DrawFn] = {
 
 _DRAWERS: dict[str, DrawFn] = {
     **_DIFF_DRAWERS,
+    "branch": _draw_branch,
+    "commit": _draw_commit,
+    "more": _draw_more,
+    "plus": _draw_plus,
+    "minus": _draw_minus,
+    "back": _draw_back,
+    "hooks": _draw_hooks,
+    "expand": _draw_expand,
+    "collapsed": _draw_collapsed,
     "sparkles": _draw_sparkles,
     "undo": _draw_undo,
     "redo": _draw_redo,

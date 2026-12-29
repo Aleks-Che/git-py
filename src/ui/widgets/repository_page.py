@@ -146,6 +146,7 @@ class RepositoryPageWidget(QMainWindow):
         self._build_toolbar()
         watch_theme(self._git_toolbar.refresh_icons)
         self._build_central()
+        self._set_panel_shortcuts()
         self._default_graph_dividers = self._graph_table.divider_positions()
         self._build_status_bar()
         self._activity_active = False
@@ -561,6 +562,13 @@ class RepositoryPageWidget(QMainWindow):
         ):
             action.setShortcut(QKeySequence(self._config["hotkeys"][key]))
 
+    def _set_panel_shortcuts(self) -> None:
+        hotkeys = self._config["hotkeys"]
+        self._diff_view.set_save_shortcut(QKeySequence(hotkeys["save_file"]))
+        commit = QKeySequence(hotkeys["commit"])
+        self._right_panel._commit_input.set_commit_shortcut(commit)
+        self._remote_panel.set_commit_shortcut(commit)
+
     def _build_toolbar(self) -> None:
         """One dock row keeps the commands centred independently of search."""
         bar = QToolBar("Git", self)
@@ -807,9 +815,6 @@ class RepositoryPageWidget(QMainWindow):
         self._diff_view.cancel_requested.connect(cp_vm.cancel_file_editing)
         self._diff_view.file_text_changed.connect(editor_vm.set_text)
         self._diff_view.editor_history_changed.connect(self._update_undo_redo_actions)
-        self._diff_view.set_save_shortcut(
-            QKeySequence(self._config["hotkeys"]["save_file"]),
-        )
         editor_vm.text_loaded.connect(self._diff_view.set_file_text)
         editor_vm.state_changed.connect(self._sync_file_editor)
         cp_vm.diff_loading_changed.connect(
@@ -2509,7 +2514,7 @@ class RepositoryPageWidget(QMainWindow):
         apply_theme(QApplication.instance(), theme)
         if unchanged:
             self._git_toolbar.refresh_icons(theme)
-        self._diff_view.set_save_shortcut(QKeySequence(interface["hotkeys"]["save_file"]))
+        self._set_panel_shortcuts()
         if self._interactive_rebase_dialog is not None:
             self._interactive_rebase_dialog.set_shortcuts(interface["hotkeys"])
         self._main_vm.diff_preferences.set_split(interface["diff_split"])

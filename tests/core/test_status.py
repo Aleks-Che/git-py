@@ -8,7 +8,7 @@ import pytest
 from src.core.exceptions import GitError, GitNotInstalledError
 from src.core.line_stats import PanelLineStats, read_panel_line_stats
 from src.core.repository import RepositoryManager
-from src.core.status import _parse_status
+from src.core.status import _parse_status, read_status_git
 
 
 @pytest.mark.parametrize("xy, expected", [
@@ -60,7 +60,14 @@ def test_line_stats_for_unborn_partial_and_binary_files(request, repo_fixture):
         (root / "ignored.txt").write_bytes(b"ignored\n")
         assert read_panel_line_stats(
             git_dir, str(root), manager.get_raw_status(),
-        ) == PanelLineStats(unstaged=(5043, 343), staged=(343, 0))
+        ) == PanelLineStats(
+            unstaged=(5043, 343), staged=(343, 0),
+            unstaged_by_path={
+                name: (5041, 343), "plain.txt": (1, 0), "empty": (0, 0),
+                "image": None, "asset.dat": None, "forced.txt": (1, 0),
+            },
+            staged_by_path={name: (343, 0)},
+        )
         assert index_file.read_bytes() == before
     finally:
         manager.close()
@@ -74,7 +81,52 @@ def test_line_stats_for_staged_rename_and_intent_to_add(committed_repo):
     subprocess.run(["git", "-C", str(root), "add", "-N", new], check=True)
     stats = read_panel_line_stats(committed_repo.storage.path, str(root),
                                   committed_repo.get_raw_status())
-    assert stats == PanelLineStats(unstaged=(2, 0), staged=(0, 0))
+    assert stats == PanelLineStats(
+        unstaged=(2, 0), staged=(0, 0),
+        unstaged_by_path={new: (2, 0)},
+        staged_by_path={"hello.txt": (0, 0), "moved.txt": (0, 0)},
+    )
+
+
+def test_line_stats_keep_changed_rename_and_binary_rows_separate(committed_repo, make_commit):
+    root = Path(committed_repo.path)
+    original = "stable\n" * 10
+    make_commit("base", {"old.txt": original + "old\n"}, parents=[committed_repo.repo.head.target])
+    (root / "old.txt").rename(root / "new.txt")
+    (root / "new.txt").write_text(original + "new\nmore\n")
+    (root / "binary").write_bytes(b"\0index")
+    subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+    (root / "binary").write_bytes(b"\0working copy")
+    stats = read_panel_line_stats(
+        committed_repo.storage.path, str(root), committed_repo.get_raw_status(),
+    )
+    assert stats.staged_by_path == {"old.txt": (0, 1), "new.txt": (2, 0), "binary": None}
+    assert stats.staged == (2, 1)
+    assert stats.unstaged_by_path == {"binary": None}
+    assert stats.unstaged == (0, 0)
+
+
+def test_line_stats_change_when_files_trade_lines_with_equal_totals(committed_repo, monkeypatch):
+    root = Path(committed_repo.path)
+    a, b = root / "a.txt", root / "b.txt"
+    a.write_bytes(b"one\n")
+    b.write_bytes(b"two\nthree\n")
+    status = committed_repo.get_raw_status()
+    calls = []
+
+    def record(git_dir, workdir, *args, **kwargs):
+        calls.append(args[0])
+        return read_status_git(git_dir, workdir, *args, **kwargs)
+
+    monkeypatch.setattr("src.core.line_stats.read_status_git", record)
+    first = read_panel_line_stats(committed_repo.storage.path, str(root), status)
+    a.write_bytes(b"one\ntwo\n")
+    b.write_bytes(b"three\n")
+    second = read_panel_line_stats(committed_repo.storage.path, str(root), status)
+    assert first.unstaged == second.unstaged == (3, 0)
+    assert first != second  # The view model must publish new per-file counts.
+    assert second.unstaged_by_path == {"a.txt": (2, 0), "b.txt": (1, 0)}
+    assert calls == ["diff", "check-attr"] * 2
 
 
 @pytest.mark.parametrize("data", [b"?? missing terminator", b"??\0", b"ZZ bad\0", b"??!bad\0"])

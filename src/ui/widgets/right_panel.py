@@ -28,10 +28,13 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QLabel, QPushButton, QStackedWidget, QVBoxLayout, QWidget
 
+from src.ui.icons import toolbar_icon
+from src.utils.theme import Theme, current_theme, watch_theme
 from src.viewmodels.graph_viewmodel import WIP_SHA
 from src.viewmodels.main_viewmodel import MainViewModel
 
 from .bisect_panel import BisectPanel
+from .commit_controls import panel_button
 from .commit_detail_panel import CommitDetailPanel
 from .commit_panel import CommitPanel
 from .conflict_panel import ConflictPanel
@@ -90,6 +93,14 @@ class RightPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
         layout.addWidget(self._stack)
+        self._back_to_changes = panel_button("Back to changes", text="Back to changes")
+        self._back_to_changes.clicked.connect(lambda: self._main_vm.set_selected_commit(WIP_SHA))
+        layout.addWidget(self._back_to_changes, 0, Qt.AlignmentFlag.AlignHCenter)
+        self._apply_theme(current_theme())
+        watch_theme(self._apply_theme)
+        self._stack.currentChanged.connect(self._sync_back_button)
+        self._main_vm.commit_panel_view_model().file_changes_changed.connect(self._sync_back_button)
+        self._sync_back_button()
 
         # The panel starts hidden; ``_on_selection_changed`` is
         # connected below so the first emission (or the initial
@@ -103,6 +114,15 @@ class RightPanel(QWidget):
         # was constructed after a selection was already made.
         self._on_selection_changed(self._main_vm.selected_commit_sha())
         self._on_conflict_state_changed(self._main_vm.conflict_state())
+
+    def _apply_theme(self, theme: Theme) -> None:
+        self._back_to_changes.setIcon(toolbar_icon("back", color=theme.text))
+
+    def _sync_back_button(self) -> None:
+        self._back_to_changes.setVisible(
+            self._stack.currentWidget() is self._commit_detail
+            and bool(self._main_vm.commit_panel_view_model().file_changes())
+        )
 
     def _preview_worktree(self) -> None:
         graph = self._main_vm.graph_view_model()

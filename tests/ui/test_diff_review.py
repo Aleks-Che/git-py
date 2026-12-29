@@ -98,7 +98,7 @@ def test_filtered_wip_blocks_line_file_and_group_mutations_only_while_active(
     before = repo.index.write_tree(), path.read_bytes()
     view.set_ignore_whitespace(True)
     ui = review._right_panel._commit_input
-    buttons = (ui._stage_all_button, ui._unstage_all_button, ui._discard_all_button)
+    buttons = (ui._stage_all_button, ui._unstage_all_button, ui._discard_action)
     assert all(not button.isEnabled() for button in buttons)
     for files in (ui._unstaged_list, ui._staged_list):
         assert not files._delegate.staging_enabled

@@ -49,6 +49,7 @@ def test_export_whitelists_interface_fields_only(tmp_path):
     assert set(fields["hotkeys"]) == set(HOTKEY_ACTIONS)
     assert fields["hotkeys"]["undo"] == "Alt+Z"
     assert fields["hotkeys"]["redo"] == "Ctrl+Y"
+    assert fields["hotkeys"]["commit"] == "Ctrl+Return"
 
 
 def test_import_preview_never_writes_or_aliases_the_active_configuration(tmp_path):
@@ -172,6 +173,7 @@ def test_invalid_or_reserved_shortcuts_are_rejected(binding):
     {"undo": "Ctrl+L", "redo": "Ctrl+L, F"},
     {"undo": "Ctrl+L, F", "redo": "Ctrl+L"},
     {"undo": "Ctrl+L, F, J", "redo": "Ctrl+L, F"},
+    {"undo": "Ctrl+Return"}, {"commit": "Ctrl+S"},
 ])
 def test_collisions_check_aliases_both_prefix_directions_and_unchanged_defaults(mapping):
     with pytest.raises(ValueError):

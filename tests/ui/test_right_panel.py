@@ -289,6 +289,47 @@ def test_right_panel_wip_view_shows_commit_input(
     assert panel._commit_input.isVisible()
 
 
+def test_head_and_back_preserve_wip_draft(qtbot, tmp_git_repo: Path):
+    repo = _make_dirty_repo(tmp_git_repo)
+    vm = MainViewModel()
+    vm.set_repository(repo)
+    panel = RightPanel(vm)
+    qtbot.addWidget(panel)
+    panel.resize(398, 590)
+    vm.set_selected_commit(WIP_SHA)
+    qtbot.waitExposed(panel)
+    changes = panel._commit_input
+    assert changes._branch.toolTip() == repo.head_info()[1]
+    changes._summary.setText("Keep this draft")
+    changes._description.setPlainText("Details")
+    changes._toggle_description.click()
+    assert changes._description.isHidden()
+    changes._history.click()
+    assert vm.selected_commit_sha() == repo.head_info()[0]
+    assert panel._commit_detail.isVisible() and panel._back_to_changes.isVisible()
+    panel._back_to_changes.click()
+    assert vm.selected_commit_sha() == WIP_SHA
+    assert changes.isVisible() and panel._back_to_changes.isHidden()
+    changes._toggle_description.click()
+    assert changes._summary.text() == "Keep this draft"
+    assert changes._description.isVisible() and changes._description.toPlainText() == "Details"
+
+
+def test_head_button_tracks_empty_and_detached_repository(qtbot, tmp_git_repo: Path):
+    vm = MainViewModel()
+    panel = RightPanel(vm)
+    qtbot.addWidget(panel)
+    vm.set_repository(RepositoryManager(str(tmp_git_repo)))
+    assert not panel._commit_input._history.isEnabled()
+    repo = _make_dirty_repo(tmp_git_repo)
+    repo.repo.set_head(repo.repo.head.target)
+    vm.set_repository(repo)
+    head = repo.head_info()[0]
+    assert head[:8] in panel._commit_input._branch.toolTip()
+    panel._commit_input._history.click()
+    assert vm.selected_commit_sha() == head
+
+
 def test_right_panel_detail_view_for_real_commit(
     qtbot, tmp_git_repo: Path,
 ) -> None:

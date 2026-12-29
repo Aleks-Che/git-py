@@ -59,6 +59,7 @@ class BranchPanelViewModel(QObject):
         self._stash_list: list[StashInfo] = []
         self._remotes: list[RemoteInfo] = []
         self._current_branch_name: str | None = None
+        self._head_sha: str | None = None
 
     # ----- read-only state (properties) --------------------------------
 
@@ -90,6 +91,11 @@ class BranchPanelViewModel(QObject):
     def remotes(self) -> list[RemoteInfo]:
         """List of configured remotes (``origin``, ``upstream``, ...)."""
         return list(self._remotes)
+
+    @property
+    def head_sha(self) -> str | None:
+        """HEAD from the same snapshot as the branch label, including detached HEAD."""
+        return self._head_sha
 
     def current_branch_name(self) -> str | None:
         """``HEAD`` shorthand (``"main"`` on a branch, ``None`` if unborn)."""
@@ -123,6 +129,7 @@ class BranchPanelViewModel(QObject):
         """
         self._repo = manager
         self._branch_tips = {}
+        self._head_sha = None
         if refresh:
             self.refresh()
 
@@ -179,6 +186,7 @@ class BranchPanelViewModel(QObject):
         self._stash_list = []
         self._remotes = []
         self._current_branch_name = None
+        self._head_sha = None
         self.references_changed.emit()
 
     @staticmethod
@@ -196,8 +204,9 @@ class BranchPanelViewModel(QObject):
         local = [b for b in all_branches if not b.is_remote]
         remote = [b for b in all_branches if b.is_remote]
         remote = BranchPanelViewModel._suppress_same_name_remotes(local, remote)
-        _, current = repo.head_info()
+        head, current = repo.head_info()
         return {
+            "head_sha": head,
             "branch_tips": BranchPanelViewModel._tips(all_branches),
             "local_branches": local,
             "remote_branches": remote,
@@ -216,6 +225,7 @@ class BranchPanelViewModel(QObject):
         self._stash_list = data["stash_list"]
         self._remotes = data["remotes"]
         self._current_branch_name = data["current_branch_name"]
+        self._head_sha = data.get("head_sha")
         self.references_changed.emit()
 
     # ----- helpers -----------------------------------------------------

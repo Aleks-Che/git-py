@@ -12,15 +12,16 @@ from pathlib import Path
 
 import pygit2
 from PySide6.QtCore import QEvent, QItemSelectionModel, QPoint, Qt
-from PySide6.QtGui import QColor, QImage, QPainter, QTextDocument
+from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QTextDocument
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QStyleOptionViewItem
 from src.core.diff_parser import DiffLineType, parse_diff_lines
 from src.core.models import FileChange, FileStatus
 from src.core.repository import RepositoryManager
+from src.ui.widgets.button_motion import ButtonMotion
 from src.ui.widgets.commit_panel import CommitPanel, FileListView
 from src.ui.widgets.diff_view_widget import ADDITION_FG, DELETION_FG
-from src.ui.widgets.file_list_model import FileListDelegate, FileListModel
+from src.ui.widgets.file_list_model import FileLineStatsRole, FileListDelegate, FileListModel
 from src.viewmodels.main_viewmodel import MainViewModel
 
 from tests.ui import displayed_label_text
@@ -102,9 +103,12 @@ def test_panel_headers_show_counts(qtbot, tmp_git_repo: Path) -> None:
     qtbot.addWidget(panel)
     panel.show()
 
-    assert panel._unstaged_expander.text().strip() == "Unstaged Files (2)"
-    assert panel._staged_expander.text().strip() == "Staged Files (0)"
-    assert displayed_label_text(panel._unstaged_line_stats) == "+2 | -1"
+    assert panel._unstaged_header.expander.accessibleName() == "Unstaged (2)"
+    assert panel._staged_header.expander.accessibleName() == "Staged (0)"
+    assert panel._unstaged_header.count.text() == "2"
+    assert panel._staged_header.count.text() == "0"
+    assert panel._discard_action in panel._more.menu().actions()
+    assert displayed_label_text(panel._unstaged_line_stats) == "+2 −1"
     assert panel._staged_line_stats.isHidden()
 
 
@@ -117,16 +121,16 @@ def test_panel_headers_update_after_staging(qtbot, tmp_git_repo: Path) -> None:
     panel.show()
 
     vm.stage_file("f.txt")
-    assert panel._unstaged_expander.text().strip() == "Unstaged Files (1)"
-    assert panel._staged_expander.text().strip() == "Staged Files (1)"
-    assert displayed_label_text(panel._unstaged_line_stats) == "+1 | -0"
-    assert displayed_label_text(panel._staged_line_stats) == "+1 | -1"
-    for label, removed in ((panel._unstaged_line_stats, "-0"), (panel._staged_line_stats, "-1")):
+    assert panel._unstaged_header.expander.accessibleName() == "Unstaged (1)"
+    assert panel._staged_header.expander.accessibleName() == "Staged (1)"
+    assert displayed_label_text(panel._unstaged_line_stats) == "+1 −0"
+    assert displayed_label_text(panel._staged_line_stats) == "+1 −1"
+    for label, removed in ((panel._unstaged_line_stats, "−0"), (panel._staged_line_stats, "−1")):
         doc = QTextDocument()
         doc.setHtml(label.text())
         assert doc.find("+1").charFormat().foreground().color() == ADDITION_FG
         assert doc.find(removed).charFormat().foreground().color() == DELETION_FG
-        assert doc.find("|").charFormat().foreground().style() == Qt.BrushStyle.NoBrush
+        assert "|" not in doc.toPlainText()
 
 
 def test_binary_only_changes_hide_line_counters(qtbot, committed_repo) -> None:
@@ -179,9 +183,9 @@ def test_stage_all_button_moves_every_file_to_staged(
     assert paths == {"f.txt", "untracked.txt"}
     assert _panel_paths(panel._unstaged_list) == []
     assert panel._unstaged_line_stats.isHidden()
-    assert displayed_label_text(panel._staged_line_stats) == "+2 | -1"
+    assert displayed_label_text(panel._staged_line_stats) == "+2 −1"
     panel._unstage_all_button.click()
-    assert displayed_label_text(panel._unstaged_line_stats) == "+2 | -1"
+    assert displayed_label_text(panel._unstaged_line_stats) == "+2 −1"
     assert panel._staged_line_stats.isHidden()
 
 
@@ -232,8 +236,11 @@ def test_partial_stage_shows_modified_file_in_both_lists(
 
     assert "f.txt" in _panel_paths(panel._unstaged_list)
     assert "f.txt" in _panel_paths(panel._staged_list)
-    assert displayed_label_text(panel._unstaged_line_stats) == "+1 | -1"
-    assert displayed_label_text(panel._staged_line_stats) == "+1 | -0"
+    for view, expected in ((panel._unstaged_list, (0, 1)), (panel._staged_list, (1, 0))):
+        index = view.model().index(_row_index(view, "f.txt"), 0)
+        assert index.data(FileLineStatsRole) == expected
+    assert displayed_label_text(panel._unstaged_line_stats) == "+1 −1"
+    assert displayed_label_text(panel._staged_line_stats) == "+1 −0"
 
 
 def test_partial_file_can_switch_between_unstaged_and_staged_diff(
@@ -388,19 +395,54 @@ def test_commit_button_label_singular_and_plural(
     panel.show()
 
     # 0 staged -> plural (no files).
-    assert panel._commit_button.text() == "Commit Changes to 0 Files"
+    assert panel._commit_button.text() == "Commit 0 files"
     panel._summary.setText("hi")
     # Still 0 staged -> button stays disabled.
     assert not panel._commit_button.isEnabled()
 
     # 1 staged -> singular.
     vm.stage_file("f.txt")
-    assert "1 File" in panel._commit_button.text()
-    assert "1 Files" not in panel._commit_button.text()
+    assert panel._commit_button.text() == "Commit 1 file"
+    assert panel._commit_button.isEnabled()
 
     # 2 staged -> plural again.
     vm.stage_file("untracked.txt")
-    assert "2 Files" in panel._commit_button.text()
+    assert panel._commit_button.text() == "Commit 2 files"
+
+
+def test_commit_shortcut_and_motion_are_scoped_to_the_draft(qtbot, tmp_git_repo, monkeypatch):
+    vm = MainViewModel()
+    vm.set_repository(_make_repo_with_change(tmp_git_repo))
+    panel = CommitPanel(vm)
+    qtbot.addWidget(panel)
+    panel.set_commit_shortcut(QKeySequence("Ctrl+Return"))
+    panel.resize(398, 582)
+    panel.show()
+    panel.activateWindow()
+    qtbot.waitUntil(panel.isActiveWindow)
+    submitted = []
+    monkeypatch.setattr(vm, "commit_changes", submitted.append)
+    vm.stage_file("f.txt")
+    panel._summary.setText("Draft")
+    for button in (
+        panel._history, panel._more, panel._generate, panel._hooks, panel._toggle_description,
+        panel._stage_all_button, panel._unstage_all_button, panel._commit_button,
+        panel._unstaged_header.expander, panel._staged_header.expander,
+    ):
+        motion = button.findChild(ButtonMotion)
+        assert motion and motion._hover.duration() == 150 and motion._press.duration() == 75
+    for field in (panel._unstaged_list, panel._description):
+        field.setFocus()
+        qtbot.waitUntil(field.hasFocus)
+        qtbot.keyClick(field, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+        assert submitted == (["Draft"] if field is panel._description else [])
+    panel.set_commit_shortcut(QKeySequence("Ctrl+Shift+M"))
+    panel._summary.setFocus()
+    qtbot.keyClick(panel._summary, Qt.Key.Key_Return, Qt.KeyboardModifier.ControlModifier)
+    assert submitted == ["Draft"]
+    modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+    qtbot.keyClick(panel._summary, Qt.Key.Key_M, modifiers)
+    assert submitted == ["Draft", "Draft"]
 
 
 def test_commit_button_creates_a_real_commit(
@@ -503,9 +545,9 @@ def test_unstaged_expander_toggles_list_visibility(
     panel.show()
 
     assert panel._unstaged_list.isVisible()
-    panel._unstaged_expander.toggle()
+    panel._unstaged_header.expander.toggle()
     assert not panel._unstaged_list.isVisible()
-    panel._unstaged_expander.toggle()
+    panel._unstaged_header.expander.toggle()
     assert panel._unstaged_list.isVisible()
 
 
