@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from src.core.repository import RepositoryManager
-from src.ui.widgets.left_panel import LeftPanel
+from src.ui.widgets.left_panel import _KIND_REMOTE_BRANCH, LeftPanel
 from src.viewmodels.main_viewmodel import MainViewModel
 
 
@@ -875,6 +875,8 @@ def _top_level(panel: LeftPanel, label: str):
 
 
 def _child(group, text: str):
+    if group.text(0) == "Remote" and "/" in text:
+        return LeftPanel._find_child(group, _KIND_REMOTE_BRANCH, text)
     for i in range(group.childCount()):
         c = group.child(i)
         if c.text(0) == text:

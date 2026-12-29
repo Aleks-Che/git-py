@@ -1,6 +1,6 @@
 """Stage 0: Command pattern scaffolding (the most important Stage 0 contract).
 
-``docs/DEVELOPMENT_RULES.md`` requires every mutating Git operation to
+``docs/architecture/DEVELOPMENT_RULES.md`` requires every mutating Git operation to
 flow through ``GitCommand`` + ``CommandProcessor``. The processor owns
 the undo/redo stacks and emits ``stack_changed``; toolbar Undo/Redo
 bind to it. This test pins the contract down before the real commands

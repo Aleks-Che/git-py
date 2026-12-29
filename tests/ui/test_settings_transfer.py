@@ -112,11 +112,12 @@ def test_partial_import_merges_with_draft_and_latest_extension_keys(settings):
     colors = [*BRANCH_PALETTE[:-1], "#AABBCC"]
     save_config(shared, {"version": 1, "settings": {
         "theme": "light", "branch_colors": colors, "diff_split": True,
-        "hotkeys": {"undo": "Ctrl+E, D"},
+        "branch_view_mode": "flat", "hotkeys": {"undo": "Ctrl+E, D"},
     }})
     rows = _review(dialog, accept=True)
     assert any(row[2] == "#AABBCC" for row in rows)
     assert ("Text layout", "Unified", "Split") in rows
+    assert ("Local branches", "By folder", "Flat list") in rows
     assert all("private" not in str(row).lower() for row in rows)
     assert dialog._tabs.currentWidget() is dialog._appearance
     assert dialog._author_name_edit.text() == "Edited Name"
@@ -131,10 +132,38 @@ def test_partial_import_merges_with_draft_and_latest_extension_keys(settings):
     assert current["author_name"] == "Edited Name"
     assert current["theme"] == "light" and current["branch_colors"] == colors
     assert current["diff_split"] is True and current["graph_font_size"] == 21
+    assert current["branch_view_mode"] == saved[0]["branch_view_mode"] == "flat"
     assert current["hotkeys"] == {**latest["hotkeys"], "undo": "Ctrl+E, D"}
     for key in ("diff_font_size", "image_diff_mode", "author_email", "ssh_private_key",
                 "window_size", "recent_repos", "active_repo", "ai", "future"):
         assert current[key] == latest[key]
+    warning.assert_not_called()
+
+
+def test_branch_selector_fits_beside_tab_preview_and_survives_reopen(settings, qtbot):
+    dialog, local, _, saved, warning = settings
+    panel = dialog._appearance
+    dialog._tabs.setCurrentWidget(panel)
+    mode = panel._fields["branch_view_mode"]
+    assert mode.currentData() == "folders"
+    assert mode.accessibleName() == "Local branches"
+    for layout in ("inline", "stacked"):
+        _edit(dialog, "repo_tab_layout", layout)
+        QApplication.processEvents()
+        assert mode.isVisible()
+        tabs = panel._fields["repo_tab_layout"]
+        preview = panel._tab_frame.geometry()
+        assert panel.rect().contains(preview)
+        assert not preview.intersects(tabs.geometry())
+        assert not preview.intersects(mode.geometry())
+        assert not mode.geometry().intersects(tabs.geometry())
+    _edit(dialog, "branch_view_mode", "flat")
+    assert load_config(local)["branch_view_mode"] == "folders"
+    dialog._button_box.button(_Button.Ok).click()
+    assert saved[0]["branch_view_mode"] == "flat"
+    reopened = SettingsDialog(str(local))
+    qtbot.addWidget(reopened)
+    assert reopened._appearance._fields["branch_view_mode"].currentText() == "Flat list"
     warning.assert_not_called()
 
 

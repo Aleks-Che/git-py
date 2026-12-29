@@ -6,7 +6,7 @@ expected behaviour: a successful undo must restore the repository to
 the state it was in *before* :meth:`execute` was called.
 
 Conflict-path semantics (R1.6 / R1.7 — see
-``docs/updates/update1/VERIFICATION.md`` §5.3):
+``docs/archive/updates/update1/VERIFICATION.md`` §5.3):
 
 * A :class:`MergeCommand` / :class:`PullCommand` that raises
   :class:`MergeConflictError` is **kept** on the undo stack by

@@ -195,6 +195,8 @@ def test_load_config_with_invalid_json_returns_defaults(tmp_path: Path) -> None:
     ("theme", []),
     ("repo_tab_layout", "unknown"),
     ("repo_tab_layout", 2),
+    ("branch_view_mode", "unknown"),
+    ("branch_view_mode", False),
     ("branch_colors", None),
     ("branch_colors", "#001122"),
     ("branch_colors", list(BRANCH_PALETTE[:-1])),

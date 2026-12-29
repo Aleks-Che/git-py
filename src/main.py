@@ -2,7 +2,7 @@
 
 Use as a module (``python -m src.main``) during development. A console
 script entry point is intentionally deferred — see
-``docs/IMPLEMENTATION_PLAN.md`` Stage 0 notes.
+``docs/archive/plans/IMPLEMENTATION_PLAN.md`` Stage 0 notes.
 """
 from __future__ import annotations
 

@@ -1,6 +1,6 @@
 """Central :class:`MainViewModel` dispatching UI state to the panels.
 
-Per ``docs/ARCHITECTURE.md`` this is the only ViewModel that owns the
+Per ``docs/architecture/ARCHITECTURE.md`` this is the only ViewModel that owns the
 :class:`src.core.repository.RepositoryManager` and the
 :class:`CommandProcessor`. Sub-ViewModels (:class:`GraphViewModel`,
 :class:`CommitPanelViewModel`) and widgets either receive their
@@ -316,7 +316,7 @@ class MainViewModel(QObject):
         )
         self.busy_changed.connect(self._commit_panel_view_model.set_editor_busy)
         self.busy_changed.connect(self._commit_panel_view_model.invalidate_generation)
-        self._branch_panel_view_model = BranchPanelViewModel(self)
+        self._branch_panel_view_model = BranchPanelViewModel(self, config_path=self._config_path)
         self.diff_preferences = DiffPreferencesViewModel(config if self._config_path else {}, self)
         self.file_history = FileHistoryViewModel(self, config=config, async_enabled=async_enabled)
         self.file_history.error_occurred.connect(self.error_occurred)

@@ -1,6 +1,6 @@
 """R1.1 — ``merge X into Y`` with ``HEAD = Z`` must leave ``HEAD`` untouched.
 
-Background (see ``docs/updates/update1/VERIFICATION.md`` §3):
+Background (see ``docs/archive/updates/update1/VERIFICATION.md`` §3):
 
 The previous implementation of :func:`src.core.operations.merge_branch`
 called ``r.checkout(target_ref_name)`` before doing the merge analysis.

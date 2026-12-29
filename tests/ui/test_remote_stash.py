@@ -121,7 +121,10 @@ def test_pop_selected_older_stash_and_confirm_drop(qtbot, tmp_path, monkeypatch,
     panel._refs.itemClicked.emit(_stash(panel, 1), 0)
     _wait(qtbot, vm)
     assert vm.selected_stash.index == 1 and win._action_stash_pop.isEnabled()
-    win._action_stash_pop.trigger()
+    win.activateWindow()
+    qtbot.waitUntil(win.isActiveWindow)
+    modifiers = Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier
+    qtbot.keyClick(win, Qt.Key.Key_O, modifiers)
     _wait(qtbot, vm)
     assert file.read_bytes() == b"first\n" and "second" in _stash(panel).text(0)
     assert not win._action_stash_pop.isEnabled()

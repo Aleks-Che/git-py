@@ -784,6 +784,7 @@ QTableWidget {{
     outline: 0;
 }}
 
+QTreeWidget#branchTree {{ background-color: {bg}; border: none; }}
 QTreeWidget#sshReferences::item {{ padding: 3px 1px; }}
 QTreeWidget#commandList::item,
 QListView#amendFiles::item,

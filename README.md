@@ -1,375 +1,27 @@
 # git-py
 
-Десктопный Git-клиент на Python с интерфейсом в духе GitKraken: граф коммитов,
-рабочая директория, ветки, удалённые репозитории и история действий в одном окне.
-Интерфейс построен на PySide6, Git-операции — на pygit2 и системном Git CLI.
-Архитектура — MVVM + Command.
+**English** · [Русский](README.ru.md)
 
-## Возможности
+By [Aleks-Che](https://github.com/Aleks-Che) · [GitHub repository](https://github.com/Aleks-Che/git-py)
 
-- **Граф коммитов.** Цветные линии веток, метки веток и тегов, WIP и stash.
-  По `Ctrl+K` открывается палитра команд, по `Ctrl+F` — поиск в истории.
-- **Рабочие папки Git.** Откройте `File → Worktrees…` или раскройте
-  `Worktrees` слева. Выбор папки подсвечивает WIP или коммит. Кнопка
-  `View changes…` показывает подготовленные и рабочие изменения только
-  для чтения. Для редактирования перейдите во вкладку нужной папки.
-  Из меню ветки или коммита можно добавить папку на свободной локальной
-  ветке или в detached HEAD. Кнопка `Create branch…` создаёт ветку сразу.
-  Она сохранится, даже если отменить добавление папки.
-  `Lock…` защищает папку от удаления. Удалять можно только чистые
-  дополнительные папки после закрытия их вкладок и выхода из встроенной
-  оболочки командой `exit`. При удалении папки ветка сохраняется.
-  Пока вкладка открыта, её обычный черновик сообщения коммита хранится
-  в памяти. После закрытия вкладки или выхода из приложения он очищается.
-- **Восстановление коммита.** После внешнего reset или rebase откройте
-  `Edit → Reflog…` или нажмите `Reflog` рядом с вкладкой History. Выберите
-  HEAD нужной рабочей папки или ветку. Фильтр ищет по SHA, автору действия
-  и сообщению среди загруженных записей. Чтобы посмотреть более ранние
-  события, нажмите `More`. Для reset уже выбран прежний коммит (`Before`).
-  Проверьте его через `Show in graph`, затем в том же журнале выберите
-  `Recover as branch…` и задайте новое имя. Текущая ветка, индекс и файлы
-  останутся на месте. Для восстановления нужен Git в PATH.
-  Журнал доступен и после перезапуска, пока Git хранит записи и объекты.
-  Для удалённой ветки видны только изменения её локальной копии.
-  Незакоммиченные правки, потерянные при сбросе, Reflog не возвращает.
-- **Интерактивный rebase.** Сохраните локальные изменения коммитом или в stash.
-  Откройте `Edit → Interactive Rebase…` или выберите `Interactive rebase from here…`
-  в меню первого коммита диапазона в графе. Диапазон заканчивается на HEAD
-  текущей ветки. Можно взять до 500 коммитов без корневого и merge-коммитов.
-  В плане старые коммиты идут сверху. Меняйте порядок мышью или `Alt+↑` и `Alt+↓`.
-  `Pick` оставит коммит, `Reword` изменит сообщение, `Drop` исключит изменения.
-  `Squash` объединит коммит с предыдущим и сохранит оба сообщения, `Fixup`
-  добавит к предыдущему только изменения. Проверьте вкладку `Result` и нажмите
-  `Review plan…`. История меняется локально. Переписанные коммиты получат новые
-  SHA. Хуки и подпись коммитов отключены на время операции.
-  Если Git остановится на конфликте, можно вернуться после перезапуска.
-  Сохранение последнего решения продолжит операцию. После внешнего `git add`
-  нажмите `Continue`. Для возврата к исходной истории нажмите `Abort`.
-  После завершения доступны один Undo и точный Redo, включая ручные решения.
-  Нужны обычный интерпретатор Python и Git с поддержкой `--no-update-refs`.
-- **Экспорт патча.** В `Edit → Export Patch…` выберите подготовленные изменения
-  (Staged), правки отслеживаемых файлов (Unstaged), коммит или сравнение
-  ревизий. Добавьте новые файлы в индекс, если они тоже должны попасть в патч.
-  В графе команда доступна для коммита и WIP. Из окна сравнения кнопка
-  `Export patch…` сохраняет весь результат, включая скрытые фильтром файлы.
-  У коммита берутся изменения относительно первого родителя. Обычный патч
-  содержит изменения без авторства. Для переноса коммитов выберите серию.
-- **Применение патча.** Откройте `Edit → Apply Patch…` и выберите файл.
-  `Working tree` изменит только файлы на диске. `Index` изменит только
-  подготовленные версии. В этом случае один путь может появиться сразу
-  в Staged и Unstaged. После проверки просмотрите список файлов и подтвердите
-  назначение. Доступны Undo и Redo, даже если исходный патч уже удалён.
-- **Серия коммитов.** Выделите в графе соседние коммиты и выберите
-  `Export patch series…` либо задайте обе границы в `Commit series (mbox)`.
-  Для импорта откройте `Edit → Import Patch Series…` на чистой локальной ветке
-  с существующим HEAD. В серии до 500 коммитов без слияний. Git сохраняет
-  авторов и сообщения. Подпись и хуки при импорте отключены. После остановки
-  на конфликте можно перезапустить приложение и вернуться к этому шагу.
-  Сохраните решение в редакторе или подготовьте его через внешний Git
-  и нажмите `Continue`. Если нет изменений относительно HEAD, скорректируйте
-  решение или нажмите `Abort`. Вся серия отменяется одной командой.
+git-py is a desktop Git client for local repositories and working trees on SSH servers.
+Explore commit history, review diffs, stage individual lines, and resolve conflicts
+without switching applications. Each repository tab keeps its own selection,
+commit draft, and undo history.
 
-  Патчи обрабатываются локально через Git в PATH. Размер файла до 32 МиБ.
-  Для просмотра длинный текст сокращается. Сохранение и применение используют
-  полные байты. Обычный diff может содержать двоичные изменения для внешнего
-  Git. Встроенное применение и серии поддерживают текстовые патчи без
-  копирования, символических ссылок и подмодулей. В Windows изменение
-  исполняемого бита доступно через индекс.
-- **Поиск регрессии.** Откройте `Edit → Bisect…` или выберите в графе
-  `Bisect from here…` для одного коммита, `Bisect between commits…` для двух.
-  В поле Good укажите рабочую версию, в Bad — версию с ошибкой. Good должен
-  быть предком Bad. `Check range` покажет проверенные границы. Если остались
-  местные правки, откройте отдельную чистую папку через `Open Worktrees…`.
+[Installation](#installation) · [Features](#features) · [Requirements](#requirements) · [Settings](#settings) · [Development checks](#development-checks)
 
-  После подтверждения `Start bisect…` Git переключает файлы проекта.
-  Проверьте текущую версию вручную. Нажмите `Good`, если всё работает,
-  `Bad`, если ошибка воспроизводится, или `Skip`, если проверить невозможно.
-  Справа появится первый проблемный коммит или список кандидатов после пропусков.
-  Нажмите `Show in graph` для перехода к записи или `Copy SHA` для копирования.
+## Installation
 
-  `Close` скрывает панель. Вернитесь через `Resume Bisect…` в строке состояния.
-  При открытии той же папки приложение восстанавливает шаг и ответы.
-  Сохраните нужный SHA перед `Reset bisect…`. Эта команда завершает поиск,
-  очищает журнал и возвращает исходную ветку или detached HEAD. При наличии
-  новых файлов или правок сначала сохраните их вне рабочей папки и восстановите
-  чистое состояние. Команды Undo и Redo снова доступны после Reset.
-- **Подмодули Git.** Откройте `File → Submodules…` или разверните
-  `Submodules` слева и дважды щёлкните по пути. В `Parent HEAD` показан
-  коммит библиотеки, записанный в последнем коммите проекта, в `Parent index`
-  — подготовленный к коммиту, а в `Child HEAD` — открытый в рабочей папке.
-  `Open in tab` открывает подмодуль отдельно или переключает на его вкладку.
-  Вложенные подмодули доступны из вкладки их родителя.
+Install Python 3.10 or later and make sure Git is on your `PATH`.
+Clone the project and run the commands for your platform from the project directory.
 
-  `Init` регистрирует URL в локальной конфигурации. Затем `Update` загружает
-  недостающие данные и открывает **точный коммит из индекса** в режиме detached
-  HEAD. Команда не переходит к вершине удалённой ветки и не обновляет
-  вложенные модули. Обе команды требуют подтверждения и не входят в Undo.
-  Для загрузки используйте HTTPS или SSH без интерактивного запроса пароля.
-  При местных изменениях, игнорируемых файлах, смене адреса или конфликте
-  обновление заблокировано. После внешних изменений нажмите `Refresh`.
+```bash
+git clone https://github.com/Aleks-Che/git-py.git
+cd git-py
+```
 
-  Для локально доступных версий выберите пару и нажмите `Compare…`.
-  При сравнении коммитов родителя выберите изменённый путь подмодуля и
-  нажмите `Compare submodule…`. Откроются список коммитов, уникальных для
-  каждой стороны, и разница в файлах. Конфликт указателей можно изучить
-  по версиям Base, Ours и Theirs. Разрешайте его средствами Git.
-- **Поиск и пресеты.** Введите SHA, часть сообщения, имя или email. В
-  `Edit → Filter History…` можно совместить текст с автором, датами, путём
-  от корня репозитория и ветками или тегами. Кнопка `Save` сохраняет запрос.
-  По умолчанию поиск проверяет по 10 000 коммитов. Нажмите `More`, чтобы
-  продолжить даже после страницы без совпадений. `Enter` и `Shift+Enter`
-  переключают результаты с подгрузкой истории, `Esc` очищает запрос и фильтры.
-- **Сравнение коммитов.** В меню первого узла выберите `Select for comparison`,
-  затем нажмите `Ctrl` и щёлкните по второму узлу. В отдельном окне можно поменять
-  стороны, отфильтровать пути и посмотреть патч без переключения ветки. Пункт
-  `Compare with parent` позволяет выбрать родителя merge. Первый коммит можно
-  сравнить с пустым деревом.
-- **Ветки и серии.** В `Edit → Compare Branches…` сравните вершины A и B
-  или посмотрите изменения B от общего предка. В графе выделите коммиты с
-  `Shift` и откройте меню. `Compare series result` покажет итог непрерывной
-  серии, `All touched paths` — все пути, включая добавленные и затем удалённые.
-- **Текстовый diff.** `Unified` показывает одну ленту, `Split` — синхронные
-  колонки до и после. В обоих режимах доступны `Changes only`, `Full document`,
-  подсветка изменённых символов и стрелки перехода между правками.
-  `Ignore spaces` временно скрывает различия в пробелах. Отключите фильтр
-  перед Stage, Unstage или Discard. Для действия над отдельной строкой
-  нажмите кнопку возле её номера.
-- **Выбор строк и блоков.** В Unstaged выделите изменённые строки мышью
-  и нажмите `Stage selection`. В Staged доступна обратная операция
-  `Unstage selection`. Для целого блока поставьте курсор внутри него
-  без выделения и нажмите `Stage hunk` или `Unstage hunk`. В Split
-  выделение в одной колонке затрагивает только эту сторону. Для замены
-  целиком выделите обе строки в Unified или примените весь блок.
-  `Discard selection…` и `Discard hunk…` отменяют только выбранные
-  неподготовленные правки после подтверждения. Одно действие занимает
-  одну запись Undo. Для Discard действует лимит резервной копии всего файла.
-  Поддержаны изменения отслеживаемых текстовых файлов UTF-8 в SHA-1.
-  Новые файлы, переименования, подмодули и двоичные файлы обрабатывайте целиком.
-- **Исправление последнего коммита.** Включите `Amend last commit` в панели WIP
-  или выберите `Edit → Amend Last Commit…` через меню или палитру `Ctrl+K`.
-  При чистом индексе можно исправить только сообщение. `Review amend`
-  показывает целевой SHA, автора, новое сообщение и все подготовленные пути.
-  Если коммит доступен через локальную ссылку удалённой ветки, появится
-  предупреждение о переписывании истории. Передача на сервер не выполняется.
-  Автор и родители сохраняются. Коммиттер берётся из настроек. При выключении
-  режима или после успешного Amend возвращается обычный черновик сообщения.
-  Поддержаны SHA-1 и SHA-256. Для Amend и действий над выделением нужен Git в PATH.
-- **Проверки Git при Commit и Amend.** Кнопка `Hooks off` рядом с Amend
-  открывает [настройки доверия](#хуки-git). При включении проверок вкладка
-  `Git hooks` показывает ход выполнения, вывод скриптов и кнопку отмены.
-- **Сравнение изображений.** Откройте изменённое изображение и выберите
-  `Two up` (рядом), `Swipe` (подвижная граница) или `Onion skin`
-  (наложение с регулируемой прозрачностью). Масштаб и перемещение общие.
-  В Unstaged сравниваются индекс и рабочая папка, в Staged — HEAD и индекс.
-  В истории сравниваются родитель и коммит. Другого родителя merge можно
-  выбрать через `Compare with parent`. Удалённая версия остаётся видна
-  слева. Для каждой стороны действует лимит 16 МиБ входных данных,
-  16 777 216 пикселей и 64 МиБ декодированного изображения.
-- **История файла и blame:** ПКМ по файлу → `File History / Blame` или кнопка
-  `History / Blame` в diff. История следует переименованиям; доступны diff,
-  содержимое ревизии и переход от строки blame к коммиту в графе.
-  Blame показывает зафиксированный текст; для удалённого файла выберите более
-  раннюю ревизию. Бинарные файлы не имеют текстового blame.
-- **Рабочая директория:** stage/unstage файлов и отдельных строк diff,
-  просмотр изменений, создание коммитов, игнорирование и сброс изменений.
-  `Discard All Tracked` сохраняет untracked. Чтобы отбросить такой файл,
-  выделите его явно. Для всей группы действует один Undo и один лимит копии
-  (по умолчанию 1 МиБ). При превышении лимита операция отклоняется.
-- **Ветки и история:** создание, переименование, удаление, checkout,
-  merge/rebase через меню и drag-and-drop, cherry-pick, revert,
-  редактирование сообщения, drop и squash коммитов. `Create branch here`
-  в меню коммита создаёт ветку в этой точке и оставляет текущую ветку активной.
-- **Конфликты:** панель конфликтующих файлов, диалог разрешения,
-  продолжение и отмена merge/rebase, распознавание разрешения через внешний Git.
-- **Удалённые репозитории:** clone, push/pull/fetch, управление remote,
-  tracking-ветки с ahead/behind, опциональный автоматический fetch, настройка SSH-ключей.
-  Подсказки показывают направление Pull и Push. Для удаления на сервере
-  проверяются адрес, сопоставление ветки и её известная вершина.
-  При разных адресах Fetch и Push удаление
-  заблокировано. Undo возвращает локальную ветку и её настройки. Ветку
-  на сервере при необходимости нужно опубликовать заново.
-- **Клонирование на сервере.** Откройте `File → Clone… → Remote`.
-  Выберите сервер из `~/.ssh/config` или снимите галочку и введите адрес,
-  пользователя и порт. Укажите URL источника по HTTPS или SSH без паролей
-  и токенов. В `Remote folder` впишите конечный путь, например
-  `~/projects/orchard`. Относительные пути отсчитываются от домашней папки
-  на сервере. Для клонирования на компьютере используйте вкладку `Local`.
-  После успешного клонирования откроется вкладка с глобусом.
-- **Просмотр по SSH.** Для существующего репозитория выберите
-  `File → Open Remote…` или `+ → Open remote…`. Укажите сервер и корневую
-  папку репозитория. Приложение прочитает граф, ветки, теги, stash,
-  состояние merge/rebase и изменения рабочей копии. Выберите коммит
-  или ссылку, затем файл справа. В списках `Staged` и `Unstaged` можно
-  посмотреть обе версии одного файла. Кнопка `View file` открывает
-  содержимое, `Graph` возвращает к истории, `Refresh` обновляет данные.
-  [Снимки интерфейса](../!researches/gitkraken/analysis/after/ssh-read/index.html)
-  и [план удалённых сессий](docs/REMOTE_REPOSITORIES_PLAN.md).
-- **Обрыв связи.** Серый перечёркнутый глобус означает `Offline`. На экране
-  остаются последние загруженные данные и черновик коммита. Нажмите
-  `Reconnect` или F5. В меню вкладки можно переподключиться в фоне
-  и скопировать адрес через `Copy SSH path`. После обрыва во время записи
-  проверьте результат на сервере перед повтором команды.
-- **Настройки подключения.** В `File → Settings… → General / SSH` задаются
-  тайм-ауты команды (30 с) и передачи (300 с). На POSIX можно включать
-  и отключать повторное использование соединения через ControlMaster.
-  Опция `Reconnect automatically when offline` по умолчанию выключена.
-  Если её включить, после потери связи приложение повторит чтение через
-  5, 10, 20, 40 секунд и далее раз в минуту. Запись автоматически
-  не повторяется. [Состояния вкладки и настройки](../!researches/gitkraken/analysis/after/ssh-reconnect/index.html).
-- **Поиск и навигация по SSH.** Нажмите `Ctrl+F` для поиска по SHA,
-  сообщению, имени или почте автора в загруженной истории. `Enter` и
-  `Shift+Enter` переходят по совпадениям, `More` загружает следующую страницу.
-  Правый клик на коммите или метке ветки показывает доступные действия.
-  Внизу расположены `Log` и `History` этой вкладки. Терминал доступен локально.
-  [Сравнение в двух темах](../!researches/gitkraken/analysis/after/ssh-audit/index.html)
-  и [таблица возможностей и ограничений](docs/REMOTE_SESSIONS_AUDIT.md).
-- **Изменения по SSH.** Во вкладке с глобусом выберите файл. Кнопки
-  `Stage file` и `Unstage file` меняют индекс на сервере. Чтобы добавить
-  или убрать одну строку изменённого файла, наведите мышь на поля diff.
-  Справа введите сообщение и нажмите `Commit`. В коммит войдёт только
-  индекс. По умолчанию автор берётся из настроек Git сервера. Для этих
-  операций отключены хуки, внешние фильтры и подпись коммитов.
-  В меню ветки доступны переключение, переименование и удаление. Для
-  создания ветки нажмите `New branch…`. Выберите коммит и откройте
-  `Commit actions` для checkout или reset.
-- **Файлы на сервере.** `Edit working file…` открывает полную рабочую версию
-  файла. В контекстном меню файла можно добавить правило в `.gitignore`,
-  перестать отслеживать игнорируемый файл, обновить метаданные индекса,
-  сбросить изменения или удалить неотслеживаемый файл. Кнопка `Discard…`
-  возвращает отслеживаемые изменения к HEAD после подтверждения. Отмена
-  и повтор доступны в самой вкладке.
-  [Рабочая копия, diff, редактор и коммит](../!researches/gitkraken/analysis/after/ssh-actions/index.html).
-- **История по SSH.** В контекстном меню ветки выберите `Merge`, чтобы
-  влить её в текущую с отдельным коммитом, или `Rebase`, чтобы перенести
-  текущую ветку на выбранную. Меню `Commit actions` предлагает `Cherry-pick`,
-  `Revert` и `Drop commit`. Для отмены merge-коммита выберите родителя.
-  Для `Squash` выделите в графе непрерывную цепочку коммитов с помощью
-  Shift и щелчка по второму концу диапазона.
-- **Конфликт на сервере.** Нажмите на файл справа, сравните версии и
-  сохраните результат. После последнего файла операция продолжится
-  автоматически. Если решение уже добавлено в индекс через `git add` на
-  сервере, нажмите `Continue`. Кнопка `Abort` отменяет операцию после
-  подтверждения. Если содержимое изменилось извне, скопируйте нужный текст
-  черновика, нажмите `Refresh`, затем `Reload file from server…`.
-  [Слияние и редактор в обеих темах](../!researches/gitkraken/analysis/after/ssh-history/index.html).
-- **Stash в SSH-вкладке.** В меню `Stash` выберите `Stash all changes…`
-  для всех правок, включая новые файлы, или `Stash staged changes…`
-  только для индекса. В контекстном меню одного файла есть `Stash this file…`.
-  Выберите запись в дереве или графе, чтобы посмотреть изменения. В меню
-  `Stash actions` команда `Apply` сохранит запись, `Pop` удалит её после
-  успешного применения, а `Drop` удалит без применения.
-- **Восстановление файлов.** Выделите один или несколько файлов с Ctrl или
-  Shift и нажмите `Apply stashed file…` или `Apply … stashed files…`.
-  Клиент восстановит выбранные версии в рабочей копии и индексе за один
-  шаг Undo. Запись останется в stash. При конфликте Apply или Pop решите
-  его в редакторе текущей вкладки. Решение попадёт в индекс без коммита.
-  Если вы уже выполнили `git add` на сервере, нажмите `Refresh`.
-  [Сохранение и возврат файлов в обеих темах](../!researches/gitkraken/analysis/after/ssh-stash/index.html).
-- **Обмен с upstream по SSH.** Во вкладке с глобусом команды `Fetch`,
-  `Pull` и `Push` выполняет Git на сервере. Для обращения к другому
-  SSH-хосту нужны ключи и запись в `known_hosts` на этом сервере.
-  Путь к ключу с вашего компьютера туда не передаётся. Адреса и правила
-  получения веток доступны в `Remotes…`. Относительные пути в этом диалоге
-  отсчитываются от серверного репозитория.
-- **Получение и отправка.** Нажмите `Fetch`, чтобы обновить ссылки, или
-  выберите нужный адрес в контекстном меню списка `Remotes` слева.
-  Перед `Pull` сохраните изменения отслеживаемых файлов. Проверьте ветки
-  и выберите Fast-forward only, Merge или Rebase. При отмене диалога
-  полученные ссылки останутся на сервере. Для первой отправки нажмите
-  `Publish…`, укажите новую ветку и при необходимости назначьте её upstream.
-  Для следующих отправок используйте `Push`. Если во время отправки
-  пропала связь, восстановите подключение и сверьте результат перед повтором.
-  [Расхождение веток, Merge и Push в обеих темах](../!researches/gitkraken/analysis/after/ssh-sync/index.html).
-- **Независимые вкладки.** Пока сервер отвечает, можно переключиться на
-  локальный репозиторий и сделать коммит. Индикатор на каждой вкладке
-  показывает её занятость. При возврате сохраняются выделение, черновик
-  и история Undo/Redo. Чтение можно закрыть сразу, для записи нужно
-  дождаться завершения. Приложение запоминает порядок вкладок и активную
-  вкладку. При перезапуске сразу подключается только выбранная вкладка.
-  Для остальных подключение начнётся при первом выборе или по команде
-  `Reconnect` в контекстном меню. Черновики и история
-  команд живут до закрытия вкладки.
-  [Пример работы в двух вкладках](../!researches/gitkraken/analysis/after/ssh-sessions/index.html).
-- **Первая публикация.** На текущей ветке с коммитами без upstream нажмите
-  `Ctrl+Shift+U` или `Remote → Publish Branch…`. Выберите remote и новое имя.
-  Если имя занято, отправка остановится. Чтобы связать ветки для дальнейшей
-  работы, включите галочку upstream. По умолчанию она снята. Нужен системный
-  Git, один общий адрес Fetch и Push и однозначное правило отслеживания.
-- **Stash:** сохранение, применение, извлечение и удаление; работа с выбранными файлами.
-- **Интерфейс:** вкладки репозиториев, встроенный терминал, панель истории действий,
-  Undo/Redo для поддерживаемых команд, светлая и тёмная темы, сохранение раскладки окна.
-
-Undo/Redo зависит от операции: push и fetch не откатываются кнопкой Undo,
-а сброс к удалённой ветке не восстанавливает явно отброшенные незакоммиченные изменения.
-
-## Требования
-
-| Компонент | Назначение |
-| --- | --- |
-| Python 3.10+ | Запуск приложения |
-| PySide6 ≥ 6.5 | Qt-интерфейс |
-| pygit2 ≥ 1.12 | Доступ к Git через libgit2 |
-| Git в `PATH` | Хуки при commit и amend, rebase, подмодули, SSH-транспорт и вспомогательные Git-операции |
-| OpenSSH (`ssh`, `ssh-keygen`) | SSH-подключения и генерация ключей, если они нужны |
-| POSIX-оболочка и Git ≥ 2.11 на сервере | Клонирование через `Clone → Remote` |
-
-Для `Remote` настройте вход по SSH без запроса пароля и проверьте ключ
-сервера в `known_hosts`. При выборе псевдонима OpenSSH читает конфигурацию,
-включая `Include`. Сам список в диалоге показывает только явно указанные
-имена из основного файла. В ручном режиме используются агент и стандартные
-ключи SSH. Git обращается к источнику **с сервера**. Настройте доступ
-к нему на сервере заранее. Приложение не пересылает локальный SSH-агент.
-Для просмотра репозитория на сервере нужны Git, POSIX-оболочка `sh`
-и утилиты `tr` и `dd`. Подключение только к Git-хостингу без доступа
-к оболочке не позволяет просматривать рабочую папку на сервере.
-После тайм-аута проверьте папку на сервере перед повторным запуском.
-
-Python-зависимости устанавливаются из [pyproject.toml](pyproject.toml).
-GitPython упомянут в проектных документах как возможный fallback, но в текущие
-зависимости не входит. CI проверяет проект на Ubuntu с Python 3.10, 3.11 и 3.12;
-его конфигурация находится в [ci.yml](.github/workflows/ci.yml).
-
-### Скорость открытия SSH-вкладки
-
-При открытии приложение запрашивает состояние рабочей копии и ссылки,
-затем загружает историю и число коммитов. На репозитории с 5000 коммитов,
-50 слияниями, двумя ветками, тегом, stash и правками в индексе и рабочей
-папке хватило двух вызовов SSH. При 112 ветках понадобился третий вызов
-для подсчёта истории.
-
-| Загружено коммитов из 5000 | Вызовов SSH | До получения данных в Qt | Из них на раскладку графа |
-| ---: | ---: | ---: | ---: |
-| 500 | 2 | 370,7 мс | 2,2 мс |
-| 5000 | 2 | 458,5 мс | 20,4 мс |
-
-Приведены медианы трёх открытий с каждым лимитом на Windows с Python 3.12.7,
-Qt 6.11.1 и Git 2.39.1. Тест использует `SshTransport` и выполняет серверные
-команды в локальной оболочке Git for Windows. Время включает получение
-и разбор данных, построение графа и передачу результата в Qt. Создание
-репозитория, сеть, аутентификация и отрисовка окна в замер не входят.
-
-Для повторения замера с двумя ветками выполните
-`python -m pytest -q -s tests/viewmodels/test_remote_performance.py`.
-
-### Репозитории SHA-256
-
-Откройте рабочую папку через **File → Open Repository**. Если установленная
-сборка pygit2 не поддерживает `extensions.objectFormat=sha256`, приложение
-использует Git из `PATH`. Проверить формат можно командой
-`git rev-parse --show-object-format` в рабочей папке.
-
-Для SHA-256 доступны граф, ветки и метки, просмотр stash, история файлов,
-blame, diff, stage/unstage целых файлов, генерация сообщения по staged-изменениям,
-коммиты, Amend, операции с локальными ветками, Worktrees, Reflog, интерактивный
-rebase, локальные патчи и серии, пошаговый bisect, подмодули, fetch и push. Для merge,
-обычного rebase на другую ветку, pull,
-изменения stash и построчного staging используйте встроенный терминал.
-
-## Установка и запуск из исходников
-
-Выполняйте команды из корня клонированного репозитория.
-
-**Windows / PowerShell:**
+**Windows (PowerShell)**
 
 ```powershell
 python -m venv .venv
@@ -377,12 +29,12 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m src.main
 ```
 
-Если приложение уже запускается командой `python -m src.main`, в Windows
-можно открыть [run_windows.cmd](run_windows.cmd) двойным щелчком или выполнить `.\run_windows.cmd`.
-Скрипт переходит в папку проекта и использует `python` из `PATH` текущего
-окружения. При ошибке окно остаётся открытым, чтобы можно было прочитать её текст.
+If `python -m src.main` already works, you can also double-click
+[run_windows.cmd](run_windows.cmd) or run `.\run_windows.cmd`. The script switches
+to the project directory and uses `python` from your current environment's `PATH`.
+If startup fails, the window stays open so you can read the error.
 
-**Linux / macOS:**
+**Linux and macOS**
 
 ```bash
 python3 -m venv .venv
@@ -390,130 +42,521 @@ python3 -m venv .venv
 .venv/bin/python -m src.main
 ```
 
-Для запуска без инструментов разработки используйте `-m pip install -e .`.
-Отдельная консольная команда `git-py` пока не объявлена; точка входа — `src.main`.
+To skip the development tools, use `-m pip install -e .` in the install step.
+The entry point is `src.main`. There is no separate `git-py` command yet.
 
-После запуска откройте существующий репозиторий через меню **File** или добавьте
-вкладку кнопкой **+**. В **File → Settings…** доступны имя и email автора,
-выбор SSH-ключей и использование глобальных настроек Git.
+### First steps
 
-Для создания тега нажмите правой кнопкой на коммит или ветку на графе,
-выберите **Create tag here…** и введите имя. Локальный тег появится на выбранном
-коммите или вершине ветки (включая удалённую). Создание поддерживает Undo/Redo.
+Choose **File → Add Repository…** or click **+** next to the repository tabs.
+Both open the same dialog. Choose **Open local…** (`Ctrl+O`) for a local folder,
+**Open remote…** for an SSH connection, or **Clone…** to clone a repository.
+Click the **×** on a tab to close it.
 
-Для больших отправок через SSH увеличьте **General / SSH → Push timeout (SSH)**.
-По умолчанию push может выполняться **1800 секунд (30 минут)** вместо 60 секунд;
-допустимы значения от 1 до 86400 секунд (24 часа). Нажмите **OK** — настройка
-сохраняется в `push_timeout_seconds` и применяется при следующем push без
-перезапуска. Лимит охватывает всю операцию, включая упаковку и отправку данных.
-Для HTTPS и остальных транспортов pygit2 этот таймаут не используется.
+To create a repository, choose **File → Init New Repository…**.
+In **File → Settings…**, set the author's name and email, select SSH keys, or use
+your global Git settings. In a local tab, the **Repository** menu groups commands
+for history, patches, and remotes. In an SSH tab, use **Remotes…** to manage remote
+URLs. Press `Ctrl+K` to find a command by name.
 
-Во вкладке **AI** настраивается генерация сообщения коммита: URL, API key,
-провайдер и модель. Нажмите на поле **Model**, чтобы загрузить список моделей,
-затем **Test connection**, чтобы проверить ответ выбранной LLM. Через
-**Edit prompts…** можно выбрать язык, применить пресет и отредактировать промпт.
-После сохранения настроек добавьте файлы в staged и нажмите звёздочки справа
-в **Commit Summary** — генерация заполнит summary и description.
-Подробности и ограничения: [ИИ-сообщения коммитов](docs/AI_COMMIT_MESSAGES.md).
+To create a tag, right-click a commit or branch in the graph, choose
+**Create tag here…**, and enter a name. The local tag points to the selected commit
+or branch tip, including the tip of a remote-tracking branch. You can undo and redo
+tag creation.
 
-## Настройки
+## Features
 
-В **File → Settings → Appearance** выберите тему и размер текста отдельно для
-графа и для diff с редактором конфликтов. Здесь же задаются режимы сравнения
-текста и изображений. Изменения видны на образце. После **OK** они применяются
-к открытым окнам и восстанавливаются при запуске.
+### Commits and changes
 
-В разделе **Repository tabs** выберите **One line**, чтобы видеть ветку рядом
-с названием репозитория, или **Two lines**, чтобы разместить её под названием.
-Во второй строке больше места для длинных имён. Полное имя ветки и путь
-к репозиторию можно увидеть при наведении на вкладку.
+- **Commit graph.** Follow color-coded branch lines, branch and tag labels, work in
+  progress (WIP), and stashes. Press `Ctrl+K` to open the command palette or `Ctrl+F`
+  to search the history.
+- **Preparing a commit.** Select the WIP row to open `Changes`. The two lists
+  show added and removed lines separately for staged and unstaged changes.
+  Click a file to see its diff. Use `+` to stage it or `−` to unstage it.
+  Enter a summary and press `Ctrl+Enter` in the commit form to commit.
+- **Reviewing a commit.** Select a commit in the graph to see its message,
+  author, and changed files. Click the short SHA to copy the full hash.
+  The `+` and `−` columns count lines relative to the first parent.
+  Dashes indicate binary files or unavailable counts. Click a file to view
+  its diff, then click it again to return to the graph.
+- **Working tree.** Stage or unstage files and individual diff lines, review changes,
+  create commits, ignore files, and discard edits. `Discard All Tracked` leaves
+  untracked files intact. Select an untracked file explicitly to discard it.
+  The group shares one Undo entry and one backup size limit (1 MiB by default).
+  The app rejects operations that exceed the limit.
+- **Amending the last commit.** Enable `Amend last commit` in the WIP panel, choose
+  `Repository → Amend Last Commit…`, or use `Ctrl+K`. With a clean index, you can
+  edit just the message. `Review amend` shows the target SHA, author, new message,
+  and all staged paths. A warning appears if a remote-tracking ref can reach the
+  commit. Amending does not push changes. It preserves the author and parents
+  and takes the committer identity from your settings. Turning off amend mode or
+  completing the amend restores your regular draft. Both SHA-1 and SHA-256 are
+  supported. Amending and acting on a selection require Git on your `PATH`.
+- **Git hooks for commits and amends.** Click `Hooks off` next to Amend to open the
+  [trust settings](#git-hooks). When hooks are enabled, the `Git hooks` tab shows
+  progress, script output, and a cancel button.
+- **Stashes.** Save, apply, pop or drop stashes and work with selected files.
 
-Чтобы изменить цвет веток, нажмите на ячейку палитры. Первые две отвечают
-за `develop`/`dev` и `main`/`master`. Остальные ветки делят цвета по имени.
-Своя палитра действует в обеих темах. **Reset palette** вернёт цвета темы.
+### Search, diffs, and file history
 
-Во вкладке **Shortcuts** выберите поле и нажмите новое сочетание. Если оно
-совпадает с другой командой или служит началом более длинной комбинации,
-приложение покажет конфликт. **Restore defaults** вернёт исходные назначения.
+- **Search and presets.** Enter a SHA, part of a message, a name, or an email
+  in the toolbar search field. Click `Filters` to narrow results by author, date,
+  repository-relative path, branch, or tag. `Save` stores the query. By default,
+  search scans 10,000 commits at a time. Click `More` to continue even if a page
+  has no matches. `Enter` and `Shift+Enter` navigate results, loading more history
+  as needed. `Esc` clears the query and filters.
+- **Comparing commits.** Choose `Select for comparison` from the first node’s menu,
+  then hold `Ctrl` and click the second node. A separate window lets you swap sides,
+  filter paths, and inspect the patch without switching branches. Use
+  `Compare with parent` to pick a merge parent. You can compare the first commit
+  against an empty tree.
+- **Branches and series.** In `Repository → Compare Branches…`, compare the tips
+  of A and B or review changes on B since their common ancestor. In the graph,
+  hold `Shift` to select commits and open the context menu. `Compare series result`
+  shows the net change across consecutive commits. `All touched paths` includes
+  every affected path, even files added and later deleted.
+- **Text diffs.** `Unified` shows a single stream. `Split` shows synchronized
+  before and after columns. Both modes offer `Changes only`, `Full document`,
+  character-level highlights, and arrows to jump between changes.
+  `Ignore spaces` temporarily hides whitespace differences. Turn it off before
+  using Stage, Unstage, or Discard. Click beside a line number to act on that line.
+- **Lines and hunks.** In Unstaged, select changed lines with the mouse and click
+  `Stage selection`. In Staged, use `Unstage selection` to reverse the operation.
+  To act on a whole hunk, place the cursor inside it without selecting text and
+  click `Stage hunk` or `Unstage hunk`. In Split, a selection in one column affects
+  only that side. To include both sides of a replacement, select both lines in
+  Unified or apply the whole hunk.
+  `Discard selection…` and `Discard hunk…` discard only the chosen unstaged changes
+  after confirmation. Each action creates one Undo entry. Discard requires a backup
+  of the whole file within the configured size limit. These actions support changes
+  to tracked UTF-8 text files in SHA-1 repositories. Handle new files, renames,
+  submodules, and binary files as whole files.
+- **Comparing images.** Open a changed image and choose `Two up` for a side-by-side
+  view, `Swipe` for a movable divider, or `Onion skin` for an overlay with adjustable
+  opacity. Both sides share zoom and pan. Unstaged compares the index with the
+  working tree. Staged compares HEAD with the index. In the history, the comparison
+  uses the parent and the selected commit. Pick another merge parent with
+  `Compare with parent`. For a deletion, the old image stays visible on the left.
+  Each side allows up to 16 MiB of input, 16,777,216 pixels, and 64 MiB of decoded
+  image data.
+- **File history and blame.** Right-click a file and select `File History / Blame`,
+  or click `History / Blame` in the diff. History follows renames. Inspect a diff
+  or the file at a specific revision, or jump from a blame line to its commit
+  in the graph. Blame shows committed text. Select an earlier revision for a deleted
+  file. Binary files have no text blame.
 
-**Export interface…** сохраняет текущие параметры оформления, сравнения и
-клавиш в отдельный JSON. В него не входят автор, ключи AI, пути SSH и список
-репозиториев. Для переноса выберите **Import interface…**, сравните значения
-и нажмите **Use settings**. Проверьте черновик и подтвердите **OK**.
-**Cancel** в окне настроек отменит применение черновика.
+### Branches, worktrees, and recovery
 
-Настройки хранятся в пользовательском JSON-файле. Путь определяет
-[`default_config_path()`](src/utils/config.py) через Qt `QStandardPaths`;
-типичные пути — `%APPDATA%\git-py\config.json` в Windows и
-`~/.config/git-py/config.json` в Linux.
+- **Branches and history.** Create, rename, delete, or check out branches. Merge or
+  rebase using menus or drag and drop. Cherry-pick, revert, edit messages, drop,
+  and squash commits. `Create branch here` in a commit’s menu creates a branch at
+  that point and keeps the current branch active.
+- **Git worktrees.** Expand `Worktrees` on the left and select `Manage worktrees…`,
+  or find `Worktrees…` in the command palette. Selecting a worktree highlights its
+  WIP or commit. `View changes…` opens a read-only preview of staged and unstaged
+  changes. Switch to the worktree’s tab to edit files.
+  From the branch or commit menu, add a worktree on a local branch that is free
+  to check out, or use detached HEAD. `Create branch…` creates the branch immediately.
+  It survives even if you cancel adding the worktree.
+  Use `Lock…` to prevent removal. You can only remove a clean, linked worktree
+  after closing its tab and leaving the built-in shell with `exit`. Removing the
+  worktree keeps the branch. Each open tab keeps its regular commit message draft
+  in memory until you close the tab or quit the app.
+- **Git submodules.** Expand `Submodules` on the left and choose `Manage submodules…`,
+  or find `Submodules…` in the command palette. Double-click a submodule path to
+  open it. `Parent HEAD` shows the submodule commit recorded in the parent project’s
+  latest commit. `Parent index` shows the staged revision and `Child HEAD` shows
+  the revision checked out in the submodule. `Open in tab` opens a separate tab
+  or switches to the existing one. Access nested submodules from their parent’s tab.
 
-Сохраняются размеры окна и панелей, ширина колонок графа, вкладки репозиториев,
-горячие клавиши и параметры автора. Автоматический fetch по умолчанию выключен;
-его интервал — 60 секунд. Граф первоначально загружает до 500 коммитов.
-Ключи и значения по умолчанию приведены в [справочнике для агентов](docs/PROJECT_GUIDE.md).
+  `Init` registers the URL in the local configuration. `Update` then fetches missing
+  data and checks out the **exact commit recorded in the index** in detached HEAD
+  mode. It does not advance to the remote branch tip or update nested submodules.
+  Both commands require confirmation and cannot be undone. Use HTTPS or SSH with
+  non-interactive authentication. Local changes, ignored files, a URL change, or a
+  conflict block updates. Click `Refresh` after making changes outside the app.
 
-### Сохранение изменений из диалога сброса
+  Select two locally available revisions and click `Compare…`. When comparing
+  commits in the parent project, select a changed submodule path and click
+  `Compare submodule…`. The comparison shows commits unique to each side and the
+  file diff. For a submodule pointer conflict, inspect Base, Ours, and Theirs,
+  then use Git to resolve it.
+- **Conflicts.** Review conflicting files in the panel, resolve them in the dialog,
+  and continue or abort a merge or rebase. The app also detects conflicts resolved
+  with external Git commands.
+- **Commit recovery.** After a reset or rebase outside the app, click `Reflog`
+  next to the History tab at the bottom, or find it with `Ctrl+K`. Select a
+  worktree’s HEAD or a branch. Filter loaded entries by SHA, the person who made
+  the change, or message. Click `More` for older entries. For a reset, the previous
+  commit (`Before`) is already selected. Verify it with `Show in graph`, then choose
+  `Recover as branch…` in the same reflog and enter a new name. The current branch,
+  index, and files stay unchanged. Recovery requires Git on your `PATH`.
+  The reflog persists across restarts as long as Git keeps the entries and objects.
+  For a remote branch, it shows only changes to the local remote-tracking ref.
+  The reflog cannot recover uncommitted changes lost in a reset.
+- **Interactive rebase.** Commit or stash local changes first. Open
+  `Repository → Interactive Rebase…` or choose `Interactive rebase from here…`
+  from the first commit’s menu in the graph. The range ends at the current branch’s
+  HEAD and can include up to 500 commits, excluding root and merge commits.
+  The plan lists the oldest commits first. Drag to reorder, or press `Alt+↑`
+  and `Alt+↓`. Use `Pick` to keep a commit, `Reword` to edit its message, and
+  `Drop` to omit its changes. `Squash` combines it with the previous commit and
+  keeps both messages. `Fixup` adds only its changes to the previous commit.
+  Check the `Result` tab and click `Review plan…`. The rebase rewrites local
+  history and assigns new SHAs to rewritten commits. Hooks and commit signing
+  are disabled during the operation.
+  If Git stops at a conflict, you can resume after restarting the app. Saving
+  the last resolution continues the rebase. After running `git add` externally,
+  click `Continue`. Choose `Abort` to restore the original history. Once the rebase
+  finishes, one Undo reverses it and Redo restores the exact result, including
+  manual resolutions. You need a standard Python interpreter and a Git version
+  that supports `--no-update-refs`.
+- **Finding a regression.** Open `Repository → Bisect…` or choose `Bisect from here…`
+  for one commit or `Bisect between commits…` for two in the graph. Set Good to a
+  working revision and Bad to one that exhibits the bug. Good must be an ancestor
+  of Bad. `Check range` shows the validated endpoints. If you have local changes,
+  use `Open Worktrees…` to open a separate clean worktree.
 
-В меню WIP или в списках файлов выберите **Discard**. По умолчанию выбран
-**Cancel**. Кнопка сброса относится к перечисленным путям. **Stash All**
-сохраняет **всю рабочую копию**, даже если выделен один файл. В архив входят
-подготовленные, неподготовленные и новые неотслеживаемые файлы. Игнорируемые
-файлы остаются на диске. После stash отдельного сброса нет.
+  Once you confirm `Start bisect…`, Git checks out revisions in your worktree.
+  Test each revision manually. Click `Good` if it works, `Bad` if you can reproduce
+  the bug, or `Skip` if you cannot test it. The right panel shows the first bad
+  commit or a list of candidates if you skipped revisions. Use `Show in graph`
+  to jump to the commit or `Copy SHA` to copy its hash.
 
-Если Git успел создать архив, но не завершил очистку, приложение покажет
-его SHA и оставшиеся изменения. Проверьте Stash и WIP перед повтором.
-Для **Undo** нужны чистая рабочая копия, прежняя ветка и тот же верхний
-stash. Приложение восстанавливает отдельно индекс и рабочие файлы,
-затем проверяет результат и только после этого удаляет запись из stash.
+  `Close` hides the panel. Reopen it with `Resume Bisect…` in the status bar.
+  Reopening the same worktree restores your progress and answers. Save the SHA
+  before choosing `Reset bisect…`. This ends the search, clears the log, and
+  restores the original branch or detached HEAD. If you have new files or changes,
+  save them outside the worktree and return it to a clean state first. Undo and
+  Redo become available again after the reset.
 
-### Выбор стратегии Pull
+### Patches and commit series
 
-Нажмите **Pull** на панели, выберите **Remote → Pull** или откройте
-меню текущей ветки. Нужна настроенная upstream-ветка. Git-Py получает её
-вершину через Fetch и показывает обе ветки, их SHA и количество коммитов
-только у вас (ahead) и только на сервере (behind). **Cancel** оставляет
-результат Fetch и сохраняет локальную ветку на месте.
+- **Exporting a patch.** In `Repository → Export Patch…`, choose staged changes
+  (`Staged`), unstaged changes to tracked files (`Unstaged`), a commit, or a revision
+  comparison. Stage new files to include them. In the graph, you can export from
+  a commit or WIP. In the comparison window, `Export patch…` saves the entire
+  result, including files hidden by filters. A commit patch uses the first parent
+  as its base. Plain patches omit authorship. Export a series to transfer commits.
+- **Applying a patch.** Open `Repository → Apply Patch…` and choose a file.
+  `Working tree` changes only the files on disk. `Index` changes only the staged
+  versions, so a path can appear in both Staged and Unstaged. After validation,
+  review the file list and confirm the destination. Undo and Redo work even if
+  you delete the original patch.
+- **Commit series.** Select consecutive commits in the graph and choose
+  `Export patch series…`, or specify both endpoints in `Commit series (mbox)`.
+  To import, open `Repository → Import Patch Series…` on a clean local branch with
+  an existing HEAD. A series can contain up to 500 non-merge commits. Git preserves
+  authors and messages. Signing and hooks are disabled during import. If a conflict
+  interrupts the import, you can restart the app and resume at the same step.
+  Save the resolution in the editor, or stage it with an external Git command and
+  click `Continue`. If nothing differs from HEAD, revise the resolution or choose
+  `Abort`. A single Undo reverses the entire series.
 
-| Стратегия | Что произойдёт |
-|---|---|
-| Fast-forward only | Перемещает ветку вперёд без нового коммита. При расхождении недоступна. |
-| Merge | При расхождении создаёт коммит с двумя родителями, сохраняя исходные коммиты. |
-| Rebase | Переносит собственные локальные коммиты поверх полученной вершины. Их SHA изменятся. |
+  Patches are processed locally using Git on your `PATH`. The file size limit
+  is 32 MiB. Previews may truncate long text, but saving and applying use the full
+  file. A plain diff can include binary changes for use with external Git tools.
+  Built-in patch application and series support text patches without copies,
+  symbolic links, or submodules. On Windows, use the index to change the executable bit.
 
-Когда возможен fast-forward, все три варианта дают одинаковый результат.
-При расхождении выберите стратегию явно. Git-Py проверяет известные
-удалённые ссылки и блокирует Rebase для опубликованных коммитов и
-нелинейной локальной истории. При конфликте используйте панель разрешения
-конфликтов. Изменения в отслеживаемых файлах предварительно сохраните
-в коммит или stash. Автоматического stash нет.
+### Remotes and publishing
 
-Оба сценария рассчитаны на локальные рабочие копии SHA-1.
-[Сравнить шаги в двух темах](../!researches/gitkraken/analysis/after/sync/index.html).
+- **Remotes.** In a local tab, open `Repository → Manage Remotes…` to add or remove a
+  remote. The toolbar provides `Fetch`, `Pull` and `Push`. Tooltips show where Git
+  pulls from and pushes to. You can see how far tracking branches are ahead or behind,
+  enable automatic fetches and configure SSH keys. Before deleting a remote branch,
+  git-py checks the URL, branch mapping and last known tip. It blocks deletion if the
+  fetch and push URLs differ. Undo restores the local branch and its settings. To
+  restore the remote branch, publish it again.
+- **Publish a branch.** If the current branch has commits and no upstream, click
+  `Publish…` on the toolbar or press `Ctrl+Shift+U`. Choose a remote and a new branch
+  name. The push stops if that name is taken. To track the remote branch, select the
+  upstream checkbox. It is unchecked by default. Publishing requires system Git, a shared
+  URL for fetch and push, and an unambiguous tracking rule.
 
-### Хуки Git
+### Working over SSH
 
-По умолчанию Git-Py создаёт обычный коммит и выполняет Amend без запуска
-хуков. Чтобы включить проверки проекта, откройте **File → Settings → Git hooks**
-или нажмите **Hooks off** рядом с Amend. Проверьте путь, отметьте доверие
-и нажмите **OK**. Для каждой связанной рабочей копии разрешение отдельное.
-Общий таймаут для доверенных копий составляет 120 секунд, допустимо от 1 до 3600.
-Эти настройки остаются локальными и исключены из экспорта интерфейса.
+- **Clone on a server.** Open `+ → Clone… → Remote`. Choose a server from
+  `~/.ssh/config` or clear the checkbox and enter the host, user and port. Enter the
+  source HTTPS or SSH URL without passwords or tokens. In `Remote folder`, enter the
+  destination path, such as `~/projects/orchard`. Relative paths start at your home
+  directory on the server. Once cloning succeeds, the repository opens in a tab with
+  a globe icon. To clone on your computer, use the `Local` tab.
+- **Browse over SSH.** Choose `+ → Open remote…` and enter the server and root
+  directory of an existing repository. The app loads the graph, branches, tags,
+  stashes, merge or rebase status and working tree changes. Select a commit or ref,
+  then a file on the right. Use the `Staged` and `Unstaged` lists to inspect both
+  versions of a file. Click `View file` to read its contents, `Graph` to return to
+  the history or `Refresh` to reload the data. See the
+  [remote session specification](docs/specs/remote-repositories.md).
+- **Connection loss.** A crossed-out gray globe means `Offline`. The last loaded data
+  and your commit draft stay on screen. Click `Reconnect` or press `F5`. The tab's
+  context menu lets you reconnect in the background or copy the address with
+  `Copy SSH path`. If the connection drops during a write, check the result on the
+  server before retrying.
+- **Connection settings.** Set the command timeout (30 seconds by default) and transfer
+  timeout (300 seconds) in `File → Settings… → General / SSH`. On POSIX systems, you
+  can toggle connection reuse through ControlMaster. `Reconnect automatically when offline`
+  is off by default. When enabled, the app retries reads after 5, 10, 20 and 40 seconds,
+  then once a minute. It never retries writes automatically.
+- **Search and navigation over SSH.** Press `Ctrl+F` to search the loaded history by
+  SHA, commit message, author name or email. Use `Enter` and `Shift+Enter` to move
+  between matches and `More` to load the next page. Right-click a commit or branch
+  label to see available actions. Each tab has its own `Log` and `History` at the
+  bottom. The terminal is available in local tabs. See the
+  [feature and limitation matrix](docs/specs/remote-repositories.md#что-доступно-в-каждой-вкладке).
+- **Make changes over SSH.** Select a file in a tab with a globe icon. `Stage file`
+  and `Unstage file` update the index on the server. Hover over the diff gutter to
+  stage or unstage a single line in a modified file. Enter a message on the right and
+  click `Commit`. Only staged changes go into the commit. The author defaults to the
+  server's Git settings. Hooks, external filters and commit signing are disabled for
+  these operations. Use the branch menu to switch, rename or delete branches. Click
+  `New branch…` to create one. To check out a commit or reset to it, select the
+  commit and open `Commit actions`.
+- **Files on the server.** `Edit working file…` opens the full working tree version.
+  Right-click a file to add a rule to `.gitignore`, stop tracking an ignored file,
+  refresh index metadata, discard changes or delete an untracked file. After
+  confirmation, `Discard…` restores tracked files to HEAD. Undo and Redo are
+  available in the same tab.
+- **History over SSH.** Right-click a branch and choose `Merge` to merge it into the
+  current branch with a separate merge commit, or `Rebase` to rebase the current
+  branch onto it. `Commit actions` offers `Cherry-pick`, `Revert` and `Drop commit`.
+  To revert a merge commit, choose a parent. For `Squash`, select the first commit
+  in a contiguous range in the graph, then hold `Shift` and click the last one.
+- **Conflicts on the server.** Click a file on the right, compare the versions and
+  save the result. The operation resumes automatically after the last file. If you
+  already staged the resolution with `git add` on the server, click `Continue`.
+  `Abort` cancels the operation after confirmation. If the file changed outside the
+  app, copy any draft text you want to keep, click `Refresh`, then choose
+  `Reload file from server…`.
+- **Stashes in an SSH tab.** Click `Stash` on the tab's toolbar. Choose
+  `Stash all changes…` to include new files or `Stash staged changes…` to save only
+  the index. To stash one file, right-click it and choose `Stash this file…`. Select
+  a stash in the tree or graph to inspect it. Under `Stash actions`, `Apply` keeps the
+  stash, `Pop` removes it after a successful apply and `Drop` deletes it without
+  applying the changes.
+- **Restore stashed files.** Use `Ctrl` or `Shift` to select one or more files, then
+  click `Apply stashed file…` or `Apply … stashed files…`. The client restores the
+  selected versions in both the working tree and the index as a single undoable
+  action. The stash stays intact. If Apply or Pop causes a conflict, resolve it in
+  the current tab's editor. The app stages the result without committing it. If you
+  already ran `git add` on the server, click `Refresh`.
+- **Upstream operations over SSH.** In a tab with a globe icon, Git on the server
+  runs `Fetch`, `Pull` and `Push`. To reach another SSH host, the server needs its
+  own keys and a `known_hosts` entry. Your local key path stays on your computer.
+  `Remotes…` shows URLs and fetch refspecs. Relative paths in this dialog start at
+  the repository on the server.
+- **Fetch, pull and push.** Click `Fetch` to update refs or right-click an entry in
+  the `Remotes` list on the left to choose a specific remote. Save changes to tracked
+  files before using `Pull`. Check the branches and choose `Fast-forward only`,
+  `Merge` or `Rebase`. Canceling the dialog leaves the fetched refs on the server.
+  For the first push, click `Publish…`, enter a new branch name and optionally set
+  it as the upstream. Use `Push` after that. If the connection drops during a push,
+  reconnect and verify the result before retrying.
 
-Доверяйте пути только после проверки скриптов. Git запускает их с правами
-вашей учётной записи, в том числе из каталога `core.hooksPath`. Изменённые
-и новые скрипты по тому же пути тоже получат разрешение. Они могут менять
-файлы, добавлять их в индекс и редактировать сообщение.
+### Tabs and undo history
 
-Если проверка отклонила коммит, прочитайте вывод во вкладке **Git hooks**.
-Черновик сохранится. Перед повтором проверьте список Staged Files, поскольку
-скрипт мог его изменить. **Cancel** останавливает выполняемую команду.
-Если Git уже записал коммит, приложение покажет его SHA. Повторять коммит
-в этом случае не нужно. Undo и Redo работают с сохранёнными коммитами.
-Действия самих скриптов автоматически не откатываются.
+- **Independent tabs.** While waiting for the server, you can switch to a local
+  repository and commit. Each tab has its own busy indicator and keeps its selection,
+  draft and Undo/Redo history when you switch away. You can close a tab during a read.
+  Wait for writes to finish before closing it. The app remembers the tab order and
+  active tab. On restart, only the active tab connects immediately. Other tabs connect
+  when you first select them or choose `Reconnect` from their context menu. Closing a
+  tab clears its drafts and command history.
+- **Interface.** Repository tabs, a built-in terminal, action history, Undo/Redo for
+  supported commands, light and dark themes, and a saved window layout.
+  Choose **View → Log** to hide just the log. Click **↓** beside the bottom tabs
+  to hide the whole panel and **↑** in the status bar to restore it. You can also
+  toggle it with **View → Bottom Panel**.
 
-## Проверки для разработки
+Undo and Redo depend on the operation. Undo cannot reverse a push or fetch. Resetting
+to a remote branch cannot recover uncommitted changes you explicitly discarded.
 
-После установки `.[dev]`, из корня проекта:
+## Requirements
+
+| Component | Purpose |
+| --- | --- |
+| Python 3.10+ | Run the application |
+| PySide6 ≥ 6.5 | Qt interface |
+| pygit2 ≥ 1.12 | Git access through libgit2 |
+| Git in `PATH` | Commit and amend hooks, rebase, submodules, SSH transport and other Git operations |
+| OpenSSH (`ssh`, `ssh-keygen`) | SSH connections and optional key generation |
+| POSIX shell and Git ≥ 2.11 on the server | Cloning with `Clone → Remote` |
+
+For `Remote`, set up SSH login without password prompts and verify the server's host
+key in `known_hosts`. When you select an alias, OpenSSH reads your configuration,
+including `Include` directives. The dialog lists only names defined explicitly in the
+main file. Manual mode uses the SSH agent and default keys. Git accesses the source
+**from the server**, so configure access there first. The app does not forward your
+local SSH agent. Browsing a repository on the server requires Git, a POSIX `sh` shell
+and the `tr` and `dd` utilities. A Git hosting account without shell access cannot
+provide access to the server's working tree. After a timeout, check the destination
+directory on the server before retrying.
+
+[pyproject.toml](pyproject.toml) lists the Python dependencies. The design documents
+mention GitPython as a possible fallback. The current build does not require it.
+[CI](.github/workflows/ci.yml) tests the project on Ubuntu with Python 3.10, 3.11 and
+3.12.
+
+### SSH tab startup performance
+
+When a tab opens, the app requests the working tree status and refs, then loads
+the history and commit count. A repository with 5,000 commits, 50 merges, two
+branches, a tag, a stash and both staged and unstaged changes took two SSH calls.
+With 112 branches, counting the history required a third call.
+
+| Commits loaded out of 5,000 | SSH calls | Time until Qt received the data | Graph layout time included in total |
+| ---: | ---: | ---: | ---: |
+| 500 | 2 | 370.7 ms | 2.2 ms |
+| 5,000 | 2 | 458.5 ms | 20.4 ms |
+
+These figures are medians of three runs per limit on Windows with Python 3.12.7,
+Qt 6.11.1 and Git 2.39.1. The test uses `SshTransport` and runs server commands in a
+local Git for Windows shell. The measurements include data retrieval and parsing,
+graph layout and delivery to Qt. They exclude repository creation, network latency,
+authentication and window rendering.
+
+To repeat the two-branch benchmark, run
+`python -m pytest -q -s tests/viewmodels/test_remote_performance.py`.
+
+### SHA-256 repositories
+
+Open the working directory with **+ → Open local…** or `Ctrl+O`. If the installed
+build of pygit2 lacks support for `extensions.objectFormat=sha256`, the app uses Git
+from `PATH`. Run `git rev-parse --show-object-format` in the working directory to
+check the format.
+
+SHA-256 repositories support the graph, branches and tags, stash browsing, file
+history, blame, diffs, staging and unstaging whole files, generating commit messages
+from staged changes, commits, Amend, local branch operations, Worktrees, Reflog,
+interactive rebase, local patches and patch series, step-by-step bisect, submodules,
+fetch and push. Use the built-in terminal for merges, regular rebases onto another
+branch, pulls, stash changes and line-by-line staging.
+
+## Settings
+
+In **File → Settings → Appearance**, choose a theme and adjust the font size for
+the graph separately from the diff and conflict editor. You can also choose how
+to compare text and images. Preview the changes, then click **OK** to apply them
+to open windows and keep them for the next launch.
+
+Under **Repository tabs**, choose **One line** to show the branch beside the
+repository name or **Two lines** to show it underneath. The second line gives
+long branch names more room. Hover over the tab to see the full branch name
+and repository path.
+
+Under **Local branches**, choose **By folder** (the default) to group names
+at each `/`, or **Flat list** to show full names such as `feature/checkout`.
+Click **+** in **Branches** to create a branch from HEAD. Click the star or
+press **Space** on a selected branch to mark it as a favorite for this working
+directory. The arrows show how many commits are ahead of or behind the upstream.
+
+To change branch colors, click a palette swatch. The first two control
+`develop`/`dev` and `main`/`master`, respectively. Other branches share the
+remaining colors based on their names. Your palette applies to both themes.
+**Reset palette** restores the theme colors.
+
+On the **Shortcuts** tab, select a field and press the new key combination.
+The app flags a conflict if another command uses that combination or a longer
+sequence starts with it. **Restore defaults** resets the bindings.
+
+**Export interface…** saves the current appearance, comparison, and shortcut
+settings to a separate JSON file. It excludes author details, AI keys, SSH paths,
+and the repository list. To transfer these settings, select **Import interface…**,
+compare the values, and click **Use settings**. Review the proposed changes and
+click **OK** to apply them. **Cancel** in the settings window discards the changes.
+
+The app stores per-user settings in a JSON file.
+[`default_config_path()`](src/utils/config.py) uses Qt's `QStandardPaths` to locate
+it. Typical paths are `%APPDATA%\git-py\config.json` on Windows and
+`~/.config/git-py/config.json` on Linux.
+
+The app remembers window and panel sizes, graph column widths, repository tabs,
+shortcuts, and author details. Automatic fetch is off by default, with a default
+interval of 60 seconds. The graph initially loads up to 500 commits. See the
+[configuration reference](docs/specs/configuration.md) for keys and defaults.
+
+### SSH push timeout
+
+For large pushes over SSH, increase **General / SSH → Push timeout (SSH)**.
+The default is **1,800 seconds (30 minutes)**. The allowed
+range is 1 to 86,400 seconds (24 hours). Click **OK** to save `push_timeout_seconds`.
+The new value takes effect on the next push without restarting the app. It covers the
+entire operation, including packing and transferring data. This timeout does not
+apply to HTTPS or other pygit2 transports.
+
+### AI commit messages
+
+To generate commit messages, enter the URL, API key, provider, and model on the
+**AI** tab. Click **Model** to load the list of models, then **Test connection**
+to check the selected model's response. Use **Edit prompts…** to choose a language,
+apply a preset, or edit the prompt. After saving your settings, stage your files
+and click the sparkle icon on the right of **Commit summary**. The app fills in
+the summary and description. See [AI commit messages](docs/specs/ai-commit-messages.md)
+for details and limitations.
+
+### Saving changes from the Discard dialog
+
+Choose **Discard** in the WIP menu or a file list. **Cancel** is selected by
+default. **Discard** applies to the listed paths. **Stash All** saves the
+**entire working tree**, even if you selected only one file. It includes staged,
+unstaged, and untracked files. Ignored files stay on disk. The app runs no
+separate discard operation after stashing.
+
+If Git creates the stash but cannot finish cleaning up, the app shows the stash
+SHA and the remaining changes. Check Stash and WIP before retrying. **Undo**
+requires a clean working tree, the original branch, and the same stash at the top
+of the stack. The app restores the index and working files separately, verifies
+the result, and only then drops the stash.
+
+### Choosing a pull strategy
+
+Click **Pull** on the toolbar, press `Ctrl+Shift+P`, or open the current branch's
+menu. The branch must have an upstream. git-py fetches the upstream tip and
+shows both branches, their SHAs, and how many commits exist only locally (ahead)
+or only upstream (behind). **Cancel** keeps the fetch result and leaves the
+local branch in place.
+
+| Strategy | Result |
+| --- | --- |
+| Fast-forward only | Advances the branch without a new commit. Unavailable if the branches have diverged. |
+| Merge | On divergence, creates a two-parent merge commit and preserves the original commits. |
+| Rebase | Replays local commits on top of the fetched tip. Their SHAs change. |
+
+When a fast-forward is possible, all three choices produce the same result.
+If the branches have diverged, choose a strategy explicitly. git-py checks known
+remote refs and blocks Rebase for published commits and nonlinear local history.
+Use the conflict resolution panel if conflicts arise. Commit or stash changes to
+tracked files first. The app does not stash them automatically.
+
+Stashing from the Discard dialog and choosing a pull strategy both require a
+local SHA-1 working tree.
+
+### Git hooks
+
+By default, git-py skips hooks for ordinary commits and Amend. To enable project
+checks, go to **File → Settings → Git hooks** or click **Hooks off** next to Amend.
+Verify the path, mark it as trusted, and click **OK**. Each linked worktree needs
+separate approval. The shared timeout for trusted worktrees defaults to 120 seconds
+and can range from 1 to 3,600 seconds. These settings stay local and are excluded
+from interface exports.
+
+Review the scripts before trusting a path. Git runs hooks with your account's
+permissions, including scripts in `core.hooksPath`. Trust also covers new or
+modified scripts at the same path. Hooks can change files, stage them, and edit
+the commit message.
+
+If a hook rejects a commit, check the output on the **Git hooks** tab. Your draft
+is preserved. Review Staged Files before retrying because the hook may have changed
+the index. **Cancel** stops the running command. If Git has already created the
+commit, the app shows its SHA and you can skip retrying. Undo and Redo operate on
+saved commits. They do not automatically reverse changes made by hook scripts.
+
+## Development checks
+
+After installing `.[dev]`, run the checks from the project root.
+
+**Windows (PowerShell)**
 
 ```powershell
 $env:QT_QPA_PLATFORM = "offscreen"
@@ -522,25 +565,25 @@ $env:QT_QPA_PLATFORM = "offscreen"
 Remove-Item Env:QT_QPA_PLATFORM
 ```
 
-В Linux/macOS:
+**Linux and macOS**
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest
 .venv/bin/python -m ruff check src/ tests/
 ```
 
-`offscreen` нужен для тестов без графического экрана. Перед обычным запуском
-приложения уберите эту переменную. По умолчанию тесты используют временные
-репозитории. Общие сценарии выполняются локально и через `LocalTransport`.
-Чтобы проверить варианты отдельно, запустите `python -m pytest --repo-backend=local`
-и `python -m pytest --repo-backend=remote`. Оба прогона сохраняют остальные тесты.
+Use `offscreen` for tests without a display. Unset the variable before starting
+the app normally. Tests use temporary repositories by default. Shared scenarios run
+both locally and through `LocalTransport`. To run each backend separately, use
+`python -m pytest --repo-backend=local` and `python -m pytest --repo-backend=remote`.
+Both commands still run the other tests.
 
-Для проверки чтения по настоящему SSH укажите существующий репозиторий
-в `GIT_PY_SSH_TEST_TARGET`. Поддерживаются псевдонимы из `~/.ssh/config`
-(`devbox:~/orchard` или `devbox:/srv/orchard`) и ручной адрес вида
-`ssh://alex@dev.example.org:2222/srv/orchard`. Пробелы в URL кодируются
-как `%20`. Нужен вход без запроса пароля и заранее проверенный ключ сервера.
-Тест читает HEAD, статус и историю. Запуск для PowerShell выглядит так.
+To test read access over a live SSH connection, set `GIT_PY_SSH_TEST_TARGET` to
+an existing repository. You can use a `~/.ssh/config` alias (`devbox:~/orchard`
+or `devbox:/srv/orchard`) or a URL such as `ssh://alex@dev.example.org:2222/srv/orchard`.
+Encode spaces in URLs as `%20`. You need a verified host key and a login that
+requires no password prompt. The test reads HEAD, status, and history. In PowerShell,
+run the following commands.
 
 ```powershell
 $env:GIT_PY_SSH_TEST_TARGET = "devbox:~/orchard"
@@ -548,47 +591,47 @@ python -m pytest -m ssh_live -rs tests/core/test_remote_live.py
 Remove-Item Env:GIT_PY_SSH_TEST_TARGET
 ```
 
-Если переменная задана, этот тест входит и в обычный запуск. Без адреса
-он пропускается. Для явного исключения укажите `-m "not ssh_live"`.
-Выборочные проверки и тестовые фикстуры описаны в [PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md).
+If the variable is set, the regular test run includes this test. Otherwise, pytest
+skips it. To exclude it explicitly, use `-m "not ssh_live"`. See the
+[project guide](docs/PROJECT_GUIDE.md) for targeted checks and test fixtures.
 
-## Структура проекта
+## Project structure
+
+The app uses Python, PySide6, pygit2, and the Git CLI. The user interface follows
+MVVM, and Git operations use the Command pattern.
 
 ```text
 src/
-├── main.py         # точка входа
-├── core/           # Git, модели, diff и раскладка графа; без Qt
-├── viewmodels/     # состояние приложения, сигналы, команды и Undo/Redo
-├── ui/             # главное окно, виджеты и диалоги
-└── utils/          # конфигурация, тема, фоновые задачи и диагностика
+├── main.py         # Application entry point
+├── core/           # Git, models, diffs, and graph layout, independent of Qt
+├── viewmodels/     # State, signals, commands, and Undo/Redo
+├── ui/             # Main window, widgets, and dialogs
+└── utils/          # Configuration, themes, background tasks, and diagnostics
 tests/              # core/, viewmodels/, ui/, utils/
-tools/              # скрипты диагностики графа
-docs/               # справочник, проектные документы и история доработок
+tools/              # Graph diagnostics
+docs/               # Project guide, design documents, and change history
 .github/workflows/  # CI
 ```
 
-## Документация и работа ИИ-агентов
+## Documentation for developers and AI agents
 
-Начните с [AGENTS.md](AGENTS.md) и [справочника по проекту](docs/PROJECT_GUIDE.md):
-в нём есть карта файлов, связи слоёв, правила фоновых операций, команды проверок
-и сведения, которые важно учитывать в новой сессии разработки.
+Most of the project documentation is in Russian.
+Start with [AGENTS.md](AGENTS.md) and the [project guide](docs/PROJECT_GUIDE.md).
+The guide maps the source files, explains how layers interact, and covers background
+operations, test commands, and what to check when starting a development session.
 
-- [Архитектура](docs/ARCHITECTURE.md) — слои и паттерны.
-- [Правила разработки](docs/DEVELOPMENT_RULES.md) — обязательные ограничения.
-- [План реализации](docs/IMPLEMENTATION_PLAN.md) — чек-лист этапов и журнал изменений.
-- [План тестирования](docs/TEST_PLAN.md) — сценарии и регрессии.
-- [Особенности реализации](docs/FEATURES.md) — граф, цвета, метки веток и drag-and-drop.
-- [Ревью от 2026-09-05](docs/REVIEW_2026-09-05.md) и
-  [его проверка](docs/REVIEW_2026-09-05_VERIFICATION.md) — датированные отчёты;
-  последующие исправления описаны в плане реализации.
+The [documentation index](docs/README.md) links each feature to its specification and tests.
 
-## Состояние разработки
+- [Architecture](docs/architecture/ARCHITECTURE.md) and [development rules](docs/architecture/DEVELOPMENT_RULES.md)
+- [Graph behavior](docs/specs/graph.md), [worktrees](docs/specs/worktrees.md) and [Undo/Redo](docs/specs/undo-redo.md)
+- [Implementation plan](docs/planning/IMPLEMENTATION_PLAN.md) and [test plan](docs/testing/TEST_PLAN.md)
+- [Historical plans, reviews and reports](docs/archive/README.md)
 
-Версия в `pyproject.toml` — **0.13.0**. Основные пользовательские сценарии реализованы.
-Этапы 0–10 основного плана завершены. В [дорожной карте](docs/FEATURE_ROADMAP.md)
-выполнены F01–F15. Сохранение в stash и выбор Pull описаны в
-[плане по итогам аудита GitKraken](docs/GITKRAKEN_IMPLEMENTATION_PLAN.md).
-Результаты проверки [удалённых сессий R0–R9](docs/REMOTE_REPOSITORIES_PLAN.md)
-включают сравнение поведения Git и замер открытия графа.
+## Development status
 
-Лицензия — [Apache License 2.0](LICENSE).
+`pyproject.toml` lists version **0.13.0**. Stages 0–10, features F01–F15 and
+SSH stages R0–R9 are complete. See the [roadmap](docs/planning/ROADMAP.md)
+for priorities and the [SSH scenarios](docs/testing/scenarios/remote-repositories.md)
+for checks of Git behavior and graph startup time.
+
+Licensed under the [Apache License 2.0](LICENSE).

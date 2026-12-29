@@ -105,11 +105,15 @@ def _draw_push(p: QPainter) -> None:
     _head_up(p, QPointF(8.0, 2.5))
 
 
-def _draw_stash_push(p: QPainter) -> None:
+def _archive(p: QPainter) -> None:
     p.drawRoundedRect(QRectF(1.5, 2.5, 13, 3), 0.8, 0.8)
     p.drawRoundedRect(QRectF(2.5, 5.5, 11, 8), 0.9, 0.9)
-    p.drawLine(QPointF(8, 7.6), QPointF(8, 11.4))
     p.drawLine(QPointF(6.1, 9.5), QPointF(9.9, 9.5))
+
+
+def _draw_stash_push(p: QPainter) -> None:
+    _archive(p)
+    p.drawLine(QPointF(8, 7.6), QPointF(8, 11.4))
 
 
 def _draw_stash_pop(p: QPainter) -> None:
@@ -307,6 +311,93 @@ def _draw_collapsed(p: QPainter) -> None:
     p.drawPolyline([QPointF(6, 3), QPointF(11, 8), QPointF(6, 13)])
 
 
+def _draw_fold_groups(p: QPainter) -> None:
+    _head_down(p, QPointF(8, 6), 4)
+    _head_up(p, QPointF(8, 10), 4)
+
+
+def _draw_unfold_groups(p: QPainter) -> None:
+    _head_up(p, QPointF(8, 2), 4)
+    _head_down(p, QPointF(8, 14), 4)
+
+
+def _draw_star(p: QPainter) -> None:
+    p.drawPolygon([
+        QPointF(8, 1.4), QPointF(10.1, 5.7), QPointF(14.8, 6.4),
+        QPointF(11.4, 9.7), QPointF(12.2, 14.3), QPointF(8, 12.1),
+        QPointF(3.8, 14.3), QPointF(4.6, 9.7), QPointF(1.2, 6.4), QPointF(5.9, 5.7),
+    ])
+
+
+def _draw_star_filled(p: QPainter) -> None:
+    p.setBrush(p.pen().brush())
+    _draw_star(p)
+
+
+def _draw_folder(p: QPainter) -> None:
+    path = QPainterPath(QPointF(1.5, 3.5))
+    path.quadTo(1.5, 2.5, 2.5, 2.5)
+    path.lineTo(6, 2.5)
+    path.lineTo(8, 5)
+    path.lineTo(13.5, 5)
+    path.quadTo(14.5, 5, 14.5, 6)
+    path.lineTo(14.5, 12.5)
+    path.quadTo(14.5, 13.5, 13.5, 13.5)
+    path.lineTo(2.5, 13.5)
+    path.quadTo(1.5, 13.5, 1.5, 12.5)
+    path.closeSubpath()
+    p.drawPath(path)
+
+
+def _draw_cloud(p: QPainter) -> None:
+    # Centre the outline used by Fetch and close the gap left for its arrow.
+    p.save()
+    p.translate(0, 1.5)
+    _cloud(p)
+    p.drawLine(QPointF(4, 11), QPointF(12.1, 11))
+    p.restore()
+
+
+def _draw_cloud_off(p: QPainter) -> None:
+    _draw_cloud(p)
+    start, end = QPointF(1.7, 1.7), QPointF(14.3, 14.3)
+    # Clear a narrow gutter so the slash stays legible on any row background.
+    p.save()
+    p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+    p.setPen(QPen(p.pen().color(), 3.8))
+    p.drawLine(start, end)
+    p.restore()
+    p.drawLine(start, end)
+
+
+def _draw_tag(p: QPainter) -> None:
+    p.drawPolygon([
+        QPointF(1.5, 2), QPointF(8, 2), QPointF(14.5, 8.5),
+        QPointF(8.5, 14.5), QPointF(1.5, 7.5),
+    ])
+    p.drawEllipse(QPointF(5.2, 5.6), 0.9, 0.9)
+
+
+def _draw_layers(p: QPainter) -> None:
+    p.drawPolygon([QPointF(8, 1.5), QPointF(14.5, 5), QPointF(8, 8.5), QPointF(1.5, 5)])
+    for y in (8, 11):
+        p.drawPolyline([QPointF(1.5, y), QPointF(8, y + 3.5), QPointF(14.5, y)])
+
+
+def _draw_check(p: QPainter) -> None:
+    p.drawPolyline([QPointF(2.5, 8), QPointF(6.5, 12), QPointF(13.5, 4)])
+
+
+def _draw_arrow_up(p: QPainter) -> None:
+    p.drawLine(QPointF(8, 13.5), QPointF(8, 2.5))
+    _head_up(p, QPointF(8, 2.5), 4.5)
+
+
+def _draw_arrow_down(p: QPainter) -> None:
+    p.drawLine(QPointF(8, 2.5), QPointF(8, 13.5))
+    _head_down(p, QPointF(8, 13.5), 4.5)
+
+
 def spinner_icon(angle: int) -> QIcon:
     """An animated progress arc on the same high-DPI grid as toolbar icons."""
     pm = _render(lambda p: p.drawArc(QRectF(3, 3, 10, 10), angle * 16, 270 * 16),
@@ -341,6 +432,19 @@ _DRAWERS: dict[str, DrawFn] = {
     "hooks": _draw_hooks,
     "expand": _draw_expand,
     "collapsed": _draw_collapsed,
+    "fold_groups": _draw_fold_groups,
+    "unfold_groups": _draw_unfold_groups,
+    "star": _draw_star,
+    "star_filled": _draw_star_filled,
+    "folder": _draw_folder,
+    "cloud": _draw_cloud,
+    "cloud_off": _draw_cloud_off,
+    "tag": _draw_tag,
+    "layers": _draw_layers,
+    "check": _draw_check,
+    "archive": _archive,
+    "arrow_up": _draw_arrow_up,
+    "arrow_down": _draw_arrow_down,
     "sparkles": _draw_sparkles,
     "undo": _draw_undo,
     "redo": _draw_redo,

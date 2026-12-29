@@ -6,7 +6,7 @@ returns either the resulting object (e.g. an OID, a Commit) or a
 serialisable dataclass. Every operation translates ``pygit2.GitError``
 into the appropriate domain exception from :mod:`src.core.exceptions`.
 
-Per ``docs/DEVELOPMENT_RULES.md`` (section 2), every mutating operation
+Per ``docs/architecture/DEVELOPMENT_RULES.md`` (section 2), every mutating operation
 will eventually be wrapped in a ``GitCommand`` subclass by the ViewModel
 layer and routed through ``CommandProcessor`` so the toolbar Undo/Redo
 buttons keep working. The functions here are the *implementation*

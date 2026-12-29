@@ -1,3 +1,3 @@
-"""git-py: a GitKraken-like Git client in Python (PySide6 + pygit2)."""
+"""git-py is a desktop Git client for local and SSH repositories."""
 
 __version__ = "0.13.0"

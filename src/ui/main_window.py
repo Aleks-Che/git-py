@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtGui import QAction, QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -21,6 +21,7 @@ from src.core.remote.target import SshTarget
 from src.core.repository import RepositoryManager
 from src.ui.dialogs.open_or_clone_dialog import OpenOrCloneDialog
 from src.ui.dialogs.open_remote_dialog import OpenRemoteDialog
+from src.ui.icons import toolbar_icon
 from src.ui.widgets.repo_bar_widget import RepoBarWidget, globe_icon
 from src.ui.widgets.repository_page import RepositoryPageWidget
 from src.ui.widgets.terminal_widget import TerminalWidget
@@ -220,7 +221,11 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self._repo_bar)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
 
-        self._repo_bar.add_requested.connect(self._on_add_repository)
+        self._action_add_repo = QAction("&Add Repository…", self)
+        self._action_add_repo.triggered.connect(self._on_add_repository)
+        self._repo_bar.add_requested.connect(self._action_add_repo.trigger)
+        self._refresh_add_repo_icon()
+        watch_theme(self._refresh_add_repo_icon)
         self._repo_bar.show_folder_requested.connect(self._show_folder)
         self._repo_bar.copy_path_requested.connect(self._copy_path)
         self._repo_bar.reconnect_requested.connect(self._reconnect)
@@ -251,8 +256,11 @@ class MainWindow(QMainWindow):
     def _show_folder(self, path: str) -> None:
         self.active_page._on_show_repo_folder(path)
 
+    def _refresh_add_repo_icon(self) -> None:
+        self._action_add_repo.setIcon(toolbar_icon("plus", color=current_theme().link))
+
     def _on_add_repository(self) -> None:
-        """Show ``OpenOrCloneDialog`` when the ``+`` tab is clicked."""
+        """Show the same repository chooser from File and the tab strip."""
         dialog = OpenOrCloneDialog(self)
         choice = dialog.choice()
         dialog.deleteLater()

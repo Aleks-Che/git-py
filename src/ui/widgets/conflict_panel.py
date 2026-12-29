@@ -7,7 +7,7 @@ level actions: **Continue** (finish the merge / rebase once every
 conflict is resolved — including files resolved with an external
 editor) and **Abort** (roll the operation back).
 
-The panel is passive per ``docs/DEVELOPMENT_RULES.md``: it renders
+The panel is passive per ``docs/architecture/DEVELOPMENT_RULES.md``: it renders
 :attr:`MainViewModel.conflict_state_changed` snapshots and emits
 intent signals; ``MainWindow`` routes those to the ViewModel.
 """

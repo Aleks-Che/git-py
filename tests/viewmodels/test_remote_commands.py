@@ -6,7 +6,7 @@ operations are exercised against a local bare ``origin`` repo (no
 real network), so the test suite is fully hermetic.
 
 The contracts being tested (R1.6 / R1.7 — see
-``docs/updates/update1/VERIFICATION.md`` §5.3):
+``docs/archive/updates/update1/VERIFICATION.md`` §5.3):
 
 * :class:`PushCommand` / :class:`FetchCommand` carry ``is_noop = True``
   and are therefore NOT pushed onto the undo stack by

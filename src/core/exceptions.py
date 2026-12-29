@@ -1,6 +1,6 @@
 """Domain exceptions raised by the core layer.
 
-Per ``docs/DEVELOPMENT_RULES.md`` (section 4), every ``pygit2.GitError``
+Per ``docs/architecture/DEVELOPMENT_RULES.md`` (section 4), every ``pygit2.GitError``
 raised inside ``core/`` MUST be wrapped in one of these domain types
 before bubbling up to a ViewModel. ViewModels then surface the message
 via the ``error_occurred`` signal — raw Python exceptions never reach

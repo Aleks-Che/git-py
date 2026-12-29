@@ -1,6 +1,6 @@
 """Callable for long-running Git operations on a Qt thread pool.
 
-Per ``docs/DEVELOPMENT_RULES.md`` (section 3), network or long-running
+Per ``docs/architecture/DEVELOPMENT_RULES.md`` (section 3), network or long-running
 ops (push, pull, fetch, clone, rebase, large merges) MUST run off the
 UI thread. Callers wire up the worker's signals to update the UI on
 completion; the work callable itself must not touch widgets.

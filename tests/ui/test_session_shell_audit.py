@@ -69,6 +69,85 @@ def test_remote_log_and_history_do_not_expose_local_terminal(mixed_window):
     assert remote._action_history.isVisible()
 
 
+def test_bottom_panel_visibility_is_per_repository_and_preserves_tabs(mixed_window):
+    win, local, remote = mixed_window
+    tabs = win.repo_tabs_view_model()
+    headings = win.menuBar().actions()
+    view = next(a.menu() for a in headings if a.text().replace("&", "") == "View")
+    toggle = remote._action_view_bottom_panel
+    assert toggle in view.actions() and toggle.text() == "Bottom Panel"
+    remote._bottom_tabs.setCurrentWidget(remote._action_history)
+    toggle.trigger()
+    assert not toggle.isChecked() and not remote._bottom_tabs.isVisible()
+    assert remote._action_view_history.isChecked() and not remote._action_view_terminal.isChecked()
+
+    tabs.set_active_tab(0)
+    assert local._action_view_bottom_panel.isChecked() and win._terminal.isVisible()
+    local._action_view_history.trigger()
+    local._action_view_bottom_panel.trigger()
+    assert not local._bottom_tabs.isVisible() and local._action_view_terminal.isChecked()
+    tabs.set_active_tab(1)
+    assert not remote._bottom_tabs.isVisible()
+    toggle.trigger()
+    assert toggle.isChecked() and remote._action_history.isVisible()
+    assert remote._bottom_tabs.indexOf(remote._terminal_slot) == -1
+    assert not win._terminal.isVisible() and not remote._action_view_terminal.isChecked()
+
+    tabs.set_active_tab(0)
+    assert not local._bottom_tabs.isVisible()
+    local._action_view_bottom_panel.trigger()
+    assert win._terminal.isVisible() and not local._action_view_history.isChecked()
+
+
+def test_ssh_bottom_panel_restores_last_tab_and_keeps_log_messages(mixed_window, qtbot):
+    win, _, remote = mixed_window
+    panel = remote._bottom_tabs
+    log = remote._action_view_log
+    history = remote._action_view_history
+    toggle = remote._action_view_bottom_panel
+    headings = win.menuBar().actions()
+    view = next(a.menu() for a in headings if a.text().replace("&", "") == "View")
+    assert log in view.actions() and log.text() == "Log" and log.isChecked()
+    remote.session.vm.log_message.emit("before hiding")
+    log.trigger()
+    assert not panel.isTabVisible(panel.indexOf(remote._log_widget))
+    assert remote._action_history.isVisible()
+    history.trigger()
+    assert not panel.isVisible() and not toggle.isChecked()
+    assert remote._show_bottom_button.isVisible()
+
+    qtbot.mouseClick(remote._show_bottom_button, Qt.MouseButton.LeftButton)
+    assert toggle.isChecked() and remote._action_history.isVisible()
+    assert history.isChecked() and not log.isChecked()
+    assert panel.indexOf(remote._terminal_slot) == -1
+    log.trigger()
+    panel.setCurrentWidget(remote._log_widget)
+    assert remote._hide_bottom_button.isVisible()
+    qtbot.mouseClick(remote._hide_bottom_button, Qt.MouseButton.LeftButton)
+    assert not panel.isVisible() and not toggle.isChecked()
+    assert log.isChecked() and history.isChecked()
+    remote.session.vm.log_message.emit("while hidden")
+    qtbot.mouseClick(remote._show_bottom_button, Qt.MouseButton.LeftButton)
+    assert remote._log_widget.isVisible() and toggle.isChecked()
+    messages = remote._log_widget.toPlainText()
+    assert "before hiding" in messages and "while hidden" in messages
+    assert panel.indexOf(remote._terminal_slot) == -1 and not win._terminal.isVisible()
+
+
+def test_repository_menu_follows_the_active_tab(mixed_window):
+    win, local, remote = mixed_window
+    for index in (1, 0, 1):
+        win.repo_tabs_view_model().set_active_tab(index)
+        visible = [a.text().replace("&", "") for a in win.menuBar().actions() if a.isVisible()]
+        if index:
+            assert visible == ["File", "View", "Help"]
+            assert remote._remote_panel._manage.isVisible()
+            assert remote._remote_panel._manage.defaultAction() is remote._action_manage_remotes
+        else:
+            assert visible == ["File", "Repository", "View", "Help"]
+            assert local._action_manage_remotes in local._repository_menu.actions()
+
+
 def test_remote_history_shows_only_its_own_operations(mixed_window, qtbot, interactive_history):
     win, local, remote = mixed_window
     root, git = interactive_history

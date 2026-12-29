@@ -1,24 +1,25 @@
 # AGENTS.md
 
 ## Project status and navigation
-- The implementation includes Core, ViewModels, the GUI, Git workflows, and regression tests. The stage checklist in `docs/IMPLEMENTATION_PLAN.md` marks stages 0–10 complete. F14 completed stage 9 (configuration and theming). Older summary counts and test totals are historical.
-- Start with [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md) for the current file map, data flow, async/undo contracts, configuration, targeted checks, and known differences between older design notes and current code.
-- Progress is tracked in `docs/IMPLEMENTATION_PLAN.md`. Update the stage checklist there when starting/finishing a stage.
+- Start with [docs/PROJECT_GUIDE.md](docs/PROJECT_GUIDE.md) for the file map, data flow, async/undo contracts and targeted checks.
+- Use the [documentation index](docs/README.md) to find the current specification and its tests. The material in `docs/archive/` is historical, including old agent instructions, status files and test totals.
+- Update the stage checklist in [the implementation plan](docs/planning/IMPLEMENTATION_PLAN.md) when starting or finishing a stage. Keep the affected specification and test scenario in sync. For new specifications, use the [template](docs/specs/TEMPLATE.md) and keep existing requirement IDs stable.
 
 ## Authoritative design docs (all in Russian)
-Read these before making structural decisions — they are the source of truth:
-- `docs/ARCHITECTURE.md` — layers, modules, MVVM + Command pattern.
-- `docs/DEVELOPMENT_RULES.md` — hard constraints (see below).
-- `docs/IMPLEMENTATION_PLAN.md` — staged roadmap and current status.
-- `docs/TEST_PLAN.md` — test layout and scenarios.
+Read these before making structural decisions.
+
+- [Architecture](docs/architecture/ARCHITECTURE.md) covers layers, modules, MVVM and the Command pattern.
+- [Development rules](docs/architecture/DEVELOPMENT_RULES.md) define the hard constraints below.
+- [Implementation plan](docs/planning/IMPLEMENTATION_PLAN.md) tracks stages and current status.
+- [Test plan](docs/testing/TEST_PLAN.md) covers test layout and scenarios.
 
 ## Stack
-- Python 3.10+, PySide6 (Qt GUI), `pygit2` for Git, `GitPython` only as fallback.
+- Python 3.10+, PySide6 (Qt GUI), `pygit2` and the system Git CLI. GitPython is not a dependency.
 - Tests: `pytest`, `pytest-qt`, `pytest-asyncio`.
 - Architecture: MVVM + Command pattern (undo/redo via `CommandProcessor`).
 
-## Hard rules (from `docs/DEVELOPMENT_RULES.md`)
-- `core/` MUST NOT import PySide6. Core is pure Python + pygit2 only.
+## Hard rules (from `docs/architecture/DEVELOPMENT_RULES.md`)
+- `core/` MUST NOT import PySide6. Keep Core independent of Qt. Isolate pygit2 and Git CLI calls there.
 - ViewModels use Qt signals/slots but must not know about specific widgets.
 - Widgets are passive: read ViewModel state, call methods, never store Git operation state.
 - Every mutating Git operation (commit, merge, rebase, branch create, checkout, stash, push, pull, fetch) MUST be a subclass of `GitCommand` and routed through `CommandProcessor`. Toolbar Undo/Redo binds to `CommandProcessor`, not to operations directly.
@@ -31,7 +32,7 @@ Read these before making structural decisions — they are the source of truth:
 
 ## Test layout
 - `tests/core/` — unit tests. Use `tempfile.TemporaryDirectory` + `pygit2.init_repository` for fixture repos; mock or use a local bare repo for clone/push/pull tests.
-- `tests/viewmodels/` — ViewModel tests, no GUI; verify signals (`repository_changed`, `merge_conflict_in_progress`, `staged_files`, …) and `CommandProcessor` undo/redo bounds.
+- `tests/viewmodels/` — ViewModel tests, no GUI; verify signals (`repository_changed`, `conflict_state_changed`, `staged_files_changed`, …) and `CommandProcessor` undo/redo bounds.
 - `tests/ui/` — integration tests with `pytest-qt`; cover open repo, commit, branch switch, merge, conflict resolution, undo, drag-and-drop.
 - Performance: synthetic 5000-commit repo, graph layout < 1s.
 

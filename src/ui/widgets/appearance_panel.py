@@ -40,6 +40,7 @@ _FIELDS = {
     "image_diff_mode": ("Image comparison", [
         ("Two up", "two_up"), ("Swipe", "swipe"), ("Onion skin", "onion_skin"),
     ]),
+    "branch_view_mode": ("Local branches", [("By folder", "folders"), ("Flat list", "flat")]),
     "repo_tab_layout": ("Repository tabs", [("One line", "inline"), ("Two lines", "stacked")]),
 }
 
@@ -160,6 +161,9 @@ class AppearancePanel(QWidget):
             grid.addWidget(label, 2 * row, col)
             grid.addWidget(field, 2 * row + 1, col)
             grid.setColumnStretch(col, 1)
+        self._fields["branch_view_mode"].setToolTip(
+            "Group branches by folder or show full names such as feature/checkout in a flat list.",
+        )
         self._tab_frame = QFrame()
         self._tab_frame.setObjectName("repositoryTabPreview")
         preview_layout = QHBoxLayout(self._tab_frame)
@@ -168,7 +172,7 @@ class AppearancePanel(QWidget):
             RepoTab("orchard"), "feature/checkout", self._tab_frame,
         )
         preview_layout.addWidget(self._tab_label)
-        grid.addWidget(self._tab_frame, 4, 1, 2, 2, Qt.AlignmentFlag.AlignLeft)
+        grid.addWidget(self._tab_frame, 4, 2, 2, 1, Qt.AlignmentFlag.AlignLeft)
         layout.addLayout(grid)
         self._sample = _PreviewWidget()
         layout.addWidget(self._sample)

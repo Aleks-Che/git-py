@@ -29,6 +29,7 @@ def test_export_whitelists_interface_fields_only(tmp_path):
         "author_name": "private", "author_email": "private@example.org",
         "recent_repos": ["private"], "active_repo": "private",
         "history_search_presets": {"private": {"text": "private"}},
+        "favorite_branches": {"private": ["feature/private"]},
         "graph_configs": {"private": [260, 100, 50]},
         "splitter_sizes": {"private": [1, 2]}, "window_size": [1234, 567],
         "future": {"password": "private"},
@@ -42,10 +43,11 @@ def test_export_whitelists_interface_fields_only(tmp_path):
     assert set(versioned) == {"version", "settings"} and versioned["version"] == 1
     fields = versioned["settings"]
     assert set(fields) == set(SETTINGS_KEYS) == {
-        "theme", "repo_tab_layout", "branch_colors", "graph_font_size", "diff_font_size",
-        "diff_split", "diff_view_mode", "image_diff_mode", "hotkeys",
+        "theme", "repo_tab_layout", "branch_view_mode", "branch_colors", "graph_font_size",
+        "diff_font_size", "diff_split", "diff_view_mode", "image_diff_mode", "hotkeys",
     }
     assert fields["theme"] == "light"
+    assert fields["branch_view_mode"] == "folders"
     assert set(fields["hotkeys"]) == set(HOTKEY_ACTIONS)
     assert fields["hotkeys"]["undo"] == "Alt+Z"
     assert fields["hotkeys"]["redo"] == "Ctrl+Y"
@@ -59,7 +61,7 @@ def test_import_preview_never_writes_or_aliases_the_active_configuration(tmp_pat
         "theme": "light", "branch_colors": list(BRANCH_PALETTE), "repo_tab_layout": "stacked",
         "graph_font_size": 24, "diff_font_size": 8, "hotkeys": {"fetch": "Meta+L"},
         "diff_view_mode": "full_document", "diff_split": True, "image_diff_mode": "swipe",
-        "author_name": "Not transferable",
+        "branch_view_mode": "flat", "author_name": "Not transferable",
     })
     export_settings(incoming, imported)
     current = {
@@ -128,6 +130,8 @@ def test_invalid_document_is_rejected_without_adjusting_local_settings(tmp_path,
     {"author_name": "Other"}, {"ai": {}}, {"active_repo": "/other"}, {"window_size": [10, 20]},
     {"theme": "automatic"}, {"theme": []}, {"theme": None}, {"theme": "dark\x00"},
     {"repo_tab_layout": "unsupported"}, {"repo_tab_layout": True},
+    {"branch_view_mode": "unsupported"}, {"branch_view_mode": True},
+    {"favorite_branches": {}},
     {"branch_colors": ["#001122"]}, {"branch_colors": {}},
     {"branch_colors": [*BRANCH_PALETTE[:-1], "#11223344"]},
     {"branch_colors": [*BRANCH_PALETTE[:-1], "red;"]},

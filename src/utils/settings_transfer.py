@@ -11,8 +11,8 @@ from src.utils.config import _DEFAULT_CONFIG, _known_hotkeys, normalize_config, 
 
 SETTINGS_VERSION = 1
 SETTINGS_KEYS = (
-    "theme", "repo_tab_layout", "branch_colors", "graph_font_size", "diff_font_size", "hotkeys",
-    "diff_view_mode", "diff_split", "image_diff_mode",
+    "theme", "repo_tab_layout", "branch_view_mode", "branch_colors", "graph_font_size",
+    "diff_font_size", "hotkeys", "diff_view_mode", "diff_split", "image_diff_mode",
 )
 HOTKEY_ACTIONS = tuple(_DEFAULT_CONFIG["hotkeys"])
 _MAX_BYTES = 64 * 1024

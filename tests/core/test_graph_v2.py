@@ -2010,7 +2010,7 @@ def test_build_graph_pipe_color_zero_does_not_fall_back_to_oid_color(tmp_git_rep
 
     The original test relied on the local ``git-py`` checkout carrying
     a ``visual-feat`` branch — pre-existing/environmental (see
-    ``docs/updates/update1/STATUS-r3.1.md``).  This version is
+    ``docs/archive/updates/update1/STATUS-r3.1.md``).  This version is
     self-contained: it builds a synthetic repo whose layout reproduces
     the original bug-trigger topology (a side branch whose
     ``_pick_branch_color(name)`` happens to be 0 — the GREEN index —

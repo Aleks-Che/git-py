@@ -195,6 +195,23 @@ def test_main_window_persists_size_on_close(
     assert saved == (target_w, target_h)
 
 
+def test_bottom_panel_visibility_survives_restart(qtbot, tmp_path: Path) -> None:
+    config = tmp_path / "settings.json"
+    save_config(config, {"bottom_panel_visible": "invalid"})
+    for visible in (True, False):
+        window = MainWindow(config)
+        qtbot.addWidget(window)
+        window.show()
+        qtbot.waitExposed(window)
+        action = window.active_page._action_view_bottom_panel
+        assert action.isChecked() is visible
+        assert window.active_page._bottom_tabs.isVisible() is visible
+        assert window.active_page._show_bottom_button.isVisible() is not visible
+        action.trigger()
+        assert window.close()
+        assert load_config(config)["bottom_panel_visible"] is not visible
+
+
 def test_main_window_persists_splitter_sizes_on_close(qtbot, tmp_path: Path) -> None:
     """After close, the config file holds the persisted splitter's sizes.
 

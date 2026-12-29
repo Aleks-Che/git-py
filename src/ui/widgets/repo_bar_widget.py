@@ -43,6 +43,7 @@ from PySide6.QtGui import (
     QFontMetrics,
     QIcon,
     QKeyEvent,
+    QKeySequence,
     QMouseEvent,
     QPainter,
     QPainterPath,
@@ -537,6 +538,10 @@ class RepoBarWidget(QWidget):
         self._add_btn.setFixedSize(28, 28)
         self._add_btn.setFlat(True)
         self._add_btn.setAccessibleName("Add repository")
+        shortcut = QKeySequence(QKeySequence.StandardKey.Open).toString(
+            QKeySequence.SequenceFormat.NativeText,
+        )
+        self._add_tip = f"Open local ({shortcut}), open remote or clone a repository"
         self._add_btn.clicked.connect(self._on_add_clicked)
         layout.addWidget(self._add_btn)
         layout.addStretch()
@@ -735,7 +740,7 @@ class RepoBarWidget(QWidget):
             self._add_btn.setIcon(spinner_icon(self._angle) if pending else QIcon())
         if not animate:
             self._add_btn.setText("" if pending else "+")
-            self._add_btn.setToolTip("Cloning repository…" if pending else "Add repository")
+            self._add_btn.setToolTip("Cloning repository…" if pending else self._add_tip)
             self._more_btn.setIcon(_chevron_icon())
 
     def _update_tab_description(

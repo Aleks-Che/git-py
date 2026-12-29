@@ -10,12 +10,13 @@ from html import escape
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtCore import QEvent, QObject, QSignalBlocker, Qt, QTimer
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
     QFileDialog,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
     QMainWindow,
@@ -33,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src import __version__
 from src.core.diff_parser import DiffLineType, ParsedDiffLine
 from src.core.exceptions import GitError, RepositoryNotFoundError
 from src.core.history_query import HistoryQuery
@@ -50,7 +52,9 @@ from src.ui.dialogs.revision_compare_dialog import RevisionCompareDialog
 from src.ui.dialogs.settings_dialog import SettingsDialog
 from src.ui.dialogs.worktree_dialog import WorktreeDialog
 from src.ui.diff_preferences import bind_diff_preferences
+from src.ui.icons import toolbar_icon
 from src.ui.widgets.action_history_widget import ActionHistoryWidget
+from src.ui.widgets.commit_controls import panel_button
 from src.ui.widgets.commit_hooks_panel import CommitHooksPanel
 from src.ui.widgets.commit_panel import confirm_discard
 from src.ui.widgets.conflict_editor_widget import ConflictEditorWidget
@@ -80,7 +84,7 @@ from src.utils.config import (
 )
 from src.utils.image_preview import ImageDiff, is_image_path
 from src.utils.settings_transfer import SETTINGS_KEYS
-from src.utils.theme import apply_theme, current_theme, theme_from_config, watch_theme
+from src.utils.theme import Theme, apply_theme, current_theme, theme_from_config, watch_theme
 from src.viewmodels.repo_tabs_viewmodel import RepoTab
 from src.viewmodels.revision_compare_viewmodel import RevisionCompareViewModel
 
@@ -125,6 +129,7 @@ class RepositoryPageWidget(QMainWindow):
         self._hidden_dialogs: list[QDialog] = []
         self._terminal_draft = ""
         self.menu = QMenuBar(host)
+        self._build_actions()
         self._build_menu()
         self._search_bar = SearchBar(self)
         self._search_filters: HistoryFilterDialog | None = None
@@ -239,6 +244,7 @@ class RepositoryPageWidget(QMainWindow):
             self._diff_view.set_view_mode(DiffViewMode.FULL_DOCUMENT)
 
     def save_layout(self, config: dict) -> None:
+        config["bottom_panel_visible"] = self._action_view_bottom_panel.isChecked()
         splitter_sizes = load_splitter_sizes(config)
         if self._top_splitter is not None:
             if self._left_panel.isVisible() and self._right_panel.isVisible():
@@ -292,62 +298,43 @@ class RepositoryPageWidget(QMainWindow):
         self._diff_view.set_loading(False)
         self._pending_pull = self._pending_publication = None
 
-    def _build_menu(self) -> None:
-        bar = self.menu
-
-        file_menu = bar.addMenu("&File")
+    def _build_actions(self) -> None:
+        """Share commands across the page, its toolbars, menus and command palette."""
         self._action_open = QAction("&Open Repository…", self)
         self._action_open.setShortcut(QKeySequence.StandardKey.Open)
         self._action_open.triggered.connect(self._open_repository_dialog)
-        file_menu.addAction(self._action_open)
-        self._action_open_remote = file_menu.addAction("Open Remote…")
+        self._action_open_remote = QAction("Open Remote…", self)
         self._action_open_remote.triggered.connect(self._host._open_remote_dialog)
 
         self._action_close = QAction("&Close Repository", self)
         self._action_close.setEnabled(False)
         self._action_close.triggered.connect(self._close_current_tab)
-        file_menu.addAction(self._action_close)
 
         self._action_clone = QAction("&Clone…", self)
         self._action_clone.triggered.connect(self._open_clone_dialog)
-        file_menu.addAction(self._action_clone)
 
         self._action_init = QAction("&Init New Repository…", self)
         self._action_init.triggered.connect(self._open_init_dialog)
-        file_menu.addAction(self._action_init)
 
         self._action_worktrees = QAction("&Worktrees…", self)
         self._action_worktrees.setEnabled(False)
         self._action_worktrees.triggered.connect(lambda: self._show_worktrees())
-        file_menu.addAction(self._action_worktrees)
         self._action_submodules = QAction("Submodules…", self)
         self._action_submodules.setEnabled(False)
         self._action_submodules.setToolTip("Inspect, compare, initialize or update submodules")
         self._action_submodules.triggered.connect(lambda: self._show_submodules())
-        file_menu.addAction(self._action_submodules)
 
         self._action_settings = QAction("&Settings…", self)
         self._action_settings.triggered.connect(self._open_settings_dialog)
-        file_menu.addAction(self._action_settings)
 
-        file_menu.addSeparator()
-        action_exit = QAction("E&xit", self)
-        action_exit.setShortcut(QKeySequence.StandardKey.Quit)
-        action_exit.triggered.connect(self._host.close)
-        file_menu.addAction(action_exit)
-
-        edit_menu = bar.addMenu("&Edit")
         self._action_undo = QAction("&Undo", self)
         self._action_undo.setEnabled(False)
         self._action_undo.triggered.connect(self._on_undo)
-        edit_menu.addAction(self._action_undo)
 
         self._action_redo = QAction("&Redo", self)
         self._action_redo.setEnabled(False)
         self._action_redo.triggered.connect(self._on_redo)
-        edit_menu.addAction(self._action_redo)
 
-        edit_menu.addSeparator()
         self._action_find_commits = QAction("Find &Commits", self)
         self._action_find_commits.triggered.connect(self._focus_commit_search)
         self._action_filter_history = QAction("Filter &History…", self)
@@ -375,20 +362,16 @@ class RepositoryPageWidget(QMainWindow):
         self._action_apply_series.triggered.connect(lambda: self._show_patches("am"))
         for action in self._history_actions():
             action.setEnabled(False)
-            edit_menu.addAction(action)
 
-        remote_menu = bar.addMenu("&Remote")
         self._action_fetch = QAction("&Fetch", self)
         self._action_fetch.setEnabled(False)
         self._action_fetch.triggered.connect(self._fetch_remote)
-        remote_menu.addAction(self._action_fetch)
 
         self._action_pull = QAction("&Pull", self)
         self._action_pull.setEnabled(False)
         self._action_pull.triggered.connect(
             lambda: self._main_vm.run_remote_action("pull", self._action_pull.data()),
         )
-        remote_menu.addAction(self._action_pull)
 
         self._action_push = QAction("&Push", self)
         self._action_push.setEnabled(False)
@@ -399,24 +382,54 @@ class RepositoryPageWidget(QMainWindow):
         self._main_vm.pull_preview_ready.connect(self._open_pull_dialog)
         self._main_vm.branch_published.connect(lambda text: self._status.showMessage(text, 9000))
         self._main_vm.ssh_sync_finished.connect(lambda text: self._status.showMessage(text, 7000))
-        remote_menu.addAction(self._action_push)
 
-        remote_menu.addSeparator()
         self._action_manage_remotes = QAction("&Manage Remotes…", self)
         self._action_manage_remotes.setEnabled(False)
         self._action_manage_remotes.triggered.connect(self._open_remote_manage_dialog)
-        remote_menu.addAction(self._action_manage_remotes)
 
-        stash_menu = bar.addMenu("&Stash")
         self._action_stash_push = QAction("&Stash Changes", self)
         self._action_stash_push.setEnabled(False)
         self._action_stash_push.triggered.connect(self._on_stash_push)
-        stash_menu.addAction(self._action_stash_push)
 
         self._action_stash_pop = QAction("Stash &Pop", self)
         self._action_stash_pop.setEnabled(False)
         self._action_stash_pop.triggered.connect(self._on_stash_pop)
-        stash_menu.addAction(self._action_stash_pop)
+
+        # The tab strip and search field no longer need matching menu items.
+        # Bind their shortcuts only while this repository page is visible.
+        self.addActions([self._action_open, self._action_find_commits])
+        self._main_vm.command_processor().stack_changed.connect(self._update_undo_redo_actions)
+
+    def _build_menu(self) -> None:
+        bar = self.menu
+        file_menu = bar.addMenu("&File")
+        file_menu.addAction(self._host._action_add_repo)
+        file_menu.addAction(self._action_init)
+        file_menu.addSeparator()
+        file_menu.addAction(self._action_settings)
+        file_menu.addSeparator()
+        action_exit = QAction("E&xit", self)
+        quit_key = QKeySequence(QKeySequence.StandardKey.Quit)
+        if quit_key == QKeySequence(Qt.Key.Key_Exit):
+            # Qt would print "Exit" twice when Quit maps to a dedicated key.
+            QShortcut(quit_key, self).activated.connect(action_exit.trigger)
+        else:
+            action_exit.setShortcut(quit_key)
+        action_exit.triggered.connect(self._host.close)
+        file_menu.addAction(action_exit)
+
+        self._repository_menu = bar.addMenu("&Repository")
+        self._repository_menu.addAction(self._action_compare_branches)
+        self._repository_menu.addSeparator()
+        self._repository_menu.addActions([
+            self._action_amend, self._action_interactive_rebase, self._action_bisect,
+        ])
+        self._repository_menu.addSeparator()
+        self._repository_menu.addActions([
+            self._action_export_patch, self._action_apply_patch, self._action_apply_series,
+        ])
+        self._repository_menu.addSeparator()
+        self._repository_menu.addAction(self._action_manage_remotes)
 
         view_menu = bar.addMenu("&View")
         self._action_palette = QAction("Command &Palette…", self)
@@ -425,10 +438,14 @@ class RepositoryPageWidget(QMainWindow):
         view_menu.addSeparator()
         self._action_view_left_panel = QAction("Left Panel", self, checkable=True, checked=True)
         view_menu.addAction(self._action_view_left_panel)
+        self._action_view_bottom_panel = QAction("Bottom Panel", self, checkable=True, checked=True)
+        view_menu.addAction(self._action_view_bottom_panel)
 
+        view_menu.addSeparator()
         self._action_view_terminal = QAction("Terminal", self, checkable=True, checked=True)
         view_menu.addAction(self._action_view_terminal)
-
+        self._action_view_log = QAction("Log", self, checkable=True, checked=True)
+        view_menu.addAction(self._action_view_log)
         self._action_view_history = QAction("History", self, checkable=True, checked=True)
         view_menu.addAction(self._action_view_history)
 
@@ -436,13 +453,6 @@ class RepositoryPageWidget(QMainWindow):
         action_about = QAction("&About git-py", self)
         action_about.triggered.connect(self._show_about)
         help_menu.addAction(action_about)
-
-        # Keep Undo / Redo enabled state in sync with the command
-        # processor. ``set_repository`` clears both stacks, so this
-        # also fires on repo open / close.
-        self._main_vm.command_processor().stack_changed.connect(
-            self._update_undo_redo_actions,
-        )
 
     def _history_actions(self) -> tuple[QAction, ...]:
         return (
@@ -525,8 +535,10 @@ class RepositoryPageWidget(QMainWindow):
             (self._action_stash_pop, reason or "Select a stash"),
             (self._action_settings, ""),
             (self._action_view_left_panel, ""),
-            (self._action_view_history, ""),
+            (self._action_view_bottom_panel, ""),
             (self._action_view_terminal, local),
+            (self._action_view_log, ""),
+            (self._action_view_history, ""),
         ])
         dialog = CommandPaletteDialog(commands, self)
         self._main_vm.repository_changed.connect(dialog.reject)
@@ -543,15 +555,45 @@ class RepositoryPageWidget(QMainWindow):
         else:
             self._left_panel.setVisible(visible)
 
-    def _on_view_terminal_toggled(self, visible: bool) -> None:
-        idx = self._bottom_tabs.indexOf(self._terminal_slot)
-        if idx >= 0:
-            self._bottom_tabs.setTabVisible(idx, visible)
+    def _on_view_bottom_panel_toggled(self, visible: bool) -> None:
+        if visible and not self._has_visible_bottom_tab():
+            self._last_hidden_tab.setChecked(True)
+        if visible and not self._bottom_tabs.isHidden():
+            # Dragging the divider to the edge leaves a visible but zero-height tab widget.
+            self._main_splitter.setSizes([
+                self._panels.height(), self._bottom_tabs.sizeHint().height(),
+            ])
+        self._bottom_tabs.setVisible(visible)
 
-    def _on_view_history_toggled(self, visible: bool) -> None:
-        idx = self._bottom_tabs.indexOf(self._action_history)
-        if idx >= 0:
-            self._bottom_tabs.setTabVisible(idx, visible)
+    def _on_main_splitter_moved(self) -> None:
+        # Keep the handle draggable when a user collapses the panel by hand.
+        visible = self._main_splitter.sizes()[1] > 0
+        with QSignalBlocker(self._action_view_bottom_panel):
+            self._action_view_bottom_panel.setChecked(visible)
+        self._show_bottom_button.setHidden(visible)
+
+    def _has_visible_bottom_tab(self) -> bool:
+        tabs = self._bottom_tabs
+        return any(tabs.isTabVisible(i) for i in range(tabs.count()))
+
+    def _on_bottom_tab_toggled(self, visible: bool) -> None:
+        action = self.sender()
+        widget = self._bottom_tab_widgets[action]
+        index = self._bottom_tabs.indexOf(widget)
+        if index < 0:
+            return
+        self._bottom_tabs.setTabVisible(index, visible)
+        if not visible:
+            self._last_hidden_tab = action
+            if not self._has_visible_bottom_tab():
+                self._action_view_bottom_panel.setChecked(False)
+        elif not self._action_view_bottom_panel.isChecked():
+            self._bottom_tabs.setCurrentWidget(widget)
+            self._action_view_bottom_panel.setChecked(True)
+
+    def _refresh_bottom_icons(self, theme: Theme) -> None:
+        self._hide_bottom_button.setIcon(toolbar_icon("arrow_down", color=theme.text))
+        self._show_bottom_button.setIcon(toolbar_icon("arrow_up", color=theme.link))
 
     def _set_action_shortcuts(self) -> None:
         for key, action in (
@@ -575,11 +617,15 @@ class RepositoryPageWidget(QMainWindow):
         self._git_bar = bar
         bar.setObjectName("git-toolbar")
         bar.setMovable(False)
-        self._git_toolbar = GitToolbarPanel({
+        actions = {
             "undo": self._action_undo, "redo": self._action_redo,
             "fetch": self._action_fetch, "pull": self._action_pull, "push": self._action_push,
             "stash_push": self._action_stash_push, "stash_pop": self._action_stash_pop,
-        }, self._search_bar, bar)
+        }
+        # The local toolbar is hidden on SSH tabs. The same shortcuts must
+        # still reach this page's actions, including Stash and Pop.
+        self.addActions(list(actions.values()))
+        self._git_toolbar = GitToolbarPanel(actions, self._search_bar, bar)
         self._remote_toolbar = self._git_toolbar.groups["Remote"]
         self._search_icon = self._git_toolbar.search_icon
         bar.addWidget(self._git_toolbar)
@@ -617,6 +663,7 @@ class RepositoryPageWidget(QMainWindow):
             self._main_vm,
             comparison=self._comparison,
         )
+        self._left_panel.set_branch_view_mode(self._config["branch_view_mode"])
         self._left_panel.comparison_start_requested.connect(self._select_comparison_start)
         self._reflog_dialog: ReflogDialog | None = None
         self._interactive_rebase_dialog: InteractiveRebaseDialog | None = None
@@ -919,15 +966,30 @@ class RepositoryPageWidget(QMainWindow):
             self._bottom_tabs.indexOf(self._action_history),
             "Undo and Redo for this session. Use Reflog for earlier Git changes.",
         )
-        self._reflog_button = QToolButton(self._bottom_tabs)
+        corner = QWidget(self._bottom_tabs)
+        controls = QHBoxLayout(corner)
+        controls.setContentsMargins(0, 0, 4, 0)
+        controls.setSpacing(4)
+        self._reflog_button = QToolButton(corner)
         self._reflog_button.setDefaultAction(self._action_reflog)
         self._reflog_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        self._bottom_tabs.setCornerWidget(self._reflog_button)
+        controls.addWidget(self._reflog_button)
+        self._hide_bottom_button = panel_button("Hide bottom panel")
+        self._hide_bottom_button.clicked.connect(self._action_view_bottom_panel.trigger)
+        controls.addWidget(self._hide_bottom_button)
+        self._bottom_tabs.setCornerWidget(corner)
 
         # Wire View-menu toggle actions now that widgets exist.
         self._action_view_left_panel.toggled.connect(self._on_view_left_panel_toggled)
-        self._action_view_terminal.toggled.connect(self._on_view_terminal_toggled)
-        self._action_view_history.toggled.connect(self._on_view_history_toggled)
+        self._action_view_bottom_panel.toggled.connect(self._on_view_bottom_panel_toggled)
+        self._bottom_tab_widgets = {
+            self._action_view_terminal: self._terminal_slot,
+            self._action_view_log: self._log_widget,
+            self._action_view_history: self._action_history,
+        }
+        self._last_hidden_tab = self._action_view_log
+        for action in self._bottom_tab_widgets:
+            action.toggled.connect(self._on_bottom_tab_toggled)
 
         self._panels = QStackedWidget(self)
         self._panels.addWidget(top)
@@ -952,6 +1014,8 @@ class RepositoryPageWidget(QMainWindow):
         self._main_splitter.addWidget(self._bottom_tabs)
         self._main_splitter.setStretchFactor(0, 5)
         self._main_splitter.setStretchFactor(1, 1)
+        self._main_splitter.splitterMoved.connect(self._on_main_splitter_moved)
+        self._action_view_bottom_panel.setChecked(self._config["bottom_panel_visible"])
         self.setCentralWidget(self._main_splitter)
 
     def _build_status_bar(self) -> None:
@@ -971,6 +1035,14 @@ class RepositoryPageWidget(QMainWindow):
         self._busy_spinner.setTextVisible(False)
         self._busy_spinner.hide()
         self._status.addPermanentWidget(self._busy_spinner)
+        self._show_bottom_button = panel_button("Show bottom panel")
+        self._show_bottom_button.setFixedSize(28, 20)
+        self._status.addPermanentWidget(self._show_bottom_button)
+        self._show_bottom_button.setHidden(self._action_view_bottom_panel.isChecked())
+        self._show_bottom_button.clicked.connect(self._action_view_bottom_panel.trigger)
+        self._action_view_bottom_panel.toggled.connect(self._show_bottom_button.setHidden)
+        self._refresh_bottom_icons(current_theme())
+        watch_theme(self._refresh_bottom_icons)
         self.setStatusBar(self._status)
 
         self._main_vm.error_occurred.connect(self._on_error)
@@ -1986,6 +2058,8 @@ class RepositoryPageWidget(QMainWindow):
         if report is None:
             if tab >= 0:
                 self._bottom_tabs.removeTab(tab)
+                if not self._has_visible_bottom_tab():
+                    self._action_view_bottom_panel.setChecked(False)
             return
         if tab < 0:
             self._bottom_tabs.addTab(self._hook_panel, "Git hooks")
@@ -2282,6 +2356,8 @@ class RepositoryPageWidget(QMainWindow):
         if not remote:
             self._panels.setCurrentIndex(0)
         self._git_bar.setVisible(not remote)
+        # SSH supplies its own Remotes button. All other entries are local-only.
+        self._repository_menu.menuAction().setVisible(not remote)
         self._action_view_terminal.setEnabled(not remote)
         self._update_repo_actions()
 
@@ -2508,6 +2584,7 @@ class RepositoryPageWidget(QMainWindow):
     def _apply_interface_settings(self, interface: dict) -> None:
         """A cancelled draft or failed write never reaches the live views."""
         self._config.update(interface)
+        self._left_panel.set_branch_view_mode(self._config["branch_view_mode"])
         theme = theme_from_config(self._config)
         self._set_action_shortcuts()
         unchanged = current_theme() == theme
@@ -2627,10 +2704,18 @@ class RepositoryPageWidget(QMainWindow):
         dialog.exec()
 
     def _show_about(self) -> None:
+        owner = "Aleks-Che"
+        profile = f"https://github.com/{owner}"
         QMessageBox.about(
             self,
             "About git-py",
-            "git-py — a GitKraken-like Git client built with PySide6 and pygit2.",
+            f"<h3>git-py {__version__}</h3>"
+            "<p>A desktop Git client for local and SSH repositories.</p>"
+            '<table cellspacing="0" cellpadding="2">'
+            f'<tr><td>Author</td><td><a href="{profile}">{owner}</a></td></tr>'
+            '<tr><td>Repository &nbsp;</td>'
+            f'<td><a href="{profile}/git-py">github.com/{owner}/git-py</a></td></tr>'
+            "</table>",
         )
 
     def _close_current_tab(self) -> None:

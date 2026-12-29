@@ -2,12 +2,13 @@ import os
 import subprocess
 from pathlib import Path
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QFileDialog
 from src.ui.main_window import MainWindow
 from src.utils.config import save_config
 
 
-def test_open_sha256_from_file_menu(qtbot, tmp_path, monkeypatch):
+def test_open_sha256_from_keyboard(qtbot, tmp_path, monkeypatch):
     # An existing checkout can be exercised read-only with the same assertions.
     external = os.environ.get("GIT_PY_SHA256_TEST_REPO")
     path = Path(external) if external else tmp_path / "sha256"
@@ -27,12 +28,15 @@ def test_open_sha256_from_file_menu(qtbot, tmp_path, monkeypatch):
     save_config(config, {"auto_fetch_enabled": False, "worktree_refresh_interval_ms": 60000})
     window = MainWindow(config_path=config)
     qtbot.addWidget(window)
-    qtbot.wait(10)
+    window.show()
+    qtbot.waitExposed(window)
+    window.activateWindow()
+    qtbot.waitUntil(window.isActiveWindow)
     vm = window.main_view_model()
     errors = []
     vm.error_occurred.connect(errors.append)
     monkeypatch.setattr(QFileDialog, "getExistingDirectory", lambda *args: str(path))
-    window._action_open.trigger()
+    qtbot.keyClick(window, Qt.Key.Key_O, Qt.KeyboardModifier.ControlModifier)
     qtbot.waitUntil(lambda: not vm.is_busy(), timeout=15000)
     assert not errors
     assert vm.repository_manager().head_commit.sha == head

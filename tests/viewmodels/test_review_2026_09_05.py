@@ -1,4 +1,4 @@
-"""Regression tests for the 2026-09-05 review (``docs/REVIEW_2026-09-05.md``).
+"""Regression tests for the 2026-09-05 review (``docs/archive/audits/REVIEW_2026-09-05.md``).
 
 Each test reproduces one of the review's data-loss / wrong-ref findings
 and pins the fixed behaviour:

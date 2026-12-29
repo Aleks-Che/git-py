@@ -18,7 +18,7 @@ Coverage:
 
 These tests use ``qtbot`` (pytest-qt) for the live ``QApplication``;
 run with ``QT_QPA_PLATFORM=offscreen`` on headless Windows / CI per
-``docs/DEVELOPMENT_RULES.md``.
+``docs/architecture/DEVELOPMENT_RULES.md``.
 """
 from __future__ import annotations
 

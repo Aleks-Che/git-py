@@ -6,23 +6,10 @@ for data and to :class:`src.viewmodels.main_viewmodel.MainViewModel`
 for the mutating verb methods. It owns zero Git state and never
 talks to ``pygit2`` directly.
 
-Layout: a single :class:`QTreeWidget` with four top-level groups:
-
-* **Branches** (expandable, expanded by default)
-    * **Local** — local branches; the current ``HEAD`` is rendered
-      in bold. Double-clicking switches to that branch.
-    * **Remote** — remote-tracking branches.
-* **Tags** — all tags.
-* **Stash** — stash entries (``stash@{0}`` … ``stash@{N}``).
-* **Worktrees** — lazy checkout inventory and manager.
-
-Every group row carries an explicit chevron icon
-(``QStyle.SP_ArrowRight`` when collapsed, ``QStyle.SP_ArrowDown``
-when expanded) so the expand/collapse state is visible at a glance
-even when the platform's default branch indicator is hard to see
-on a dark surface. The chevron is updated by the
-``itemExpanded`` / ``itemCollapsed`` signals; leaf rows (branches,
-tags, stash entries) keep no icon.
+The pinned toolbar controls the local and remote branch groups. Folders
+show path components while leaves carry the unabridged reference name,
+so graph navigation, drag and drop and Git actions share one identity.
+Worktrees and Submodules load lazily when the user expands their section.
 
 Context menu (right-click):
 
@@ -60,52 +47,52 @@ from PySide6.QtGui import (
     QFont,
 )
 from PySide6.QtWidgets import (
+    QHBoxLayout,
     QInputDialog,
     QLineEdit,
     QMenu,
     QMessageBox,
+    QStyle,
     QTreeWidget,
     QTreeWidgetItem,
 )
 from shiboken6 import isValid
 
 from src.core.exceptions import GitError
+from src.core.models import BranchInfo
 from src.ui.icons import chevron_icon
+from src.ui.widgets.branch_drag import LOCAL_BRANCH as _KIND_LOCAL_BRANCH
+from src.ui.widgets.branch_drag import REMOTE_BRANCH as _KIND_REMOTE_BRANCH
 from src.ui.widgets.branch_drag import (
     branch_mime_data,
     read_branch_mime,
+)
+from src.ui.widgets.branches_bar import BranchesBarWidget
+from src.ui.widgets.reference_tree import (
+    _GROUP_BRANCHES,
+    _GROUP_LOCAL,
+    _GROUP_REMOTE,
+    _GROUP_STASH,
+    _GROUP_SUBMODULES,
+    _GROUP_TAGS,
+    _GROUP_WORKTREES,
+    _ROLE_BRANCH,
+    _ROLE_COUNT,
+    _ROLE_FOLDER,
+    _ROLE_IS_GROUP,
+    _ROLE_KIND,
+    _ROLE_NAME,
+    ReferenceDelegate,
 )
 from src.utils.theme import Theme, watch_theme
 from src.viewmodels.branch_panel_viewmodel import BranchPanelViewModel
 from src.viewmodels.main_viewmodel import MainViewModel
 from src.viewmodels.revision_compare_viewmodel import RevisionCompareViewModel
 
-# Item data roles. ``UserRole`` is the canonical Qt role for app data;
-# we pick ``UserRole + 1`` for the kind discriminator so ``UserRole``
-# itself can hold the name. ``UserRole + 2`` marks a group row
-# (Branches / Local / Remote / Tags / Stash) so the chevron icon
-# logic can tell a group from a leaf and from the placeholder even
-# when the group happens to be empty.
-_ROLE_KIND = Qt.ItemDataRole.UserRole + 1
-_ROLE_NAME = Qt.ItemDataRole.UserRole
-_ROLE_IS_GROUP = Qt.ItemDataRole.UserRole + 2
-
-# Discriminator values for ``_ROLE_KIND``.
-_KIND_LOCAL_BRANCH = "local_branch"
-_KIND_REMOTE_BRANCH = "remote_branch"
 _KIND_TAG = "tag"
 _KIND_STASH = "stash"
 _KIND_WORKTREE = "worktree"
 _KIND_SUBMODULE = "submodule"
-
-# Group header labels.
-_GROUP_BRANCHES = "Branches"
-_GROUP_LOCAL = "Local"
-_GROUP_REMOTE = "Remote"
-_GROUP_TAGS = "Tags"
-_GROUP_STASH = "Stash"
-_GROUP_WORKTREES = "Worktrees"
-_GROUP_SUBMODULES = "Submodules"
 
 _PLACEHOLDER_TEXT = "No repository opened"
 
@@ -133,8 +120,27 @@ class LeftPanel(QTreeWidget):
         self._main_vm = main_view_model
         self._comparison = comparison
 
-        self.setHeaderLabel("References")
-        self.setUniformRowHeights(True)
+        self.setObjectName("branchTree")
+        self.setHeaderHidden(True)
+        self.setRootIsDecorated(False)
+        self.setIndentation(0)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollMode(QTreeWidget.ScrollMode.ScrollPerPixel)
+        self.setMouseTracking(True)
+        self.setItemDelegate(ReferenceDelegate(self, self._vm))
+        self._bar = BranchesBarWidget(self.header())
+        header_layout = QHBoxLayout(self.header())
+        header_layout.setContentsMargins(0, 0, 0, 0)
+        header_layout.addWidget(self._bar)
+        self._bar.add.toggled.connect(self._resize_header)
+        self._bar.create_requested.connect(self._create_branch)
+        self._bar.fold_requested.connect(self._toggle_groups)
+        self._main_vm.busy_changed.connect(self._update_bar)
+        self._chevrons = {}
+        self._branch_view_mode = "folders"
+        self._folders: dict[str, QTreeWidgetItem] = {}
+        self._folder_expansion: dict[str, bool] = {}
+
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.setSelectionMode(QTreeWidget.SelectionMode.SingleSelection)
         self.setExpandsOnDoubleClick(False)  # we handle double-click ourselves
@@ -144,9 +150,7 @@ class LeftPanel(QTreeWidget):
         self.setDefaultDropAction(Qt.DropAction.CopyAction)
         self.setDropIndicatorShown(True)
 
-        self._placeholder = QTreeWidgetItem([_PLACEHOLDER_TEXT])
-        self._placeholder.setDisabled(True)
-        self.addTopLevelItem(self._placeholder)
+        self._show_placeholder()
 
         self._group_branches: QTreeWidgetItem | None = None
         self._group_local: QTreeWidgetItem | None = None
@@ -172,7 +176,7 @@ class LeftPanel(QTreeWidget):
         # branch create/delete, …). Without this cache the user loses
         # whichever group they had collapsed and whichever leaf they
         # had selected, on every refresh.
-        self._expanded_groups: set[str] = {_GROUP_BRANCHES, _GROUP_LOCAL}
+        self._expanded_groups = self._default_groups()
         self._selected_kind: str | None = None
         self._selected_name: str | None = None
         # Re-restore the selection after a clear()/rebuild cycle.
@@ -193,147 +197,210 @@ class LeftPanel(QTreeWidget):
 
     # ----- build / rebuild --------------------------------------------
 
-    def _rebuild(self) -> None:
-        """Rebuild the whole tree from the current VM snapshot."""
-        self._group_worktrees = None
-        self._group_submodules = None
-        self.clear()
-        if self._vm.repository_manager() is None:
-            placeholder = QTreeWidgetItem([_PLACEHOLDER_TEXT])
-            placeholder.setDisabled(True)
-            self.addTopLevelItem(placeholder)
+    def set_branch_view_mode(self, mode: str) -> None:
+        """Switch the local list using the existing snapshot, without asking Git."""
+        mode = "flat" if mode == "flat" else "folders"
+        if self._branch_view_mode != mode:
+            self._branch_view_mode = mode
+            if self._group_local is not None:
+                self._rebuild()
+            else:
+                self._expanded_groups = self._default_groups()
+
+    def _default_groups(self) -> set[str]:
+        groups = {_GROUP_BRANCHES, _GROUP_LOCAL}
+        if self._branch_view_mode == "flat":
+            groups.add(_GROUP_REMOTE)
+        return groups
+
+    def _show_placeholder(self) -> None:
+        self.setHeaderHidden(True)
+        self._bar.add.setChecked(False)
+        self._placeholder = QTreeWidgetItem(self, [_PLACEHOLDER_TEXT])
+        self._placeholder.setDisabled(True)
+
+    def _resize_header(self) -> None:
+        self.header().setFixedHeight(self._bar.sizeHint().height())
+
+    def _update_bar(self) -> None:
+        self._bar.set_context(
+            self._vm.current_branch_name() or "",
+            bool(self._vm.head_sha) and not self._main_vm.is_busy(),
+        )
+
+    def _create_branch(self, name: str) -> None:
+        if not self._vm.head_sha or self._main_vm.is_busy():
             return
+        self._main_vm.create_branch(name)
+        # The command refreshes references on success. Reveal the new leaf
+        # without selecting it or changing the checked-out branch.
+        if self._group_local:
+            leaf = self._find_child(self._group_local, _KIND_LOCAL_BRANCH, name)
+            if leaf:
+                self.scrollToItem(leaf)
 
-        self._group_branches = QTreeWidgetItem([_GROUP_BRANCHES])
-        self._group_local = QTreeWidgetItem([_GROUP_LOCAL])
-        self._group_remote = QTreeWidgetItem([_GROUP_REMOTE])
-        for group in (self._group_branches, self._group_local, self._group_remote):
-            group.setData(0, _ROLE_IS_GROUP, True)
-        self._group_branches.addChild(self._group_local)
-        self._group_branches.addChild(self._group_remote)
-        self.addTopLevelItem(self._group_branches)
+    def _sections(self) -> list[QTreeWidgetItem]:
+        return [item for item in (
+            self._group_local, self._group_remote, self._group_tags, self._group_stash,
+            self._group_worktrees, self._group_submodules,
+        ) if item is not None]
 
+    def _folded(self) -> bool:
+        return not any(i.isExpanded() for i in self._sections() if not i.isHidden())
+
+    def _toggle_groups(self) -> None:
+        sections = self._sections()
+        if not self._folded():
+            for group in sections:
+                if group.isExpanded():
+                    group.setExpanded(False)
+        elif self._group_local:
+            # Restore the default view. Don't trigger lazy catalogs or network work.
+            for key, folder in self._folders.items():
+                if key.startswith(_KIND_LOCAL_BRANCH + ":"):
+                    folder.setExpanded(True)
+            self._group_branches.setExpanded(True)
+            self._group_local.setExpanded(True)
+            if self._branch_view_mode == "flat" and not self._group_remote.isHidden():
+                self._group_remote.setExpanded(True)
+
+    @staticmethod
+    def _group(parent, label: str) -> QTreeWidgetItem:
+        group = QTreeWidgetItem(parent, [label])
+        group.setData(0, _ROLE_IS_GROUP, True)
+        group.setFlags(group.flags() & ~(
+            Qt.ItemFlag.ItemIsDragEnabled | Qt.ItemFlag.ItemIsSelectable
+        ))
+        return group
+
+    def _add_branches(
+        self, root: QTreeWidgetItem, branches: list[BranchInfo], kind: str,
+    ) -> None:
+        local = kind == _KIND_LOCAL_BRANCH
         current = self._vm.current_branch_name()
-        bold = QFont()
-        bold.setBold(True)
-        for branch in self._vm.local_branches():
-            label = branch.name
-            if branch.name == current:
-                label = f"{branch.name}  (HEAD)"
-            # Tracking state: show ↑ahead / ↓behind counters whenever
-            # the branch diverges from its upstream so the user sees
-            # "push me" / "pull me" state without opening the graph.
-            markers: list[str] = []
+        grouped = not local or self._branch_view_mode == "folders"
+        counts: dict[str, int] = {}
+        # Put direct children before subfolders, preserving the VM order within
+        # each level. Never resolve a branch by its shortened visible label.
+        for branch in sorted(branches, key=lambda b: (
+            b.name.count("/") if grouped else 0, b.name != current,
+        )):
+            parent = root
+            key = kind + ":"
+            parts = branch.name.split("/")[:-1] if grouped else ()
+            for part in parts:
+                key += part
+                if key not in self._folders:
+                    folder = self._group(parent, part)
+                    folder.setData(0, _ROLE_FOLDER, key)
+                    folder.setToolTip(0, escape(key.split(":", 1)[1]))
+                    self._folders[key] = folder
+                    counts[key] = 0
+                counts[key] += 1
+                parent = self._folders[key]
+                key += "/"
+
+            head = local and branch.name == current
+            label = branch.name + ("  (HEAD)" if head else "")
+            markers = []
             if branch.ahead:
                 markers.append(f"↑{branch.ahead}")
             if branch.behind:
                 markers.append(f"↓{branch.behind}")
             if markers:
-                label = f"{label}  {' '.join(markers)}"
-            item = QTreeWidgetItem([label])
-            item.setData(0, _ROLE_KIND, _KIND_LOCAL_BRANCH)
+                label += "  " + " ".join(markers)
+            item = QTreeWidgetItem(parent, [label])
+            item.setData(0, _ROLE_KIND, kind)
             item.setData(0, _ROLE_NAME, branch.name)
-            if branch.name == current:
-                item.setFont(0, bold)
-            if branch.upstream:
-                tip = (branch.target_sha or "")[:7]
-                up_tip = (branch.upstream_sha or "")[:7]
-                item.setToolTip(
-                    0,
+            item.setData(0, _ROLE_BRANCH, branch)
+            if head:
+                font = QFont()
+                font.setBold(True)
+                item.setFont(0, font)
+            tip = (branch.target_sha or "")[:7]
+            if local and branch.upstream:
+                tooltip = (
                     f"{branch.name} → {branch.upstream}\n"
-                    f"local:   {tip}\n"
-                    f"upstream: {up_tip}",
+                    f"local:   {tip}\nupstream: {(branch.upstream_sha or '')[:7]}"
                 )
-            self._group_local.addChild(item)
-        for branch in self._vm.remote_branches():
-            item = QTreeWidgetItem([branch.name])
-            item.setData(0, _ROLE_KIND, _KIND_REMOTE_BRANCH)
-            item.setData(0, _ROLE_NAME, branch.name)
-            if branch.target_sha:
-                item.setToolTip(0, f"{branch.name} @ {branch.target_sha[:7]}")
-            self._group_remote.addChild(item)
+                if markers:
+                    tooltip += "\n" + "  ".join(markers)
+            elif local:
+                tooltip = f"{branch.name} · No upstream"
+            else:
+                tooltip = f"{branch.name} @ {tip}"
+            item.setToolTip(0, escape(tooltip))
+        for key, count in counts.items():
+            self._folders[key].setData(0, _ROLE_COUNT, count)
+        root.setData(0, _ROLE_COUNT, len(branches) if local else root.childCount())
 
-        # Hide the ``Remote`` group entirely when the suppression filter
-        # emptied it (every remote matches a local). Otherwise the user
-        # sees a visible-but-empty group header — which reads as "remote
-        # branches are still listed" and contradicts the intended single
-        # local entry.
-        if self._group_remote.childCount() == 0:
-            self._group_remote.setHidden(True)
+    def _rebuild(self) -> None:
+        """Apply one snapshot without playing an animation for each restored folder."""
+        scroll = self.verticalScrollBar().value()
+        self._folders.clear()
+        self.setAnimated(False)
+        self.itemDelegate().reset_feedback()
+        self._group_branches = self._group_local = self._group_remote = None
+        self._group_tags = self._group_stash = None
+        self._group_worktrees = self._group_submodules = None
+        self.clear()
+        repo = self._vm.repository_manager()
+        if repo is None:
+            self._show_placeholder()
+            self._folder_expansion.clear()
+            self._selected_kind = self._selected_name = None
+            self._expanded_groups = self._default_groups()
+            return
 
-        self._group_tags = QTreeWidgetItem([_GROUP_TAGS])
-        self._group_tags.setData(0, _ROLE_IS_GROUP, True)
-        self.addTopLevelItem(self._group_tags)
+        self.setHeaderHidden(False)
+        self._resize_header()
+        self._update_bar()
+        self._group_branches = self._group(self, _GROUP_BRANCHES)
+        self._group_local = self._group(self._group_branches, _GROUP_LOCAL)
+        self._group_remote = self._group(self._group_branches, _GROUP_REMOTE)
+        self._add_branches(self._group_local, self._vm.local_branches(), _KIND_LOCAL_BRANCH)
+        self._add_branches(self._group_remote, self._vm.remote_branches(), _KIND_REMOTE_BRANCH)
+        self._group_remote.setHidden(not self._group_remote.childCount())
+
+        self._group_tags = self._group(self, _GROUP_TAGS)
         for tag in self._vm.tags():
-            item = QTreeWidgetItem([tag.name])
+            item = QTreeWidgetItem(self._group_tags, [tag.name])
             item.setData(0, _ROLE_KIND, _KIND_TAG)
             item.setData(0, _ROLE_NAME, tag.name)
-            self._group_tags.addChild(item)
-        if not self._group_tags.childCount():
-            self._group_tags.setDisabled(True)
-
-        self._group_stash = QTreeWidgetItem([_GROUP_STASH])
-        self._group_stash.setData(0, _ROLE_IS_GROUP, True)
-        self.addTopLevelItem(self._group_stash)
+            item.setToolTip(0, escape(tag.name))
+        self._group_stash = self._group(self, _GROUP_STASH)
         for entry in self._vm.stash_list():
             label = f"stash@{{{entry.index}}}: {entry.message}"
-            item = QTreeWidgetItem([label])
+            item = QTreeWidgetItem(self._group_stash, [label])
             item.setData(0, _ROLE_KIND, _KIND_STASH)
             item.setData(0, _ROLE_NAME, str(entry.index))
-            self._group_stash.addChild(item)
-        if not self._group_stash.childCount():
-            self._group_stash.setDisabled(True)
+            item.setToolTip(0, escape(label))
+        for group in (self._group_tags, self._group_stash):
+            group.setData(0, _ROLE_COUNT, group.childCount())
+            group.setDisabled(not group.childCount())
 
-        if not self._vm.repository_manager().is_bare:
-            self._group_worktrees = QTreeWidgetItem([_GROUP_WORKTREES])
-            self._group_worktrees.setData(0, _ROLE_IS_GROUP, True)
-            self.addTopLevelItem(self._group_worktrees)
+        if not repo.is_bare:
+            self._group_worktrees = self._group(self, _GROUP_WORKTREES)
             self._rebuild_worktrees()
-            self._group_submodules = QTreeWidgetItem([_GROUP_SUBMODULES])
-            self._group_submodules.setData(0, _ROLE_IS_GROUP, True)
-            self.addTopLevelItem(self._group_submodules)
+            self._group_submodules = self._group(self, _GROUP_SUBMODULES)
             self._rebuild_submodules()
 
-        # Set expansion state and chevron icons. Order matters: each
-        # group must already have its children attached, otherwise
-        # ``_set_expand_icon`` would treat the row as a leaf and
-        # clear the icon. ``setExpanded`` also fires ``itemExpanded``,
-        # which keeps the chevron in sync for the groups that actually
-        # expand; the explicit calls below cover the groups that stay
-        # collapsed (``Remote`` / ``Tags`` / ``Stash``).
-        # R3.4 (M20): use the cached expansion set instead of the
-        # hard-coded defaults so the user's collapse/expand choices
-        # survive a ``references_changed`` rebuild.
-        groups_for_expansion = [
-            (_GROUP_BRANCHES, self._group_branches),
-            (_GROUP_LOCAL, self._group_local),
-            (_GROUP_REMOTE, self._group_remote),
-            (_GROUP_TAGS, self._group_tags),
-            (_GROUP_STASH, self._group_stash),
-            (_GROUP_WORKTREES, self._group_worktrees),
-            (_GROUP_SUBMODULES, self._group_submodules),
-        ]
-        for label, group in groups_for_expansion:
-            if group is None:
-                continue
-            group.setExpanded(label in self._expanded_groups)
-        self._set_expand_icon(self._group_branches)
-        self._set_expand_icon(self._group_local)
-        self._set_expand_icon(self._group_remote)
-        self._set_expand_icon(self._group_tags)
-        self._set_expand_icon(self._group_stash)
-
-        # R3.4 (M20): restore the previously selected leaf by walking
-        # the new tree for the same ``(kind, name)`` pair. If the entry
-        # no longer exists (branch was deleted, stash popped, …) the
-        # selection is left empty, which is the right UX — we don't
-        # silently swap to a different branch.
+        for key in self._folder_expansion.keys() - self._folders.keys():
+            if self._branch_view_mode == "folders" or key.startswith(_KIND_REMOTE_BRANCH + ":"):
+                del self._folder_expansion[key]
+        for key, folder in self._folders.items():
+            default = key.startswith(_KIND_LOCAL_BRANCH + ":")
+            folder.setExpanded(self._folder_expansion.get(key, default))
+            self._set_expand_icon(folder)
+        for group in (self._group_branches, *self._sections()):
+            group.setExpanded(group.text(0) in self._expanded_groups)
+            self._set_expand_icon(group)
+        self._bar.set_folded(self._folded())
         if self._selected_kind and self._selected_name:
-            self._restore_selection(
-                self._selected_kind, self._selected_name,
-            )
-
-        self._update_drag_state()
+            self._restore_selection(self._selected_kind, self._selected_name)
+        self.verticalScrollBar().setValue(scroll)
+        hint = QStyle.StyleHint.SH_Widget_Animation_Duration
+        self.setAnimated(bool(self.style().styleHint(hint, None, self)))
 
     def _restore_selection(self, kind: str, name: str) -> None:
         """Find and re-select the item with ``(kind, name)`` in the new tree."""
@@ -341,8 +408,16 @@ class LeftPanel(QTreeWidget):
             top = self.topLevelItem(top_index)
             match = self._find_child(top, kind, name)
             if match is not None:
-                self.setCurrentItem(match)
+                # Qt scrollTo expands the ancestor chain, including folders
+                # deliberately closed over the selected branch.
+                auto_scroll = self.hasAutoScroll()
+                self.setAutoScroll(False)
+                try:
+                    self.setCurrentItem(match)
+                finally:
+                    self.setAutoScroll(auto_scroll)
                 return
+        self._selected_kind = self._selected_name = None
 
     @staticmethod
     def _find_child(
@@ -357,49 +432,18 @@ class LeftPanel(QTreeWidget):
                 return nested
         return None
 
-    def _update_drag_state(self) -> None:
-        """Enable drag on local and remote-branch leaves.
-
-        Both groups get :attr:`Qt.ItemFlag.ItemIsDragEnabled` because
-        the user may want to drag a remote-tracking branch onto a
-        local branch just like they would in the graph chip column.
-        The drop handler is the gate that decides whether the source
-        + target combination is meaningful (e.g. ``feature`` →
-        ``main`` produces a merge/rebase menu; ``origin/main`` →
-        ``main`` produces a fetch+checkout dialog).
-        """
-        # Native dragging is enabled on the view; leaves carry branch payloads.
-        groups = [
-            g for g in (self._group_local, self._group_remote)
-            if g is not None
-        ]
-        for group in groups:
-            for i in range(group.childCount()):
-                leaf = group.child(i)
-                leaf.setFlags(leaf.flags() | Qt.ItemFlag.ItemIsDragEnabled)
-
     def _refresh_chevrons(self, _theme: Theme) -> None:
-        for index in range(self.topLevelItemCount()):
-            group = self.topLevelItem(index)
-            self._set_expand_icon(group)
-            if group is self._group_branches:
-                for i in range(group.childCount()):
-                    self._set_expand_icon(group.child(i))
+        self._chevrons.clear()
+        for item in [self._group_branches, *self._sections(), *self._folders.values()]:
+            if item is not None:
+                self._set_expand_icon(item)
+        self.viewport().update()
 
     def _set_expand_icon(self, item: QTreeWidgetItem) -> None:
-        """Set the chevron icon on a group item from its expansion state.
-
-        Only rows that carry the ``_ROLE_IS_GROUP`` marker are touched
-        — leaves and the placeholder are left alone, even if the group
-        is currently empty. The chevron uses the platform's standard
-        arrow pixmaps so it follows the OS look and reads well on the
-        dark surface even when Qt's default branch indicator is barely
-        visible. The pixmap is then tinted with the theme's text color
-        so the chevron blends in with the row label.
-        """
-        if item.data(0, _ROLE_IS_GROUP) is not True:
-            return
-        item.setIcon(0, chevron_icon(self.style(), item.isExpanded()))
+        expanded = item.isExpanded()
+        if expanded not in self._chevrons:
+            self._chevrons[expanded] = chevron_icon(self.style(), expanded)
+        item.setIcon(0, self._chevrons[expanded])
 
     def _rebuild_submodules(self) -> None:
         group = self._group_submodules
@@ -419,6 +463,7 @@ class LeftPanel(QTreeWidget):
             group.addChild(row)
             if self._selected_kind == _KIND_SUBMODULE and self._selected_name == info.path:
                 row.setSelected(True)
+        group.setData(0, _ROLE_COUNT, group.childCount() - 1)
         self._set_expand_icon(group)
 
     def _rebuild_worktrees(self) -> None:
@@ -460,34 +505,45 @@ class LeftPanel(QTreeWidget):
             group.addChild(row)
             if self._selected_kind == _KIND_WORKTREE and self._selected_name == info.path:
                 row.setSelected(True)
+        group.setData(0, _ROLE_COUNT, group.childCount() - 1)
         self._set_expand_icon(group)
 
     def _on_group_toggled(self, item: QTreeWidgetItem) -> None:
-        """Refresh the chevron when a group row is expanded or collapsed.
-
-        Only group rows carry the ``_ROLE_IS_GROUP`` marker; leaves
-        and the placeholder do not, so the icon update runs only on
-        the rows that actually need it.
-
-        R3.4 (M20): also update the cached expansion set so the next
-        ``_rebuild`` restores the user's choice instead of falling
-        back to the "Branches + Local expanded" defaults.
-        """
-        if item.data(0, _ROLE_IS_GROUP) is not True:
+        if not item.data(0, _ROLE_IS_GROUP):
             return
         self._set_expand_icon(item)
-        # Map the item back to its group label via the column-0 text.
-        # The label is stable (defined as ``_GROUP_*`` constants) and
-        # the only rows that carry ``_ROLE_IS_GROUP``.
-        label = item.text(0)
-        if label == _GROUP_WORKTREES:
+        folder = item.data(0, _ROLE_FOLDER)
+        if folder:
+            self._folder_expansion[folder] = item.isExpanded()
+            return
+        if item is self._group_worktrees:
             self._main_vm.worktrees.set_expanded(item.isExpanded())
-        elif label == _GROUP_SUBMODULES:
+        elif item is self._group_submodules:
             self._main_vm.submodules.set_expanded(item.isExpanded())
         if item.isExpanded():
-            self._expanded_groups.add(label)
+            self._expanded_groups.add(item.text(0))
         else:
-            self._expanded_groups.discard(label)
+            self._expanded_groups.discard(item.text(0))
+        self._bar.set_folded(self._folded())
+
+    def moveCursor(self, action, modifiers):  # noqa: N802
+        # The pinned Branches title is outside the scrollable rows. Keep
+        # keyboard navigation on visible sections even above the first row.
+        index = super().moveCursor(action, modifiers)
+        if self._group_branches and self.itemFromIndex(index) is self._group_branches:
+            if action == self.CursorAction.MoveLeft:
+                return self.currentIndex()
+            return self.indexFromItem(self._group_local)
+        return index
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        item = self.currentItem()
+        if item and event.key() == Qt.Key.Key_Space and not event.modifiers():
+            if item.data(0, _ROLE_KIND) == _KIND_LOCAL_BRANCH:
+                if not event.isAutoRepeat():
+                    self._vm.toggle_favorite(item.data(0, _ROLE_NAME))
+                return
+        super().keyPressEvent(event)
 
     # ----- user actions ------------------------------------------------
 

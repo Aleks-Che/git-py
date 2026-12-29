@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "git-py"
 version = "0.13.0"
-description = "GitKraken-like Git client in Python (PySide6 + pygit2)."
+description = "Desktop Git client for local and SSH repositories, built with PySide6 and pygit2."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -14,6 +14,9 @@ dependencies = [
     "PySide6>=6.5",
     "pygit2>=1.12",
 ]
+
+[project.urls]
+Repository = "https://github.com/Aleks-Che/git-py"
 
 [project.optional-dependencies]
 dev = [

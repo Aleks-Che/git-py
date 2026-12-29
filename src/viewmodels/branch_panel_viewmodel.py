@@ -1,11 +1,9 @@
 """ViewModel for the left references panel (branches, remotes, tags, stash).
 
-Pure data container: exposes a snapshot of the currently bound
-:class:`src.core.repository.RepositoryManager` through read-only
-properties and a single :attr:`references_changed` signal. The panel
-itself does the rendering.
+Exposes a read-only Git snapshot and per-repository favorite branches.
+Changing favorites updates preferences without reloading Git references.
 
-Per ``docs/DEVELOPMENT_RULES.md`` this ViewModel never mutates the
+Per ``docs/architecture/DEVELOPMENT_RULES.md`` this ViewModel never mutates the
 repository — mutating actions (checkout / create / delete / rename)
 flow through :class:`MainViewModel` → :class:`GitCommand` →
 :class:`CommandProcessor`. The panel calls those on
@@ -26,12 +24,20 @@ caching) so the panel always sees the freshest view of the repo.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import QObject, Signal
 
 from src.core.exceptions import GitError
 from src.core.models import BranchInfo, RemoteInfo, StashInfo, TagInfo
 from src.core.remote.repository import RemoteRepositoryManager
 from src.core.repository import RepositoryManager
+from src.utils.config import (
+    load_config,
+    load_favorite_branches,
+    save_config,
+    save_favorite_branches,
+)
 
 
 def _short_name(ref_name: str) -> str:
@@ -42,15 +48,21 @@ def _short_name(ref_name: str) -> str:
 
 
 class BranchPanelViewModel(QObject):
-    """Read-only ViewModel feeding the left panel's tree widget."""
+    """Git references and display preferences for the left panel."""
 
     references_changed = Signal()
     """Emitted after :meth:`refresh` rebuilds the snapshot."""
 
+    favorites_changed = Signal()
     error_occurred = Signal(str)
 
-    def __init__(self, parent: QObject | None = None) -> None:
+    def __init__(
+        self, parent: QObject | None = None, *, config_path: Path | str | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._config_path = config_path
+        self._session_settings: dict = {}
+        self._favorites: set[str] = set()
         self._repo: RepositoryManager | RemoteRepositoryManager | None = None
         self._local_branches: list[BranchInfo] = []
         self._remote_branches: list[BranchInfo] = []
@@ -112,6 +124,31 @@ class BranchPanelViewModel(QObject):
     def repository_manager(self) -> RepositoryManager | RemoteRepositoryManager | None:
         return self._repo
 
+    def _settings(self) -> dict:
+        return load_config(self._config_path) if self._config_path else self._session_settings
+
+    def is_favorite(self, name: str) -> bool:
+        return name in self._favorites and f"refs/heads/{name}" in self._branch_tips
+
+    def toggle_favorite(self, name: str) -> None:
+        """Star a loaded local branch without touching Git or the undo stack."""
+        repo = self._repo
+        if not isinstance(repo, RepositoryManager) or not repo.path:
+            return
+        if f"refs/heads/{name}" not in self._branch_tips:
+            return
+        updated = self._favorites ^ {name}
+        settings = self._settings()
+        save_favorite_branches(settings, repo.path, updated)
+        if self._config_path:
+            try:
+                save_config(self._config_path, settings)
+            except OSError as exc:
+                self.error_occurred.emit(f"Could not save favorite branches: {exc}")
+                return
+        self._favorites = updated
+        self.favorites_changed.emit()
+
     # ----- repository binding -----------------------------------------
 
     def set_repository(
@@ -130,6 +167,9 @@ class BranchPanelViewModel(QObject):
         self._repo = manager
         self._branch_tips = {}
         self._head_sha = None
+        self._favorites = set()
+        if isinstance(manager, RepositoryManager) and manager.path:
+            self._favorites = load_favorite_branches(self._settings(), manager.path)
         if refresh:
             self.refresh()
 

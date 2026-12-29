@@ -1,6 +1,6 @@
 """Configuration loader/saver (JSON) and settings helpers.
 
-Per ``docs/DEVELOPMENT_RULES.md`` (section 7), paths, hotkeys, theme
+Per ``docs/architecture/DEVELOPMENT_RULES.md`` (section 7), paths, hotkeys, theme
 parameters, and panel layout live in JSON/YAML configs and are
 persisted on exit / restored on launch. The helpers here intentionally
 tolerate missing or malformed files: a fresh install should never fail
@@ -75,10 +75,12 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     "ai": AISettings().to_dict(),
     "theme": "dark",
     "repo_tab_layout": "inline",
+    "branch_view_mode": "folders",
     "branch_colors": [],  # Empty selects the current theme's default palette.
     "graph_font_size": 0,  # 0 inherits the default point size.
     "diff_font_size": 0,
     "panel_layout": {},
+    "bottom_panel_visible": True,
     "hotkeys": {
         "undo": "Ctrl+Z",
         "redo": "Ctrl+Y",
@@ -169,6 +171,7 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     # reveals older matches by expanding the graph with their real parents.
     "graph_history_limit": 500,
     "history_search_presets": {},
+    "favorite_branches": {},
 }
 
 # Valid values of the ``"diff_view_mode"`` config key. Anything else
@@ -308,6 +311,8 @@ def normalize_config(data: dict[str, Any]) -> dict[str, Any]:
         config["theme"] = defaults["theme"]
     if config["repo_tab_layout"] not in ("inline", "stacked"):
         config["repo_tab_layout"] = defaults["repo_tab_layout"]
+    if config["branch_view_mode"] not in ("folders", "flat"):
+        config["branch_view_mode"] = defaults["branch_view_mode"]
     colors = config["branch_colors"]
     if (not isinstance(colors, list) or len(colors) not in (0, len(BRANCH_PALETTE))
             or any(not isinstance(c, str) or not re.fullmatch(r"#[a-fA-F0-9]{6}", c)
@@ -509,6 +514,30 @@ def _repo_path_key(path: Any) -> str | None:
         return os.path.normcase(str(Path(path).resolve())).replace("\\", "/")
     except (OSError, ValueError):
         return None
+
+
+def load_favorite_branches(config: Mapping[str, Any], repo_path: str) -> set[str]:
+    """Local branch names for one working directory, outside Git metadata."""
+    entries = config.get("favorite_branches")
+    key = _repo_path_key(repo_path)
+    if not isinstance(entries, dict) or key is None:
+        return set()
+    names = entries.get(key)
+    return {name for name in names if _is_path_string(name)} if isinstance(names, list) else set()
+
+
+def save_favorite_branches(config: dict[str, Any], repo_path: str, names: set[str]) -> None:
+    """Replace only this working directory's favorites in the current settings."""
+    key = _repo_path_key(repo_path)
+    if key is None:
+        return
+    entries = config.setdefault("favorite_branches", {})
+    if not isinstance(entries, dict):
+        config["favorite_branches"] = entries = {}
+    if names:
+        entries[key] = sorted(names)
+    else:
+        entries.pop(key, None)
 
 
 def save_config(path: Path | str, data: dict[str, Any]) -> None:
@@ -894,6 +923,7 @@ __all__ = [
     "load_author_signature",
     "load_config",
     "load_diff_view_mode",
+    "load_favorite_branches",
     "load_graph_column_widths",
     "load_hotkey",
     "load_push_timeout",
@@ -902,6 +932,7 @@ __all__ = [
     "load_ssh_graph_dividers",
     "normalize_config",
     "save_config",
+    "save_favorite_branches",
     "save_graph_column_widths",
     "save_repo_tabs",
     "save_ssh_key_paths",

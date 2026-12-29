@@ -1,6 +1,6 @@
 """Command pattern scaffolding for undo/redo.
 
-Per ``docs/DEVELOPMENT_RULES.md``, every mutating Git operation (commit,
+Per ``docs/architecture/DEVELOPMENT_RULES.md``, every mutating Git operation (commit,
 merge, rebase, branch create, checkout, stash, push, pull, fetch) MUST be
 a subclass of :class:`GitCommand` and routed through
 :class:`CommandProcessor`. The toolbar Undo/Redo buttons bind to the
