@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pygit2
 from PySide6.QtCore import QEvent, QMimeData, QPoint, Qt
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QMouseEvent
+from PySide6.QtGui import QColor, QDragEnterEvent, QDropEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QGraphicsEllipseItem,
@@ -586,7 +586,7 @@ def test_no_pipe_from_horizontal_into_stash_below(qtbot) -> None:
     # Both endpoints are painted, with no line above or inside the stash.
     assert image.pixelColor(x, above_y).alpha() > 0
     assert image.pixelColor(x, stash_y).alpha() > 0
-    assert image.pixelColor(x, stash_y - 7).alpha() == 0
+    assert image.pixelColor(x, stash_y - cfg.wip_node_radius - 2).alpha() == 0
     probe_start = above_y + cfg.node_radius + 4
     probe_end = stash_y - cfg.node_radius - 4
     assert probe_start < probe_end
@@ -612,7 +612,7 @@ def _make_root_with_stash_and_wip_repo(
     The bug this test pins: lane 0 — which is the *root's* own lane
     — has a PIPE cell at the stash row whose default colour is the
     WIP/stash lane's colour (UNCOMMITTED).  Visually that makes the
-    vertical line above the root start in WIP-grey, switch to main-
+    vertical line above the root start in WIP-coloured, switch to main-
     blue at the stash row, then connect to the root.  The fork-
     connector at the root is drawn in main-blue so the line *should*
     be main-blue all the way up to where the WIP node interrupts it.
@@ -724,16 +724,16 @@ def test_stash_fork_connector_uses_merging_branch_colour(
 def test_lane_above_root_stays_in_root_branch_colour(
     qtbot, tmp_git_repo: Path,
 ) -> None:
-    """Lane 0 transitions WIP-grey → main-blue at the bottom of the
+    """Lane 0 transitions WIP-coloured → main-blue at the bottom of the
     stash row, so the line above the root commit reads as main-blue
-    while the line just under the WIP node reads as WIP-grey.
+    while the line just under the WIP node reads as WIP-coloured.
 
     Companion to :func:`test_root_commit_does_not_draw_stub_below_itself`:
     that test pins the *bottom* of the root (no stub dangling into
     the empty area below); this one pins the *above* — the lane the
     root commit sits on must read as a continuous main-blue line from
     the bottom of the stash row down into the root commit's circle,
-    and as a WIP-grey line from the WIP node down to the bottom of
+    and as a WIP-coloured line from the WIP node down to the bottom of
     the stash row.
     """
     from src.ui.widgets.graph_panel import GraphTableWidget
@@ -771,7 +771,7 @@ def test_lane_above_root_stays_in_root_branch_colour(
     root_y = widget._row_y(root_row_idx) + cfg.row_height / 2
     lane0_x = widget._lane_x(0, lane_w)
 
-    wip_grey = (80, 80, 80)  # DARK_THEME.graph_wip
+    wip_color = QColor(cfg.wip_color).getRgb()[:3]
 
     def _bad_pixels(
         probe_y_start: int, probe_y_end: int, expected: tuple[int, int, int],
@@ -794,7 +794,7 @@ def test_lane_above_root_stays_in_root_branch_colour(
         return bad
 
     # (a) The gap between the bottom of the stash circle and the top
-    #     of the root circle must read as WIP-grey — the bridge pipe
+    #     of the root circle must read as WIP-coloured — the bridge pipe
     #     inherits the colour of the lane above (the WIP/stash PIPE
     #     at lane 0 in the stash row), not the root's TEE_RIGHT.
     gap_start = int(stash_y + cfg.node_radius + 1)
@@ -802,9 +802,9 @@ def test_lane_above_root_stays_in_root_branch_colour(
     assert gap_end > gap_start, (
         "test geometry broken — stash and root are too close together"
     )
-    bad_gap = _bad_pixels(gap_start, gap_end, wip_grey)
+    bad_gap = _bad_pixels(gap_start, gap_end, wip_color)
     assert not bad_gap, (
-        "bridge pipe from stash to root at lane 0 is not WIP-grey: "
+        "bridge pipe from stash to root at lane 0 is not WIP-coloured: "
         + ", ".join(
             f"y={py} rgb=({r},{g},{b}) #{name}"
             for py, r, g, b, name in bad_gap[:5]
@@ -813,13 +813,13 @@ def test_lane_above_root_stays_in_root_branch_colour(
 
     # (b) Inside the stash row, lane 0 carries a passing-through PIPE
     #     which inherits the lane's tracking colour — in this layout
-    #     that is the WIP-grey above the stash. The PIPE is therefore
+    #     that is the WIP-coloured above the stash. The PIPE is therefore
     #     grey, not main-blue.
     stash_inner_start = int(stash_y - cfg.node_radius + 1)
     stash_inner_end = int(stash_y + cfg.node_radius - 1)
-    bad_stash = _bad_pixels(stash_inner_start, stash_inner_end, wip_grey)
+    bad_stash = _bad_pixels(stash_inner_start, stash_inner_end, wip_color)
     assert not bad_stash, (
-        "PIPE at stash row lane 0 should be WIP-grey, not main-blue: "
+        "PIPE at stash row lane 0 should be WIP-coloured, not main-blue: "
         + ", ".join(
             f"y={py} rgb=({r},{g},{b}) #{name}"
             for py, r, g, b, name in bad_stash[:5]
@@ -1477,6 +1477,7 @@ def _chip_viewport_pos(widget, sha: str, display: str) -> QPoint:
     """
     chip = widget._branch_chip_rects[(sha, display)]  # noqa: SLF001
     rect = chip["rect"]
+    assert not rect.isEmpty(), f"{display} is collapsed"
     # Translate content x to widget x (the column scrolls horizontally
     # in content coordinates; the click arrives in widget coordinates).
     widget_x = rect.center().x() - widget._h_scrolls[0]  # noqa: SLF001
@@ -1503,6 +1504,14 @@ def _force_paint(widget) -> None:
     widget.update()
     QApplication.processEvents()
     widget.repaint()
+
+
+def _make_visible_feature(path: Path) -> tuple[RepositoryManager, str]:
+    """Exercise gestures on a visible chip. Refs at HEAD are grouped under +N."""
+    mgr = _make_committed_repo(path)
+    feature = mgr.repo.head.peel().parents[0]
+    mgr.repo.create_reference("refs/heads/feature", feature.id)
+    return mgr, str(feature.id)
 
 
 def _make_repo_with_feature(
@@ -1567,7 +1576,7 @@ def test_branch_chip_at_finds_chip_after_horizontal_scroll(
     """
     from src.ui.widgets.graph_panel import GraphTableWidget
 
-    mgr, _head_sha, _feature_sha = _make_repo_with_feature(tmp_git_repo)
+    mgr, feature_sha = _make_visible_feature(tmp_git_repo)
     vm = GraphViewModel(mgr)
     widget = GraphTableWidget(vm)
     widget.resize(300, 400)
@@ -1587,7 +1596,7 @@ def test_branch_chip_at_finds_chip_after_horizontal_scroll(
     _force_paint(widget)
 
     # Compute the chip's post-scroll viewport position and click there.
-    pos = _chip_viewport_pos(widget, mgr.head_commit.sha, "feature")
+    pos = _chip_viewport_pos(widget, feature_sha, "feature")
     chip = widget._branch_chip_at(pos.x(), pos.y())  # noqa: SLF001
     assert chip is not None
     assert chip["display"] == "feature"
@@ -1638,7 +1647,7 @@ def test_left_click_on_branch_chip_does_not_select_commit(
     """
     from src.ui.widgets.graph_panel import GraphTableWidget
 
-    mgr, head_sha, _feature_sha = _make_repo_with_feature(tmp_git_repo)
+    mgr, feature_sha = _make_visible_feature(tmp_git_repo)
     vm = GraphViewModel(mgr)
     widget = GraphTableWidget(vm)
     widget.resize(900, 400)
@@ -1649,7 +1658,7 @@ def test_left_click_on_branch_chip_does_not_select_commit(
         vm.refresh_graph()
     _force_paint(widget)
 
-    pos = _chip_viewport_pos(widget, head_sha, "feature")
+    pos = _chip_viewport_pos(widget, feature_sha, "feature")
     with qtbot.assertNotEmitted(vm.commit_selected, wait=200):
         qtbot.mouseClick(
             widget, Qt.MouseButton.LeftButton, pos=pos,
@@ -1671,7 +1680,7 @@ def test_double_click_on_branch_chip_emits_checkout(
     """
     from src.ui.widgets.graph_panel import GraphTableWidget
 
-    mgr, _head_sha, _feature_sha = _make_repo_with_feature(tmp_git_repo)
+    mgr, feature_sha = _make_visible_feature(tmp_git_repo)
     vm = GraphViewModel(mgr)
     widget = GraphTableWidget(vm)
     widget.resize(900, 400)
@@ -1682,7 +1691,7 @@ def test_double_click_on_branch_chip_emits_checkout(
         vm.refresh_graph()
     _force_paint(widget)
 
-    pos = _chip_viewport_pos(widget, mgr.head_commit.sha, "feature")
+    pos = _chip_viewport_pos(widget, feature_sha, "feature")
     with qtbot.waitSignal(
         widget.checkout_branch_requested, timeout=1000,
     ) as blocker:
@@ -1737,7 +1746,7 @@ def test_right_click_on_branch_chip_routes_to_branch_menu(
     """
     from src.ui.widgets.graph_panel import GraphTableWidget
 
-    mgr, head_sha, _feature_sha = _make_repo_with_feature(tmp_git_repo)
+    mgr, feature_sha = _make_visible_feature(tmp_git_repo)
     vm = GraphViewModel(mgr)
     widget = GraphTableWidget(vm)
     widget.resize(900, 400)
@@ -1766,7 +1775,7 @@ def test_right_click_on_branch_chip_routes_to_branch_menu(
     # test run forever.  No-op it so a regression fails instead of hangs.
     monkeypatch.setattr(QMenu, "exec", lambda self, *args, **kwargs: None)
 
-    pos = _chip_viewport_pos(widget, head_sha, "feature")
+    pos = _chip_viewport_pos(widget, feature_sha, "feature")
     widget._on_context_menu(pos)  # noqa: SLF001
 
     assert branch_called == ["feature"]
@@ -2622,7 +2631,7 @@ def test_drop_on_same_chip_is_ignored(
     """
     from src.ui.widgets.graph_panel import GraphTableWidget
 
-    mgr, _head_sha, _feature_sha = _make_repo_with_feature(tmp_git_repo)
+    mgr, feature_sha = _make_visible_feature(tmp_git_repo)
     vm = GraphViewModel(mgr)
     widget = GraphTableWidget(vm)
     widget.resize(900, 400)
@@ -2633,7 +2642,7 @@ def test_drop_on_same_chip_is_ignored(
         vm.refresh_graph()
     _force_paint(widget)
 
-    target_pos = _chip_viewport_pos(widget, mgr.head_commit.sha, "feature")
+    target_pos = _chip_viewport_pos(widget, feature_sha, "feature")
     mime = _make_chip_mime(widget, "feature")
     event = QDropEvent(
         target_pos,
@@ -2700,7 +2709,7 @@ def test_drag_start_threshold_keeps_short_click_quiet(
     """
     from src.ui.widgets.graph_panel import GraphTableWidget
 
-    mgr, _head_sha, _feature_sha = _make_repo_with_feature(tmp_git_repo)
+    mgr, feature_sha = _make_visible_feature(tmp_git_repo)
     vm = GraphViewModel(mgr)
     widget = GraphTableWidget(vm)
     widget.resize(900, 400)
@@ -2713,7 +2722,7 @@ def test_drag_start_threshold_keeps_short_click_quiet(
 
     # Press on the "feature" chip, then nudge the cursor by 2 px —
     # well below the 6-px drag threshold.
-    pos = _chip_viewport_pos(widget, mgr.head_commit.sha, "feature")
+    pos = _chip_viewport_pos(widget, feature_sha, "feature")
     press_event = QMouseEvent(
         QEvent.Type.MouseButtonPress,
         pos,
@@ -2775,7 +2784,7 @@ def test_release_clears_drag_press_state(
     """
     from src.ui.widgets.graph_panel import GraphTableWidget
 
-    mgr, _head_sha, _feature_sha = _make_repo_with_feature(tmp_git_repo)
+    mgr, feature_sha = _make_visible_feature(tmp_git_repo)
     vm = GraphViewModel(mgr)
     widget = GraphTableWidget(vm)
     widget.resize(900, 400)
@@ -2786,7 +2795,7 @@ def test_release_clears_drag_press_state(
         vm.refresh_graph()
     _force_paint(widget)
 
-    pos = _chip_viewport_pos(widget, mgr.head_commit.sha, "feature")
+    pos = _chip_viewport_pos(widget, feature_sha, "feature")
     press_event = QMouseEvent(
         QEvent.Type.MouseButtonPress,
         pos,
@@ -2824,7 +2833,7 @@ def test_begin_chip_drag_uses_correct_mime_types(
     """
     from src.ui.widgets.graph_panel import GraphTableWidget
 
-    mgr, _head_sha, _feature_sha = _make_repo_with_feature(tmp_git_repo)
+    mgr, feature_sha = _make_visible_feature(tmp_git_repo)
     vm = GraphViewModel(mgr)
     widget = GraphTableWidget(vm)
     widget.resize(900, 400)
@@ -2835,7 +2844,7 @@ def test_begin_chip_drag_uses_correct_mime_types(
         vm.refresh_graph()
     _force_paint(widget)
 
-    chip = widget._branch_chip_rects[(mgr.head_commit.sha, "feature")]  # noqa: SLF001
+    chip = widget._branch_chip_rects[(feature_sha, "feature")]  # noqa: SLF001
     captured: list[QMimeData] = []
 
     class _StubDrag:
@@ -2902,7 +2911,7 @@ def test_full_qdrag_drops_on_target_chip(
     """
     from src.ui.widgets.graph_panel import GraphTableWidget
 
-    mgr, _head_sha, _feature_sha = _make_repo_with_feature(tmp_git_repo)
+    mgr, feature_sha = _make_visible_feature(tmp_git_repo)
     vm = GraphViewModel(mgr)
     widget = GraphTableWidget(vm)
     widget.resize(900, 400)
@@ -2919,7 +2928,7 @@ def test_full_qdrag_drops_on_target_chip(
     assert widget.acceptDrops() is True
 
     # Compute the press and drop positions on the chips.
-    press_pos = _chip_viewport_pos(widget, mgr.head_commit.sha, "feature")
+    press_pos = _chip_viewport_pos(widget, feature_sha, "feature")
     drop_pos = _chip_viewport_pos(widget, mgr.head_commit.sha, "main")
 
     # Press on the "feature" chip.

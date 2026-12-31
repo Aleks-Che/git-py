@@ -97,10 +97,15 @@ def test_offline_status_survives_drag_relayout_theme_change_and_branch_refresh(q
         apply_theme(qapp, previous)
         qapp.setPalette(palette)
         qapp.setStyleSheet(sheet)
-    bar._show_tabs_menu()
+    bar.resize(340, bar.height())
+    assert tabs.isTabVisible(0) and not tabs.isTabVisible(1)
+    bar._more_btn.click()
     menu = bar.findChild(QMenu)
-    assert menu.actions()[1].text().endswith("&&more · Offline")
+    assert len(menu.actions()) == 1
+    assert menu.actions()[0].text().endswith("&&more · Offline")
+    menu.actions()[0].trigger()
     menu.close()
+    assert vm.active_tab is remote and tabs.isTabVisible(1)
 
 
 @pytest.mark.parametrize("block", ["busy", "clone", "locked"])

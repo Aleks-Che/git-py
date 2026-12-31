@@ -39,16 +39,26 @@ def test_worktree_branch_has_visible_tree_before_name_and_in_popup(
     image.fill(Qt.GlobalColor.transparent)
     painter = QPainter(image)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    widget._draw_branch_column(painter, widget._cfg.header_height, 0, widget.width())
+    widget._draw_branch_column(painter, widget._cfg.header_height, *widget._col_ranges()[0])
     painter.end()
     rect = chip["rect"]
-    icon_left = rect.left() + 5
-    pixels = [image.pixelColor(x, y) for x in range(icon_left, icon_left + 10)
-              for y in range(rect.center().y() - 5, rect.center().y() + 6)]
-    assert sum(min(c.red(), c.green(), c.blue()) > 200 for c in pixels) >= 8
+    icon_left = rect.left() + 8
+    pixels = [image.pixelColor(x, y) for x in range(icon_left, icon_left + 14)
+              for y in range(rect.center().y() - 7, rect.center().y() + 7)]
+    fill = image.pixelColor(rect.left() + 3, rect.center().y())
+    assert sum(abs(c.lightness() - fill.lightness()) > 50 for c in pixels) >= 8
     # Overflow measurement includes the same slot, keeping long names reachable.
     row = next(row for row in widget._rows if row["sha"] == str(tip))
-    assert widget._measure_branch_row(row["branch_refs"], widget.fontMetrics()) == rect.width() + 6
+    measured = widget._measure_branch_row(row["branch_refs"], widget.fontMetrics())
+    assert measured >= rect.width() + 6
+    bar = widget._h_scrollbars[0]
+    if measured > rect.width() + 6:
+        assert bar.maximum() > 0
+        bar.setValue(bar.maximum())
+        widget.grab()
+        expanded = widget._branch_chip_rects[(str(tip), branch)]["rect"]
+        assert measured == expanded.width() + 6
+        bar.setValue(0)
 
     # A second branch collapses the row; the popup must retain the marker.
     repo.create_branch("zz-same-commit", repo.head.peel())

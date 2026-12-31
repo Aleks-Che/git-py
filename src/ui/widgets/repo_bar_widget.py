@@ -546,11 +546,11 @@ class RepoBarWidget(QWidget):
         layout.addStretch()
         self._more_btn = QPushButton(self)
         self._more_btn.setObjectName("repo-more-btn")
-        self._more_btn.setFixedHeight(28)
+        self._more_btn.setFixedSize(56, 28)
         self._more_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
         self._more_btn.setIconSize(QSize(14, 14))
-        self._more_btn.setAccessibleName("All repository tabs")
-        self._more_btn.setToolTip("All repository tabs")
+        self._more_btn.setAccessibleName("Hidden repository tabs")
+        self._more_btn.setToolTip("Hidden repository tabs")
         self._more_btn.clicked.connect(self._show_tabs_menu)
         layout.addWidget(self._more_btn)
 
@@ -619,10 +619,11 @@ class RepoBarWidget(QWidget):
         widths = [tabs.tabSizeHint(i).width() for i in range(tabs.count())]
         layout = self.layout()
         available = self.contentsRect().marginsRemoved(layout.contentsMargins()).width()
-        available -= self._add_btn.width() + 28 + 3 * layout.spacing()
+        available -= self._add_btn.width() + layout.spacing()
         start, stop = 0, len(widths)
-        if sum(widths) > available and widths:
-            available -= 28  # Overflow count beside the chevron.
+        # Reserve the picker only if the tabs cannot fit without it.
+        if len(widths) > 1 and sum(widths) > available:
+            available -= self._more_btn.width() + layout.spacing()
             start = max(0, min(self._vm.active_index, len(widths) - 1))
             stop = start + 1
             available -= widths[start]
@@ -634,7 +635,7 @@ class RepoBarWidget(QWidget):
                 stop += 1
         hidden = len(widths) - (stop - start)
         self._more_btn.setText(f"+{hidden}" if hidden else "")
-        self._more_btn.setFixedWidth(56 if hidden else 28)
+        self._more_btn.setVisible(hidden > 0)
         # Hiding the old current tab would otherwise activate an arbitrary
         # neighbour, potentially opening a dormant SSH session.
         with QSignalBlocker(tabs):
@@ -823,7 +824,6 @@ class RepoBarWidget(QWidget):
         self._hovered_tab = -1
         keys = {tab.key for tab in self._vm.entries}
         self._branches = {k: vm for k, vm in self._branches.items() if k in keys}
-        self._more_btn.setEnabled(bool(keys))
         self._tab_bar.setVisible(bool(keys))
         self._updating_tab_bar = True
         self._tab_bar.blockSignals(True)
@@ -905,16 +905,18 @@ class RepoBarWidget(QWidget):
         self.add_requested.emit()
 
     def _show_tabs_menu(self) -> None:
+        if self._more_btn.isHidden():
+            return
         menu = QMenu(self)
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         for index, tab in enumerate(self._vm.entries):
+            if self._tab_bar.isTabVisible(index):
+                continue
             label = self._tab_bar.tabButton(index, QTabBar.ButtonPosition.LeftSide)
             title = self._tab_bar.accessibleTabName(index) if tab.target else tab.path
             if not tab.target and label.branch:
                 title += f" · {label.branch}"
             action = menu.addAction(title.replace("&", "&&"))
-            action.setCheckable(True)
-            action.setChecked(tab is self._vm.active_tab)
             action.triggered.connect(lambda checked=False, t=tab: self._select_entry(t))
         pos = QPoint(self._more_btn.width() - menu.sizeHint().width(), self._more_btn.height())
         menu.popup(self._more_btn.mapToGlobal(pos))

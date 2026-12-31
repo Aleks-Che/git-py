@@ -81,7 +81,8 @@ def _switch(qtbot, window, index):
         menu = QApplication.activePopupWidget()
         assert isinstance(menu, QMenu)
         try:
-            action = menu.actions()[index]
+            hidden = [i for i in range(tabs.count()) if not tabs.isTabVisible(i)]
+            action = menu.actions()[hidden.index(index)]
             qtbot.mouseClick(menu, _LEFT, pos=menu.actionGeometry(action).center())
         finally:
             menu.close()

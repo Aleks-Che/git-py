@@ -148,6 +148,26 @@ def test_snapshot_groups_branches_and_worker_options(qtbot, interactive_history,
     assert vm.tab is vm.snapshot is vm.commit is vm.preview is None
 
 
+@pytest.mark.parametrize("session", [{"graph_history_limit": 1}], indirect=True)
+def test_reveal_hidden_graph_parent_in_same_ssh_snapshot(qtbot, interactive_history, session):
+    _, git = interactive_history
+    history = git("rev-list", "HEAD").splitlines()
+    vm = session.vm
+    vm.activate(_TAB)
+    qtbot.waitUntil(session.idle)
+    assert len(vm.snapshot.rows) == 1
+    git("commit", "--allow-empty", "-qm", "outside the snapshot")
+    scrolled = []
+    vm.graph.scroll_to_commit_requested.connect(scrolled.append)
+    vm.graph.reveal_commit(history[-1])
+    qtbot.waitUntil(session.idle, timeout=10000)
+    assert not session.errors
+    assert [row["sha"] for row in vm.snapshot.rows] == history
+    assert vm.commit.sha == history[-1]
+    assert scrolled == [history[-1]]
+    assert all(c.worker != get_ident() and c._closed for c in session.clients)
+
+
 def test_history_pages_pin_tips_until_refresh(qtbot, interactive_history, session):
     _, git = interactive_history
     history = git("rev-list", "HEAD").splitlines()

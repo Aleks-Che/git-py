@@ -190,8 +190,9 @@ def test_delayed_local_load_cannot_repopulate_session_after_dispose(
     assert errors == [] and committed_repo.is_open
 
 
-def test_close_on_busy_signal_waits_for_graph_reader_registration(
-    registry, committed_repo, make_commit, qtbot, monkeypatch,
+@pytest.mark.parametrize("when", ["busy-signal", "reading"])
+def test_close_cancels_pending_graph_page_or_drains_active_reader(
+    registry, committed_repo, make_commit, qtbot, monkeypatch, when,
 ):
     make_commit("another", parents=[committed_repo.repo.head.target])
     session = registry.get_or_create(committed_repo.path)
@@ -203,7 +204,8 @@ def test_close_on_busy_signal_waits_for_graph_reader_registration(
     drained, errors = [], []
     session.drained.connect(lambda: drained.append(True))
     session.vm.error_occurred.connect(errors.append)
-    session.busy_changed.connect(lambda busy: busy and session.dispose())
+    if when == "busy-signal":
+        session.busy_changed.connect(lambda busy: busy and session.dispose())
 
     def block(*args, **kwargs):
         entered.set()
@@ -213,12 +215,18 @@ def test_close_on_busy_signal_waits_for_graph_reader_registration(
     monkeypatch.setattr(type(graph), "_compute_graph", block)
     try:
         graph.load_more_commits()
-        assert session.closed and not drained
-        qtbot.waitUntil(entered.is_set)
-        assert not drained and isValid(graph)
+        if when == "reading":
+            qtbot.waitUntil(entered.is_set)
+            assert graph._page_loader.has_workers
+            assert session.dispose()
+        else:
+            # LatestWorker honours cancellation by a synchronous busy listener.
+            assert not graph._page_loader.has_workers
+        assert session.closed and not drained and isValid(graph)
     finally:
         release.set()
     qtbot.waitUntil(lambda: not isValid(graph))
+    assert entered.is_set() == (when == "reading")
     assert drained == [True] and not errors
 
 

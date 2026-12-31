@@ -65,9 +65,9 @@ def test_idle_branch_keeps_chip_color_without_recoloring_history(qtbot, committe
         for sha, name in ((str(base.id), "redesign"), (str(tip), "dev")):
             rect = widget._branch_chip_rects[(sha, name)]["rect"]
             # Left padding is inside the solid fill, away from text and icons.
-            assert image.pixelColor(rect.left() + 3, rect.center().y()) == QColor(
-                BRANCH_PALETTE[_pick_branch_color(name)]
-            )
+            lane = QColor(widget._theme.branch_colors[_pick_branch_color(name)])
+            fill, _ = widget._theme.ref_colors(lane)
+            assert image.pixelColor(rect.left() + 3, rect.center().y()) == fill
         widget.close()
 
     assert repo.head.target == tip
@@ -133,9 +133,13 @@ def test_merged_dev_leaves_main_trunk_blue_at_fork(qtbot, committed_repo, head_n
     x_dev = int(widget._lane_x(by_sha[dev_shas[0]]["lane"], lane_width))
     y_fork = int(widget._row_y(rows.index(fork)) + cfg.row_height / 2)
     assert x_dev > x_main
+    blue = QColor(widget._theme.branch_colors[_pick_branch_color("main")])
+    green = QColor(widget._theme.branch_colors[_pick_branch_color("dev")])
     for offset in (-cfg.node_radius - 3, cfg.node_radius + 3):
         assert image.pixelColor(x_main, int(y_fork + offset)) == blue
-    assert image.pixelColor((x_main + x_dev) // 2, y_fork) == green
+    # A neighbouring lane now curves into the fork across the upper half of the row.
+    mid = (x_main + x_dev) // 2
+    assert any(image.pixelColor(mid, y) == green for y in range(y_fork - 20, y_fork + 1))
     assert str(repo.lookup_branch("main").target) == merge_sha
     assert str(repo.lookup_branch("dev").target) == dev_shas[-1]
     widget.close()

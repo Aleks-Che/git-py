@@ -11,6 +11,15 @@ from PySide6.QtWidgets import QApplication
 
 from src.core.graph_v2 import BRANCH_PALETTE
 
+# Preserve the layout's colour indices but give thin lines enough contrast on charcoal.
+_DARK_LANES = (
+    "#4DD7A2", "#62B3FF", "#FF8585", "#FFBE60", "#BC99FF", "#50D4DB", "#F287C5", "#78D0B7",
+    "#FF9F65", "#ADBDCC", "#C9A1FF", "#A2D566", "#C0D46D", "#72CAFF", "#F99084", "#F8CE66",
+    "#E69DF5", "#4CD1F0", "#FA8BBC", "#87D397", "#F5A77D", "#9DB8E6", "#DB95E0", "#77DB8A",
+    "#50C5D8", "#FF9174", "#DBBE7B", "#94A1FF", "#65C2F3", "#F1BB7D", "#F88FA7", "#FFA383",
+    "#D9CB76", "#45D6B0", "#EE88C8", "#DBAD91", "#70B7F5", "#CAAEF0", "#F2A67B", "#94D881",
+)
+
 
 @dataclass(frozen=True)
 class ActionColors:
@@ -95,8 +104,12 @@ class Theme:
     diff_font_size: int = 0
 
     def ref_colors(self, lane: QColor) -> tuple[QColor, str]:
-        """Tint the built-in light labels while keeping custom and dark fills exact."""
-        if self.name == "light" and lane.name().upper() in _LIGHT_LANES:
+        """Tint labels for built-in palettes and keep custom colours exact."""
+        if self.name == "dark" and self.branch_colors == _DARK_LANES:
+            fill = QColor(*(round(30 * 0.86 + v * 0.14) for v in lane.getRgb()[:3]))
+            ink = QColor(*(round(255 * 0.18 + v * 0.82) for v in lane.getRgb()[:3]))
+            return fill, ink.name()
+        if self.name == "light" and self.branch_colors == _LIGHT_LANES:
             fill = QColor(*(round(255 * 0.66 + v * 0.34) for v in lane.getRgb()[:3]))
             return fill, lane.darker(200).name()
         return lane, contrast_text(lane)
@@ -131,9 +144,9 @@ DARK_THEME = Theme(
 
     graph_selection="#FFFFFF",
     graph_edge="#343434",
-    graph_wip="#505050",
-    graph_stash="#D4A259",
-    graph_header="#1E1E2E", graph_hover="#1A2744", graph_selected="#2A4370",
+    graph_wip="#6AB9FF",
+    graph_stash="#F2B84E",
+    graph_header="#252526", graph_hover="#2A3038", graph_selected="#263E61",
     link="#75BFFF", success="#8BD29A", danger="#FF9B94", warning="#FFDA92",
     bg_added="#1A4020", bg_removed="#402020", bg_changed="#40311E", bg_info="#1A3040",
     bg_added_strong="#226F3A", bg_removed_strong="#893039", bg_info_strong="#234F73",
@@ -145,6 +158,7 @@ DARK_THEME = Theme(
                          row_fills=("#E8685A", "#ED7A6E")),
     commit_bg="#007ACC",
     stash_text="#D9C4FF", stash_hover="#403558",
+    branch_colors=_DARK_LANES,
 )
 
 
@@ -166,7 +180,7 @@ LIGHT_THEME = Theme(
     bg_selected_inactive="#DAE6F3", border="#BFCBDC", border_focus="#115DA4",
     text="#192639", text_dim="#465870", text_disabled="#697584", text_on_accent="#FFFFFF",
     accent="#145FA3", accent_hover="#0D518E", accent_pressed="#0A4374",
-    graph_selection="#367ECC", graph_edge="#97A8BB", graph_wip="#748AA5",
+    graph_selection="#367ECC", graph_edge="#97A8BB", graph_wip="#2375B8",
     graph_stash="#BB8525", graph_header="#E7EDF5", graph_hover="#EFF5FC",
     graph_selected="#D4E7FB", link="#105598", success="#146537", danger="#A62A36",
     warning="#834908", bg_added="#DEF5E6", bg_removed="#FDE6E5", bg_changed="#FFF0CF",

@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import pytest
 from PySide6.QtGui import QImage, QPainter
-from src.core.graph_v2 import BRANCH_PALETTE
 from src.ui.widgets import graph_panel as gp
 
 LANE_W = 30.0
@@ -315,7 +314,7 @@ def test_bridge_below_green_cell_stays_green(qapp) -> None:
         _mk_row("b" * 40, 0, 5, [{"t": gp._T_CROSS, "c": 5, "p": 0, "d": -1}]),
     ]
     color = _bridge_pixel(panel)
-    expected = gp.QColor(BRANCH_PALETTE[0])
+    expected = gp.QColor(panel._theme.branch_colors[0])
     assert color.rgb() == expected.rgb(), (
         f"bridge below a green cell painted {color.name()}, expected {expected.name()}"
     )
@@ -333,7 +332,7 @@ def test_bridge_below_coloured_cell_keeps_colour(qapp) -> None:
         _mk_row("b" * 40, 0, 5, [{"t": gp._T_CROSS, "c": 5, "p": 0, "d": -1}]),
     ]
     color = _bridge_pixel(panel)
-    expected = gp.QColor(BRANCH_PALETTE[3])
+    expected = gp.QColor(panel._theme.branch_colors[3])
     assert color.rgb() == expected.rgb(), (
         f"bridge below a c=3 cell painted {color.name()}, expected {expected.name()}"
     )

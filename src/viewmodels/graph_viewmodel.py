@@ -680,6 +680,7 @@ class GraphViewModel(QObject):
         if rows:
             rows[0]["branch_worktrees"] = branch_worktrees
             rows[0]["current_branch"] = head_shorthand or ""
+            rows[0]["head_sha"] = head_target or ""
             rows[0]["branch_priorities"] = GraphViewModel._branch_priorities(
                 branches, history, head_target,
             )

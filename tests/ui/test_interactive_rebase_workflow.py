@@ -96,6 +96,8 @@ def test_from_graph_through_editor_and_external_resolution_to_exact_history(
                      pos=panel._files.visualItemRect(panel._files.item(0)).center())
     editor = window._conflict_editor
     assert window._graph_stack.currentWidget() is editor
+    qtbot.waitUntil(lambda: editor.viewmodel.snapshot is not None)
+    assert editor.viewmodel.snapshot.path == "one"
     editor.set_result_text("resolved in app\n")
     editor._on_mark_resolved()
     _idle(qtbot, window)

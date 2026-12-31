@@ -386,8 +386,11 @@ class SessionRefresh:
             finally:
                 worker_manager.close()
 
-        def current():
-            return (isValid(self) and revision == self._worktree_refresh_revision
+        def current(*, status_published: bool = False):
+            # Publishing this poll's status emits file_changes_changed synchronously,
+            # advancing the revision once. Any further change supersedes this poll.
+            expected = revision + int(status_published)
+            return (isValid(self) and expected == self._worktree_refresh_revision
                     and snapshot_revision == self._snapshots.revision)
 
         def apply(result):
@@ -401,11 +404,13 @@ class SessionRefresh:
                 panel.apply_status_data(changes, staged, snapshot.raw_status)
             elif snapshot.line_stats_version != self._worktree_line_stats_version:
                 panel.refresh_line_stats()
+            if not current(status_published=changed):
+                return
             self._worktree_line_stats_version = snapshot.line_stats_version
             if branches is not None:
                 branch_panel._apply_branch_data(branches)
-            if not current():
-                return
+                if not current(status_published=changed):
+                    return
             if rows is not None:
                 self._graph_view_model.graph_updated.emit(rows)
             if graph_error is not None:

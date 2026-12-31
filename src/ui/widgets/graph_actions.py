@@ -37,10 +37,7 @@ class GraphActionsMixin:
                 return
             # Right-click outside the range collapses the selection to
             # the clicked row (predictable escape from multi-select).
-            self._selected_shas = [sha]
-            self._selection_anchor = sha
-            self._selected_sha = sha
-            self.update()
+            self.set_selected_sha(sha)
         row_data = self._row_by_sha(sha)
         kind = _row_kind(row_data) if row_data else "commit"
 

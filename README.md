@@ -67,9 +67,14 @@ tag creation.
 
 ### Commits and changes
 
-- **Commit graph.** Follow color-coded branch lines, branch and tag labels, work in
-  progress (WIP), and stashes. Press `Ctrl+K` to open the command palette or `Ctrl+F`
-  to search the history.
+- **Commit graph.** Branches and tags appear to the left of the graph. In a narrow
+  panel they move below the commit message. A diamond marks a merge. Click a
+  branch label in a local repository to highlight its ancestors, press `Esc` to
+  clear the highlight, or click `+N` to see the other branches at that commit.
+- **History navigation.** Use `↑` and `↓` to select a row. The footer shows the
+  selected commit and lets you jump to a parent or `HEAD`. Its arrows page
+  through history. The range excludes WIP and stashes. Press `Ctrl+F` to search
+  history or `Ctrl+K` to open the command palette.
 - **Preparing a commit.** Select the WIP row to open `Changes`. The two lists
   show added and removed lines separately for staged and unstaged changes.
   Click a file to see its diff. Use `+` to stage it or `−` to unstage it.

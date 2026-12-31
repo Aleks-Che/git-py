@@ -586,6 +586,7 @@ class RepositoryPageWidget(QMainWindow, RepositoryActionsMixin):
         self._graph_table = GraphTableWidget(
             self._main_vm.graph_view_model(), comparison=self._comparison,
             worktrees=self._main_vm.worktrees,
+            commit_panel=self._main_vm.commit_panel_view_model(),
         )
         self._graph_table.comparison_start_requested.connect(self._select_comparison_start)
         self._graph_table.compare_commits_requested.connect(self._compare_commits)
@@ -2089,7 +2090,8 @@ class RepositoryPageWidget(QMainWindow, RepositoryActionsMixin):
             or load_graph_column_widths(self._config, path)
         )
         positions = self._default_graph_dividers
-        if widths is not None and sum(widths) >= 300:
+        # Older versions persisted the original defaults even without a manual resize.
+        if widths and widths[0] >= 80 and widths[1] >= 60 and widths != [180, 320, 100]:
             positions = [widths[0], widths[0] + widths[1]]
         self._graph_table.set_divider_positions(positions)
 
@@ -2119,8 +2121,9 @@ class RepositoryPageWidget(QMainWindow, RepositoryActionsMixin):
             self._remote_panel.set_tab(tab)
             positions = (load_ssh_graph_dividers(self._graph_layout_updates, tab.key)
                          or load_ssh_graph_dividers(self._config, tab.key))
-            if positions:
-                self._remote_panel._graph.set_divider_positions(positions)
+            if not positions or positions == [160, 320]:
+                positions = self._default_graph_dividers
+            self._remote_panel._graph.set_divider_positions(positions)
             self._panels.setCurrentWidget(self._remote_panel)
             self._action_view_terminal.setChecked(False)
             # A hidden tab still reserves the local shell's minimum height.

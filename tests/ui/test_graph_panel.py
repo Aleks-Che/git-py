@@ -48,6 +48,28 @@ def _make_panel(
     return panel, vm
 
 
+def test_parent_outside_window_reveals_commit_and_returns_to_head(qtbot, tmp_git_repo):
+    manager = _make_linear_repo(tmp_git_repo, 6)
+    graph = GraphViewModel(manager, history_limit=2)
+    table = GraphTableWidget(graph)
+    qtbot.addWidget(table)
+    table.resize(780, 410)
+    table.show()
+    graph.commit_revealed.connect(table.set_selected_sha)
+    graph.refresh_graph()
+    head, second = table._rows
+    assert head["head_sha"] == head["sha"]
+    table.set_selected_sha(second["sha"])
+    target = second["parents"][0]
+    assert target not in table._row_indices
+    with qtbot.waitSignal(graph.commit_revealed) as signal:
+        table._footer.parent_buttons[0].click()
+    assert signal.args == [target]
+    assert table.selected_sha() == target and target in table._row_indices
+    table._footer.head.click()
+    assert table.selected_sha() == head["sha"]
+
+
 def test_divider_reuses_measurements_until_content_or_font_changes(qtbot, monkeypatch):
     vm = GraphViewModel()
     panel = GraphTableWidget(vm)

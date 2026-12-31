@@ -96,7 +96,7 @@ def test_active_badge_follows_selection_without_moving_tab_edges(
         assert tabs.tabRect(0) == before
         assert "main · Working" in tabs.tabToolTip(0)
         assert 0 < bar._add_btn.x() - tabs.geometry().right() <= 8
-        assert bar._more_btn.x() > bar._add_btn.geometry().right()
+        assert not bar._more_btn.isVisible()
     finally:
         apply_theme(qapp, previous)
         qapp.setPalette(palette)
@@ -115,8 +115,9 @@ def test_picker_reveals_whole_tabs_and_keyboard_reaches_hidden_neighbours(qtbot,
     bar.show()
     qtbot.waitExposed(bar)
     tabs = bar._tab_bar
-    hidden = sum(not tabs.isTabVisible(i) for i in range(6))
-    assert hidden > 0 and bar._more_btn.text() == f"+{hidden}"
+    hidden = [tab.path for i, tab in enumerate(vm.entries) if not tabs.isTabVisible(i)]
+    assert hidden and bar._more_btn.text() == f"+{len(hidden)}"
+    assert bar._more_btn.isVisible() and bar._more_btn.x() > bar._add_btn.geometry().right()
     assert tabs.isTabVisible(5) and not tabs.isTabVisible(0)
     # Pressing the penultimate tab must not slide a different one under
     # the pointer while Qt is waiting to see if the user starts a drag.
@@ -126,7 +127,7 @@ def test_picker_reveals_whole_tabs_and_keyboard_reaches_hidden_neighbours(qtbot,
     assert vm.active_index == 4 and tabs.tabRect(4) == before
     qtbot.mouseClick(bar._more_btn, Qt.MouseButton.LeftButton)
     menu = bar.findChild(QMenu)
-    assert len(menu.actions()) == 6 and menu.actions()[4].isChecked()
+    assert [action.text() for action in menu.actions()] == [p.replace("&", "&&") for p in hidden]
     menu.actions()[0].trigger()
     menu.close()
     assert vm.active_index == tabs.currentIndex() == 0
@@ -139,8 +140,30 @@ def test_picker_reveals_whole_tabs_and_keyboard_reaches_hidden_neighbours(qtbot,
         )
     bar.resize(1800, 42)
     qtbot.waitUntil(lambda: tabs.rect().contains(tabs.tabRect(5)))
-    assert not bar._more_btn.text()
+    assert not bar._more_btn.isVisible()
     assert all(tabs.isTabVisible(i) for i in range(6))
+
+
+def test_picker_uses_space_only_when_tabs_overflow(qtbot, tmp_path):
+    vm = RepoTabViewModel()
+    bar = RepoBarWidget(vm)
+    qtbot.addWidget(bar)
+    bar.resize(900, 42)
+    bar.show()
+    qtbot.waitExposed(bar)
+    assert not bar._more_btn.isVisible()
+    vm.add_tab(str(tmp_path / "first"))
+    vm.add_tab(str(tmp_path / "second"))
+    fit_width = bar.sizeHint().width()
+    bar.resize(fit_width - 1, bar.height())
+    assert bar._more_btn.isVisible() and bar._more_btn.text() == "+1"
+    bar.resize(fit_width, bar.height())
+    assert not bar._more_btn.isVisible()
+    assert all(bar._tab_bar.isTabVisible(i) for i in range(2))
+    vm.add_tab(str(tmp_path / "third"))
+    assert bar._more_btn.isVisible()
+    vm.remove_tab(2)
+    assert not bar._more_btn.isVisible()
 
 
 def test_relayout_fits_long_branch_and_preserves_selection_progress_and_close(qtbot, tmp_path):

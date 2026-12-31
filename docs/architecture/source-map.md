@@ -232,7 +232,8 @@
 | [search_bar.py](../../src/ui/widgets/search_bar.py) | поиск коммитов |
 | [remote_repository_panel.py](../../src/ui/widgets/remote_repository_panel.py) | ссылки, граф, изменения и diff по SSH |
 | [remote_files_widget.py](../../src/ui/widgets/remote_files_widget.py) | файлы и блоки изменений SSH-вкладки |
-| [graph_panel.py](../../src/ui/widgets/graph_panel.py) | активный GraphTableWidget и BranchStackPopup |
+| [graph_panel.py](../../src/ui/widgets/graph_panel.py) | отрисовка видимых строк, меток и связей, подсветка предков и список веток |
+| [graph_footer.py](../../src/ui/widgets/graph_footer.py) | сведения о выбранной строке, диапазон коммитов, переходы к родителям и HEAD |
 | [graph_actions.py](../../src/ui/widgets/graph_actions.py) | действия меню и жесты графа |
 | [graph_widget.py](../../src/ui/widgets/graph_widget.py) | прежний GraphWidget для совместимости |
 | [left_panel.py](../../src/ui/widgets/left_panel.py) | дерево веток, тегов, stash и контекстные действия |

@@ -156,6 +156,8 @@ def test_mailbox_conflicts_then_reopen_and_abort(qtbot, patch_mailbox, tmp_path)
     assert not window._action_push.isEnabled()
     panel.resolve_requested.emit("one")
     editor = window._conflict_editor
+    qtbot.waitUntil(lambda: editor.viewmodel.snapshot is not None)
+    assert editor.viewmodel.snapshot.path == "one"
     editor.set_result_text("resolved in app\n")
     editor._on_mark_resolved()
     _idle(qtbot, window)

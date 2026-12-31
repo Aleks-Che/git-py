@@ -68,7 +68,7 @@ def _pixel(image, x, y):
     return image.pixelColor(round(x * scale), round(y * scale))
 
 
-def test_uncommitted_circle_shows_the_row_background_through_its_center(qtbot, qapp):
+def test_uncommitted_circle_has_a_plus_and_shows_row_highlight(qtbot, qapp):
     rows = _rows(3)
     rows[0].update(
         sha="WIP", commit=None, is_uncommitted=True, color_index=UNCOMMITTED_COLOR_INDEX,
@@ -82,28 +82,34 @@ def test_uncommitted_circle_shows_the_row_background_through_its_center(qtbot, q
         x = int(table._column_left_x())
         y = int(table._row_y(0) + cfg.row_height / 2)
         table.set_selected_sha(None)
-        table._hovered_sha = "WIP"
+        table._set_hover("WIP", None)
+        qtbot.waitUntil(lambda: table._hover_motion.currentValue() == 1)
         for selected in (False, True):
             if selected:
                 qtbot.mouseClick(table, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
                 assert table.selected_sha() == "WIP"
+                qtbot.waitUntil(lambda: table._press_motion.currentValue() == 0)
             image = table.grab().toImage()
             bg = QColor(theme.graph_selected if selected else theme.graph_hover)
             assert _pixel(image, 460, y) == bg
-            for dx, dy in ((0, 0), (0, -8), (0, 8), (-9, 0), (9, 0)):
-                assert _pixel(image, x + dx, y + dy) == bg
-            rim = QColor(theme.graph_selection if selected else theme.graph_wip)
+            assert _pixel(image, x - 3, y - 3) == bg
+            assert _pixel(image, x, y) != bg
+            assert _pixel(image, x, y + 2) != bg
+            assert _pixel(image, x + 2, y) != bg
+            rim = QColor(theme.graph_wip)
             # At fractional scales the outermost pixel may be antialiased.
             assert any(
                 _pixel(image, x + dx, y + dy) == rim
                 for dx in (cfg.wip_node_radius - 1, cfg.wip_node_radius)
                 for dy in range(-4, 5)
             )
-            assert _pixel(image, x, y + cfg.row_height // 2) == QColor(theme.graph_wip)
+            mid = y + cfg.row_height // 2
+            assert _pixel(image, x, mid) == QColor(theme.graph_wip)
+            assert _pixel(image, x, mid - 4) != QColor(theme.graph_wip)
 
 
 @pytest.mark.parametrize("index", [0, 2, 4])
-def test_stash_shows_row_highlight_and_keeps_its_lane_color(qtbot, qapp, index):
+def test_stash_has_archive_marker_and_keeps_its_lane_color(qtbot, qapp, index):
     rows = _rows(4)
     rows[1]["commit"]["kind"] = "stash"
     rows[1].update(
@@ -122,33 +128,37 @@ def test_stash_shows_row_highlight_and_keeps_its_lane_color(qtbot, qapp, index):
         image = table.grab().toImage()
         lane = _pixel(image, x, line_y)
         assert lane == QColor(theme.branch_colors[index])
-        assert all(_pixel(image, x, y + dy) == lane for dy in (-3, 0, 3))
+        archive = QColor(theme.graph_stash)
+        assert _pixel(image, x, y) == QColor(theme.bg)
         ring_x = x + cfg.wip_node_radius - 1
-        assert _pixel(image, ring_x, y + 2) == lane
+        assert _pixel(image, ring_x, y + 2) == archive
 
-        table._hovered_sha = "1"
+        table._set_hover("1", None)
+        qtbot.waitUntil(lambda: table._hover_motion.currentValue() == 1)
         image = table.grab().toImage()
-        assert _pixel(image, x, y - 7) == QColor(theme.graph_hover)
-        assert _pixel(image, x, y) == lane
+        assert _pixel(image, x, y) == QColor(theme.graph_hover)
+        assert _pixel(image, ring_x, y + 2) == archive
 
         qtbot.mouseClick(table, Qt.MouseButton.LeftButton, pos=QPoint(x, y))
         assert table.selected_sha() == "1"
+        qtbot.waitUntil(lambda: table._press_motion.currentValue() == 0)
         image = table.grab().toImage()
         background = _pixel(image, 460, y)
         assert background == QColor(theme.graph_selected)
-        for dx, dy in ((0, -7), (0, 7), (-8, 0), (8, 0)):
-            assert _pixel(image, x + dx, y + dy) == background
-        assert all(_pixel(image, x, y + dy) == lane for dy in (-3, 0, 3))
-        assert _pixel(image, ring_x, y + 2) == lane
+        assert _pixel(image, x, y) == background
+        assert _pixel(image, x - 3, y - 2) != background
+        assert _pixel(image, ring_x, y + 2) == archive
+        assert _pixel(image, x + 9, y) != background
         assert _pixel(image, x, line_y) == lane
-        table._hovered_sha = None
+        table._set_hover(None, None)
+        qtbot.waitUntil(lambda: table._hover_motion.currentValue() == 1)
         table.set_selected_sha("2")
         image = table.grab().toImage()
-        assert _pixel(image, x, y) == lane
-        assert _pixel(image, x, y - 7) == QColor(theme.bg)
+        assert _pixel(image, ring_x, y + 2) == archive
+        assert _pixel(image, x, y) == QColor(theme.bg)
 
 
-def test_light_branch_tag_and_popup_share_a_paler_fill_than_the_lane(qtbot, qapp):
+def test_light_branch_tag_and_popup_have_paler_fills_than_the_lane(qtbot, qapp):
     table = _graph(qtbot, GraphTableWidget, _rows())
     table.set_divider_positions([280, 500])
     apply_theme(qapp, LIGHT_THEME)
@@ -162,7 +172,9 @@ def test_light_branch_tag_and_popup_share_a_paler_fill_than_the_lane(qtbot, qapp
     assert fill.lightness() > lane.lightness()
     assert _pixel(image, x, y + cfg.row_height / 2) == lane
     assert _pixel(image, chip.left() + 3, y) == fill
-    assert _pixel(image, x + cfg.node_radius + 6, y) == fill
+    tag = table._ref_rects[("0", "v1")]
+    assert chip.right() < tag.left() < tag.right() < table._dividers[0]
+    assert _pixel(image, tag.left() + 3, y).lightness() > lane.lightness()
     table._show_branch_popup("0", chip)
     rows = table._branch_popup.findChildren(BranchStackPopup._Row)
     main = next(row for row in rows if row._branch["name"] == "main")
@@ -176,7 +188,8 @@ def test_table_repaints_visible_graph_without_mutating_the_layout(qtbot, qapp):
     table = _graph(qtbot, GraphTableWidget, rows)
     table.set_divider_positions([280, 500])
     table.set_selected_sha("0")
-    table._hovered_sha = "1"
+    table._set_hover("1", None)
+    qtbot.waitUntil(lambda: table._hover_motion.currentValue() == 1)
     with qtbot.assertNotEmitted(table._view_model.graph_updated):
         apply_theme(qapp, _CUSTOM)
         image = table.grab().toImage()
@@ -185,7 +198,7 @@ def test_table_repaints_visible_graph_without_mutating_the_layout(qtbot, qapp):
     chip = table._branch_chip_rects[("0", "main")]["rect"]
     center = table._row_y(0) + cfg.row_height / 2
     assert _pixel(image, 3, 3) == QColor(_CUSTOM.graph_header)
-    assert _pixel(image, 280, center) == QColor(_CUSTOM.border)
+    assert _pixel(image, 280, cfg.header_height // 2) == QColor(_CUSTOM.border)
     assert _pixel(image, 460, center) == QColor(_CUSTOM.graph_selected)
     assert _pixel(image, 460, center + cfg.row_height) == QColor(_CUSTOM.graph_hover)
     assert _pixel(image, 460, center + 2 * cfg.row_height) == QColor(_CUSTOM.bg)
@@ -257,9 +270,10 @@ def test_table_large_tag_and_last_row_are_scrollable_after_zoom(qtbot, qapp):
     table._scrollbar.setValue(table._scrollbar.maximum())
     apply_theme(qapp, _CUSTOM)
     table.grab()
-    bar = table._h_scrollbars[1]
+    bar = table._h_scrollbars[0]
     assert bar.isVisible()
-    assert bar.maximum() >= table.fontMetrics().horizontalAdvance(rows[-1]["refs"][0]) - bar.width()
+    full_width = table._label_metrics.horizontalAdvance(rows[-1]["refs"][0])
+    assert bar.maximum() >= full_width - bar.width()
     assert table._scrollbar.value() == table._scrollbar.maximum()
     assert table._row_y(len(rows)) <= bar.y()
 

@@ -67,7 +67,7 @@ def test_dark_theme_preserves_graph_widget_history() -> None:
     assert DARK_THEME.text_dim == "#8B8B8B"
     assert DARK_THEME.graph_selection == "#FFFFFF"
     assert DARK_THEME.graph_edge == "#343434"
-    assert DARK_THEME.graph_wip == "#505050"
+    assert DARK_THEME.graph_wip == "#6AB9FF"
 
 
 def test_theme_is_immutable() -> None:
@@ -206,15 +206,15 @@ def test_text_and_branch_labels_have_readable_contrast(theme):
     for lane in theme.branch_colors:
         fill, text = theme.ref_colors(QColor(lane))
         pairs.append((text, fill))
-        if theme is LIGHT_THEME:
-            assert (luminance(theme.bg) + 0.05) / (luminance(lane) + 0.05) >= 3
+        low, high = sorted([luminance(theme.bg), luminance(lane)])
+        assert (high + 0.05) / (low + 0.05) >= 3
     for text, background in pairs:
         low, high = sorted([luminance(text), luminance(background)])
         assert (high + 0.05) / (low + 0.05) >= 4.5, (text, background)
 
 
-def test_light_graph_and_commit_actions_use_pastels_and_preserve_dark_palette():
-    assert DARK_THEME.branch_colors == BRANCH_PALETTE
+def test_light_graph_and_commit_actions_use_pastels_and_dark_lanes_are_distinct():
+    assert len(set(DARK_THEME.branch_colors)) == len(BRANCH_PALETTE)
     assert len(set(LIGHT_THEME.branch_colors)) == len(BRANCH_PALETTE)
     fills = [LIGHT_THEME.ref_colors(QColor(c))[0] for c in LIGHT_THEME.branch_colors]
     assert len({c.name() for c in fills}) == len(BRANCH_PALETTE)

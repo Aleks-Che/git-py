@@ -89,7 +89,6 @@ class _RemoteGraphWidget(GraphTableWidget):
 
     def __init__(self, vm) -> None:
         super().__init__(vm)
-        self.set_divider_positions([160, 320])
         self.setAcceptDrops(False)
 
     def _on_context_menu(self, position) -> None:
@@ -107,9 +106,6 @@ class _RemoteGraphWidget(GraphTableWidget):
         self._hide_branch_popup()
         if full_name and sha:
             self._view_model.select_commit(sha)
-
-    def _on_external_select(self, sha: str) -> None:
-        self.set_selected_sha(sha)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         super().mousePressEvent(event)

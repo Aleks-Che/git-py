@@ -46,7 +46,10 @@ def test_graph_widths_follow_tabs_and_survive_restart(window_factory, tmp_path):
     save_config(config_path, {
         "recent_repos": paths,
         "active_repo": paths[0],
-        "graph_configs": {paths[0]: [260, 140, 100], paths[1]: [320, 180, 100]},
+        "graph_configs": {
+            paths[0]: [260, 140, 100], paths[1]: [320, 180, 100],
+            paths[2]: [180, 320, 100],  # The old automatic widths.
+        },
     })
     window = window_factory(config_path)
     graph = window._graph_table
@@ -58,7 +61,7 @@ def test_graph_widths_follow_tabs_and_survive_restart(window_factory, tmp_path):
     assert second is not graph and second.divider_positions() == [320, 500]
     second.set_divider_positions([340, 540])
     tabs.set_active_tab(2)
-    assert window._graph_table.divider_positions() == [180, 500]
+    assert window._graph_table.divider_positions() == [160, 248]
     tabs.set_active_tab(0)
     assert window._graph_table is graph and graph.divider_positions() == [280, 440]
     # An unrelated on-disk change must survive the layout save.
@@ -327,7 +330,8 @@ def test_window_palette_matches_painted_graph_and_wip_rows_on_start_and_toggle(
         graph = window._graph_table
         x = graph.width() - 45
         assert pixel(graph, x, 4) == QColor(theme.graph_header)
-        assert pixel(graph, x, graph.height() - 35) == QColor(theme.bg)
+        assert pixel(graph, x, graph._body_bottom - 5) == QColor(theme.bg)
+        assert pixel(graph, 4, graph.height() - 8) == QColor(theme.bg_panel)
         for view in (cp._staged_list, cp._unstaged_list):
             assert view.count() == 1
             row = view.visualRect(view.model().index(0, 0))

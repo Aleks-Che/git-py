@@ -174,6 +174,13 @@ class _RemoteGraphViewModel(GraphViewModel):
     """Reuse graph rendering and pagination without binding a local checkout."""
 
     more_requested = Signal()
+    reveal_requested = Signal(str)
+
+    def reveal_commit(
+        self, sha: str, *, from_search: bool = False, include_head: bool = False,
+    ) -> None:
+        """A missing graph parent belongs to the SSH snapshot, never a local checkout."""
+        self.reveal_requested.emit(sha)
 
     def load_more_commits(self) -> None:
         if self.truncated_count:
@@ -282,6 +289,7 @@ class RemoteRepositoryViewModel(QObject):
         self._active_editor: ConflictEditorViewModel | None = None
         self.graph = _RemoteGraphViewModel(parent=self, history_limit=self._page)
         self.graph.more_requested.connect(self._more)
+        self.graph.reveal_requested.connect(self._more)
         self.graph.commit_selected.connect(self.select_commit)
         self.branches = BranchPanelViewModel(self)
         self.tab: RepoTab | None = None
@@ -432,12 +440,14 @@ class RemoteRepositoryViewModel(QObject):
             self._conflict_read.invalidate()
             self._read_history(self.snapshot.limit if self.snapshot else self._page)
 
-    def _more(self) -> None:
+    def _more(self, target: str = "") -> None:
         if (self.snapshot and not self.writing and not self._history.busy and not self._stale
                 and not self.snapshot.conflict):
-            self._read_history(self.snapshot.limit + self._page, self.snapshot.manager)
+            self._read_history(self.snapshot.limit + self._page, self.snapshot.manager, target)
 
-    def _read_history(self, limit: int, previous: RemoteRepositoryManager | None = None) -> None:
+    def _read_history(
+        self, limit: int, previous: RemoteRepositoryManager | None = None, target: str = "",
+    ) -> None:
         tab, timeout, multiplex = self._connection()
         stash_conflict = self.snapshot.manager.stash_conflict if self.snapshot else None
         if self._paused and self._paused.stash:
@@ -453,12 +463,18 @@ class RemoteRepositoryViewModel(QObject):
                     repo = RemoteRepositoryManager(transport, timeout=timeout)
                     repo.stash_conflict = stash_conflict
                     repo.open()
-                return _snapshot(repo, limit)
+                snapshot = _snapshot(repo, limit)
+                # Only an explicit navigation action can expand beyond one page. Stop
+                # at the remote count even if a shallow parent cannot be displayed.
+                while (target and snapshot.limit < snapshot.total
+                       and not any(row["sha"] == target for row in snapshot.rows)):
+                    snapshot = _snapshot(repo, min(snapshot.total, snapshot.limit * 2))
+                return snapshot
 
-        self._history.submit((tab.key, limit, previous is not None), read)
+        self._history.submit((tab.key, limit, previous is not None, target), read)
 
     def _apply(self, key, snapshot: RemoteSnapshot, origin: HistoryOrigin | None = None) -> None:
-        _, _, more = key
+        _, _, more, *navigation = key
         previous = self.conflict_state()
         if self._paused:
             origin = self._paused.matching_origin(snapshot.conflict)
@@ -474,6 +490,13 @@ class RemoteRepositoryViewModel(QObject):
         self.branches._apply_branch_data(snapshot.references)
         self.graph.apply(snapshot)
         self.snapshot_changed.emit()
+        if navigation and navigation[0] and self.snapshot is snapshot:
+            target = navigation[0]
+            if any(row["sha"] == target for row in snapshot.rows):
+                self.graph.select_commit(target)
+                self.graph.scroll_to_commit_requested.emit(target)
+            else:
+                self.error_occurred.emit("Commit is unavailable in this repository's graph.")
         if not more:
             self.show_workdir()
             if self._after_reconnect:

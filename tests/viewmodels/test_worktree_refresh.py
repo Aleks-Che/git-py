@@ -41,6 +41,42 @@ def test_unchanged_polls_release_jobs_while_the_session_stays_open(qtbot, monito
     assert not errors
 
 
+def test_external_edit_and_restore_publish_wip_in_same_poll(qtbot, monitored):
+    vm = monitored
+    vm._worktree_refresh_timer.setInterval(60_000)
+    graph = []
+    vm.graph_view_model().graph_updated.connect(graph.append)
+    path = Path(vm.repository_manager().path) / "hello.txt"
+    original = path.read_bytes()
+    for data, dirty in ((b"external edit\n", True), (original, False)):
+        graph.clear()
+        path.write_bytes(data)
+        vm.refresh_worktree()
+        qtbot.waitUntil(lambda: vm._worktree_refresh_worker is None)
+        assert bool(vm.commit_panel_view_model().file_changes()) is dirty
+        assert len(graph) == 1
+        assert any(row.get("is_uncommitted") for row in graph[0]) is dirty
+        assert graph[0][0]["head_sha"]
+
+    graph.clear()
+    vm.refresh_worktree()
+    qtbot.waitUntil(lambda: vm._worktree_refresh_worker is None)
+    assert not graph
+
+
+def test_stopping_during_status_publication_discards_graph(qtbot, monitored):
+    vm = monitored
+    vm._worktree_refresh_timer.setInterval(60_000)
+    graph = []
+    vm.graph_view_model().graph_updated.connect(graph.append)
+    vm.commit_panel_view_model().file_changes_changed.connect(vm.stop_worktree_refresh)
+    (Path(vm.repository_manager().path) / "hello.txt").write_bytes(b"external edit\n")
+    vm.refresh_worktree()
+    qtbot.waitUntil(lambda: vm._worktree_refresh_worker is None)
+    assert not vm._worktree_refresh_timer.isActive()
+    assert not graph
+
+
 def test_repeated_saves_refresh_selected_diff_without_resetting_lists(qtbot, monitored):
     vm = monitored
     root = Path(vm.repository_manager().path)
