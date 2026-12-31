@@ -22,6 +22,7 @@ from src.ui.widgets.button_motion import ButtonMotion
 from src.ui.widgets.commit_panel import CommitPanel, FileListView
 from src.ui.widgets.diff_view_widget import ADDITION_FG, DELETION_FG
 from src.ui.widgets.file_list_model import FileLineStatsRole, FileListDelegate, FileListModel
+from src.utils.theme import current_theme, stylesheet_for_theme
 from src.viewmodels.main_viewmodel import MainViewModel
 
 from tests.ui import displayed_label_text
@@ -532,6 +533,52 @@ def test_inputs_clear_after_commit(qtbot, tmp_git_repo: Path) -> None:
 
 
 # ----- Collapsible expanders ------------------------------------------
+
+
+def test_changes_splitters_resize_lists_and_draft_independently(qtbot):
+    panel = CommitPanel(MainViewModel())
+    qtbot.addWidget(panel)
+    panel.setStyleSheet(stylesheet_for_theme(current_theme()))
+    panel.resize(340, 800)
+    panel.show()
+    qtbot.waitExposed(panel)
+    panel._description.setPlainText("Draft body")
+    files, editor = panel._files_splitter, panel._splitter
+
+    def drag(splitter, distance):
+        handle = splitter.handle(1)
+        assert handle.isEnabled() and handle.height() >= 6
+        start = handle.rect().center()
+        assert panel.childAt(handle.mapTo(panel, start)) is handle
+        qtbot.mousePress(handle, Qt.MouseButton.LeftButton, pos=start)
+        qtbot.mouseMove(handle, pos=start + QPoint(0, distance))
+        qtbot.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=start)
+
+    before = panel._unstaged_list.height(), panel._staged_list.height()
+    draft = panel._description.height()
+    drag(files, 50)
+    assert panel._unstaged_list.height() == before[0] + 50
+    assert panel._staged_list.height() == before[1] - 50
+    assert panel._description.height() == draft
+    drag(editor, -90)
+    assert panel._description.height() == draft + 90
+    adjusted = files.sizes()
+    panel._refresh_all()
+    assert files.sizes() == adjusted
+
+    panel._unstaged_header.expander.click()
+    qtbot.waitUntil(lambda: files.sizes()[0] == panel._unstaged_header.height())
+    assert not files.handle(1).isEnabled()
+    drag(editor, 30)
+    panel._unstaged_header.expander.click()
+    qtbot.waitUntil(lambda: files.handle(1).isEnabled() and files.sizes()[0] > files.sizes()[1])
+    panel._toggle_description.click()
+    assert not editor.handle(1).isEnabled()
+    qtbot.waitUntil(lambda: editor.sizes()[1] == panel._commit_container.sizeHint().height())
+    drag(files, -30)
+    panel._toggle_description.click()
+    qtbot.waitUntil(lambda: panel._description.height() == draft + 60)
+    assert panel._description.toPlainText() == "Draft body"
 
 
 def test_unstaged_expander_toggles_list_visibility(

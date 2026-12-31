@@ -1,7 +1,7 @@
 """Stage 9 tests: window / splitter persistence.
 
 The contract is that the size of :class:`MainWindow` and the
-positions of its two persisted ``QSplitter`` instances are written
+positions of its persisted ``QSplitter`` instances are written
 to a JSON config file on close and restored on the next launch
 from the same file. When no ``config_path`` is supplied to the
 constructor persistence is disabled — the file is neither read
@@ -221,10 +221,7 @@ def test_main_window_persists_splitter_sizes_on_close(qtbot, tmp_path: Path) -> 
     reads the actual sizes back from the splitter after the resize
     and compares the saved file to those reported values.
 
-    The right-vertical splitter that Stage 3–5 maintained between
-    the commit panel and the commit detail is gone (the new
-    :class:`RightPanel` swaps its sub-views internally); only the
-    horizontal splitter is persisted now.
+    The right panel remembers its internal splitters only after a drag.
 
     When the right panel is hidden at close time the save handler
     raises its width from zero to ``MainWindow.MIN_RIGHT_WIDTH``
@@ -255,6 +252,50 @@ def test_main_window_persists_splitter_sizes_on_close(qtbot, tmp_path: Path) -> 
     min_right = MainWindow.MIN_RIGHT_WIDTH
     expected = [top_actual[0], max(0, top_actual[1] - min_right), min_right]
     assert saved[SPLITTER_KEY_HORIZONTAL] == expected
+    assert saved.keys().isdisjoint(window._right_panel.splitters)
+
+
+def test_right_panel_restores_manual_heights_even_if_collapsed_at_close(
+    qtbot, tmp_path, committed_repo, large_screen,
+):
+    config = tmp_path / "config.json"
+    save_config(config, {"window_size": [1280, 960]})
+    first = _make_window(qtbot, config)
+    qtbot.waitUntil(lambda: first.height() == 960)
+    first.set_repository(committed_repo)
+    first._main_vm.set_selected_commit(WIP_SHA)
+    changes = first._right_panel._commit_input
+    qtbot.waitUntil(lambda: changes.isVisible() and changes._staged_list.height() > 100)
+    changes._splitter.moveSplitter(changes._files_splitter.height() - 50, 1)
+    changes._files_splitter.moveSplitter(120, 1)
+    expected = {
+        "changes_files": changes._files_splitter.sizes(),
+        "changes_editor": changes._splitter.sizes(),
+    }
+    changes._staged_header.expander.click()
+    changes._toggle_description.click()
+    sha = committed_repo.head_commit.sha
+    first._main_vm.set_selected_commit(sha)
+    detail = first._right_panel._commit_detail
+    qtbot.waitUntil(lambda: detail._displayed_sha == sha and not detail._fit_timer.isActive())
+    detail._splitter.moveSplitter(210, 1)
+    expected["commit_detail"] = detail._splitter.sizes()
+    detail._files_header.expander.click()
+    assert first.close()
+    saved = load_splitter_sizes(load_config(config))
+    assert {key: saved[key] for key in expected} == expected
+
+    second = _make_window(qtbot, config)
+    qtbot.waitUntil(lambda: second._main_vm.repository_manager() is not None)
+    second._main_vm.set_selected_commit(WIP_SHA)
+    restored = second._right_panel._commit_input
+    qtbot.waitUntil(lambda: restored._splitter.sizes()[1] == expected["changes_editor"][1])
+    assert restored._files_splitter.sizes() == expected["changes_files"]
+    second._main_vm.set_selected_commit(sha)
+    detail = second._right_panel._commit_detail
+    qtbot.waitUntil(lambda: detail._displayed_sha == sha and not detail._fit_timer.isActive())
+    assert detail._splitter.sizes()[0] == expected["commit_detail"][0]
+    assert second.close()
 
 
 def test_main_window_restores_size_on_next_launch(

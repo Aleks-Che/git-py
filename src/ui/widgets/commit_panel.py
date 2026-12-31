@@ -27,6 +27,7 @@ from PySide6.QtCore import (
     QModelIndex,
     QPoint,
     QRect,
+    QSize,
     Qt,
     QTimer,
     Signal,
@@ -38,6 +39,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QListView,
     QMenu,
@@ -58,6 +60,7 @@ from src.ui.widgets.commit_controls import (
     ChangeHeaderWidget,
     CommitBarWidget,
     CommitButtonWidget,
+    PanelSplitterWidget,
     panel_button,
     set_chevron,
 )
@@ -187,6 +190,20 @@ def _trash_icon(theme: Theme, size: int = 14) -> QIcon:
 # ---------------------------------------------------------------------------
 
 
+class _DescriptionWidget(QPlainTextEdit):
+    """Start with a compact draft, but allow a taller editor on demand."""
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        hint = super().sizeHint()
+        hint.setHeight(56)
+        return hint
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        hint = super().minimumSizeHint()
+        hint.setHeight(self.minimumHeight())
+        return hint
+
+
 class CommitPanel(QWidget):
     """WIP / commit-input view bound to :class:`MainViewModel`."""
 
@@ -249,27 +266,35 @@ class CommitPanel(QWidget):
         self._staged_list.stage_file_requested.connect(self._on_unstage_file)
         self._unstaged_list.context_action_requested.connect(self._on_unstaged_context_action)
         self._staged_list.context_action_requested.connect(self._on_staged_context_action)
-        for header, view in (
-            (self._unstaged_header, self._unstaged_list),
-            (self._staged_header, self._staged_list),
-        ):
-            header.expander.toggled.connect(view.setVisible)
-            header.expander.toggled.connect(self._sync_spacer)
-            outer.addWidget(header)
-            outer.addWidget(view, 1)
+
+        # Changing the draft height must not overwrite the split between the lists.
+        self._files_splitter = PanelSplitterWidget()
+        self._files_splitter.addWidget(self._unstaged_header.with_list(self._unstaged_list))
+        staged = self._staged_header.with_list(self._staged_list)
         self._spacer = QWidget()
         self._spacer.hide()
-        outer.addWidget(self._spacer, 1)
+        staged.layout().addWidget(self._spacer, 1)
+        self._files_splitter.addWidget(staged)
+        self._unstaged_header.expander.toggled.connect(self._sync_lists)
+        self._staged_header.expander.toggled.connect(self._sync_lists)
+
+        self._splitter = PanelSplitterWidget()
+        self._splitter.addWidget(self._files_splitter)
         self._commit_container = self._build_editor()
-        outer.addWidget(self._commit_container)
+        self._splitter.addWidget(self._commit_container)
+        self._splitter.setStretchFactor(0, 1)
+        outer.addWidget(self._splitter, 1)
         self._commit_shortcut = QShortcut(self._commit_container)
         self._commit_shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._commit_shortcut.setAutoRepeat(False)
         self._commit_shortcut.activated.connect(self._commit_button.click)
         self._apply_theme(current_theme())
 
-    def _sync_spacer(self) -> None:
-        self._spacer.setVisible(self._unstaged_list.isHidden() and self._staged_list.isHidden())
+    def _sync_lists(self) -> None:
+        unstaged = self._unstaged_header.expander.isChecked()
+        staged = self._staged_header.expander.isChecked()
+        self._files_splitter.handle(1).setEnabled(unstaged and staged)
+        self._spacer.setVisible(not (unstaged or staged))
 
     def _build_header(self) -> QWidget:
         self._history = panel_button("View latest commit")
@@ -327,12 +352,14 @@ class CommitPanel(QWidget):
         container = QWidget(self)
         container.setObjectName("commit-block")
         layout = QVBoxLayout(container)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
         # Leave room for both wrapped change headers in a 650 px window.
         layout.setContentsMargins(12, 6, 12, 6)
         layout.setSpacing(0)
         editor = QWidget()
         editor.setObjectName("commitEditor")
         fields = QVBoxLayout(editor)
+        fields.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
         fields.setContentsMargins(1, 1, 1, 1)
         fields.setSpacing(0)
         summary_row = QHBoxLayout()
@@ -349,6 +376,9 @@ class CommitPanel(QWidget):
         self._generate.setDefaultAction(self._generate_action)
         self._generation_timer = spinner_timer(self, self._animate_generation)
         self._generation_status = QLabel()
+        self._generation_status.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed,
+        )
         self._generation_status.setWordWrap(True)
         self._generation_status.setTextFormat(Qt.TextFormat.PlainText)
         self._generation_status.hide()
@@ -361,12 +391,11 @@ class CommitPanel(QWidget):
         summary_row.addWidget(self._generate)
         summary_row.addWidget(self._toggle_description)
         fields.addLayout(summary_row)
-        self._description = QPlainTextEdit()
+        self._description = _DescriptionWidget()
         self._description.setPlaceholderText("Description")
         self._description.setAccessibleName("Description")
         self._description.setTabChangesFocus(True)
         self._description.setMinimumHeight(self._description.fontMetrics().lineSpacing() + 12)
-        self._description.setMaximumHeight(56)
         fields.addWidget(self._description)
         layout.addWidget(editor)
         layout.addWidget(self._generation_status)
@@ -392,6 +421,9 @@ class CommitPanel(QWidget):
 
     def _set_description_visible(self, visible: bool) -> None:
         self._description.setVisible(visible)
+        self._splitter.handle(1).setEnabled(visible)
+        # A non-stretching pane keeps its last dragged height even when collapsed.
+        self._splitter.setStretchFactor(1, 0 if visible else 1)
         label = "Hide description" if visible else "Show description"
         self._toggle_description.setToolTip(label)
         self._toggle_description.setAccessibleName(label)

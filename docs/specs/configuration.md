@@ -68,7 +68,8 @@
 | `branch_view_mode` | `"folders"` группирует локальные ветки, `"flat"` показывает полные имена |
 | `favorite_branches` | `{}` по умолчанию. Избранные локальные ветки по каталогу репозитория, исключены из экспорта |
 | `branch_colors` | `[]` для палитры темы либо 40 цветов `#RRGGBB` в порядке `BRANCH_PALETTE` |
-| `window_size`, `splitter_sizes` | `[1280, 800]`, `{}`; размеры окна и панелей |
+| `window_size`, `splitter_sizes` | `[1280, 800]`, `{}`. Размеры окна и панелей |
+| `splitter_sizes.changes_files`, `splitter_sizes.changes_editor`, `splitter_sizes.commit_detail` | Пары высот для двух списков изменений, списков и редактора, сообщения коммита и его файлов. Сохраняются после ручного перемещения соответствующего разделителя |
 | `bottom_panel_visible` | `true`. Видимость нижней панели репозитория |
 | `worktree_window_size` | `[960, 650]`. Разделители окна хранятся в `splitter_sizes.worktree` и `splitter_sizes.worktree_vertical` |
 | `ssh_graph_dividers` | Ширина колонок для SSH-вкладок с учётом регистра пути |

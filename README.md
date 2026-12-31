@@ -483,6 +483,10 @@ shortcuts, and author details. Automatic fetch is off by default, with a default
 interval of 60 seconds. The graph initially loads up to 500 commits. See the
 [configuration reference](docs/specs/configuration.md) for keys and defaults.
 
+In a local tab, drag the divider between **Unstaged** and **Staged** or the
+one above the commit editor. When viewing a commit, drag the divider above
+**Changed files**. The app remembers each position separately.
+
 ### SSH push timeout
 
 For large pushes over SSH, increase **General / SSH → Push timeout (SSH)**.

@@ -30,7 +30,7 @@ from src.ui.main_window import MainWindow
 from src.ui.widgets.diff_view_widget import DiffLineActionMode, DiffViewMode
 from src.ui.widgets.file_list_model import FileLineStatsRole, FileListDelegate
 from src.ui.widgets.right_panel import RightPanel
-from src.utils.theme import current_theme
+from src.utils.theme import current_theme, stylesheet_for_theme
 from src.viewmodels.graph_viewmodel import WIP_SHA
 from src.viewmodels.main_viewmodel import MainViewModel
 
@@ -423,7 +423,7 @@ def test_commit_detail_panel_showing_new_commit_clears_selection(
     assert detail.selected_file() is None
 
 
-# ----- commit-detail layout: info pinned to bottom, 50/50 split --------
+# ----- commit-detail layout: info pinned to bottom, adjustable summary ----
 
 
 def _info_bottom_gap(detail) -> int:  # noqa: ANN001 - CommitDetailPanel
@@ -485,6 +485,7 @@ def test_commit_detail_fits_short_message_until_manual_split(
     vm.set_repository(mgr)
     panel = RightPanel(vm)
     qtbot.addWidget(panel)
+    panel.setStyleSheet(stylesheet_for_theme(current_theme()))
     panel.resize(420, 800)
     panel.show()
 
@@ -492,16 +493,27 @@ def test_commit_detail_fits_short_message_until_manual_split(
     detail = panel._commit_detail
     splitter = detail._splitter
     qtbot.waitUntil(lambda: 0 < splitter.sizes()[0] < splitter.height() // 3)
-    splitter.moveSplitter(300, 1)
+    handle = splitter.handle(1)
+    assert handle.height() >= 6
+    start = handle.rect().center()
+    assert panel.childAt(handle.mapTo(panel, start)) is handle
+    before = splitter.sizes()
+    qtbot.mousePress(handle, Qt.MouseButton.LeftButton, pos=start)
+    qtbot.mouseMove(handle, pos=start + QPoint(0, 200))
+    qtbot.mouseRelease(handle, Qt.MouseButton.LeftButton, pos=start)
     manual = splitter.sizes()
-    assert manual[0] >= 290
+    assert manual == [before[0] + 200, before[1] - 200]
     detail.show_commit(head_sha)
     qtbot.waitUntil(lambda: not detail._fit_timer.isActive())
     assert splitter.sizes() == manual
+    header_height = detail._files_header.height()
     detail._files_header.expander.click()
-    assert not detail._files.isVisible()
+    assert not detail._files.isVisible() and not handle.isEnabled()
+    panel.resize(420, 900)
+    qtbot.waitUntil(lambda: splitter.sizes()[1] == header_height)
     detail._files_header.expander.click()
-    assert detail._files.isVisible()
+    assert detail._files.isVisible() and handle.isEnabled()
+    panel.resize(420, 800)
     qtbot.waitUntil(lambda: not detail._fit_timer.isActive())
     assert splitter.sizes() == manual
 

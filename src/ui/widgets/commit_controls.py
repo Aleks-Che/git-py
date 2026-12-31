@@ -7,10 +7,13 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
     QSizePolicy,
+    QSplitter,
     QStyleOptionButton,
     QToolButton,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -40,6 +43,25 @@ def panel_button(name: str, *, text: str = "") -> QToolButton:
 def set_chevron(button: QToolButton) -> None:
     glyph = "expand" if button.isChecked() else "collapsed"
     button.setIcon(toolbar_icon(glyph, color=current_theme().text_dim))
+
+
+class PanelSplitterWidget(QSplitter):
+    """Remember user adjustments independently of automatic fits and collapsed sections."""
+
+    def __init__(self) -> None:
+        super().__init__(Qt.Orientation.Vertical)
+        self.setChildrenCollapsible(False)
+        self.manual_sizes: list[int] | None = None
+        self.splitterMoved.connect(self._remember_sizes)
+
+    def _remember_sizes(self) -> None:
+        if self.handle(1).isEnabled():
+            self.manual_sizes = self.sizes()
+
+    def restore_sizes(self, sizes: list[int]) -> None:
+        if len(sizes) == self.count() and all(size > 0 for size in sizes):
+            self.manual_sizes = sizes
+            self.setSizes(sizes)
 
 
 class CommitBarWidget(QWidget):
@@ -98,6 +120,7 @@ class ChangeHeaderWidget(QWidget):
         super().__init__(parent)
         self.setObjectName("changeHeader")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.expander = panel_button(title, text=title)
         self.expander.setCheckable(True)
         self.expander.setChecked(True)
@@ -134,6 +157,19 @@ class ChangeHeaderWidget(QWidget):
             layout.addWidget(self.action, 0, 2)
         self._totals: tuple[int, int] | None = (0, 0)
         self.stats.hide()
+
+    def with_list(self, view: QWidget) -> QWidget:
+        """Keep the header and its list together on one side of a splitter."""
+        section = QWidget()
+        column = QVBoxLayout(section)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        # A collapsed group should occupy just its (possibly wrapped) header.
+        column.setSizeConstraint(QLayout.SizeConstraint.SetMinAndMaxSize)
+        column.addWidget(self)
+        column.addWidget(view, 1)
+        self.expander.toggled.connect(view.setVisible)
+        return section
 
     def _sync_chevron(self) -> None:
         set_chevron(self.expander)

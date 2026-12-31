@@ -224,6 +224,8 @@ class RepositoryPageWidget(QMainWindow, RepositoryActionsMixin):
     def restore_layout(self) -> None:
         config = self._config
         splitter_sizes = load_splitter_sizes(config)
+        for key, splitter in self._right_panel.splitters.items():
+            splitter.restore_sizes(splitter_sizes.get(key, []))
         horizontal = splitter_sizes.get(SPLITTER_KEY_HORIZONTAL)
         if horizontal is not None and self._top_splitter is not None and len(horizontal) == 3:
             # Guard against old configs where the right panel was
@@ -247,6 +249,9 @@ class RepositoryPageWidget(QMainWindow, RepositoryActionsMixin):
     def save_layout(self, config: dict) -> None:
         config["bottom_panel_visible"] = self._action_view_bottom_panel.isChecked()
         splitter_sizes = load_splitter_sizes(config)
+        for key, splitter in self._right_panel.splitters.items():
+            if splitter.manual_sizes:
+                splitter_sizes[key] = splitter.manual_sizes
         if self._top_splitter is not None:
             if self._left_panel.isVisible() and self._right_panel.isVisible():
                 splitter_sizes[SPLITTER_KEY_HORIZONTAL] = (

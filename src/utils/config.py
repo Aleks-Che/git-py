@@ -54,11 +54,8 @@ DEFAULT_COMMIT_HOOK_TIMEOUT_SECONDS = 120
 MAX_COMMIT_HOOK_TIMEOUT_SECONDS = 3600
 COMMIT_HOOK_SETTINGS_KEYS = ("commit_hooks_trusted_paths", "commit_hook_timeout_seconds")
 
-# ``splitter_sizes`` is a ``{name: [int, ...]}`` mapping; this constant
-# lists the splitter names :class:`MainWindow` writes. The two
-# splitters the user explicitly asked to persist are
-# ``"horizontal"`` (left panel | graph | right panel) and
-# ``"right_vertical"`` (commit panel | commit detail).
+# The main layout uses "horizontal" for the left panel, graph and right panel.
+# Keep the legacy "right_vertical" key separate from the splits inside each mode.
 SPLITTER_KEY_HORIZONTAL = "horizontal"
 SPLITTER_KEY_RIGHT_VERTICAL = "right_vertical"
 SPLITTER_KEY_GRAPH = "graph"
@@ -122,9 +119,7 @@ _DEFAULT_CONFIG: dict[str, Any] = {
     # close; restored on next launch. Missing / invalid → use
     # :data:`DEFAULT_WINDOW_WIDTH` / :data:`DEFAULT_WINDOW_HEIGHT`.
     "window_size": [DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT],
-    # Persisted ``QSplitter`` sizes. Keys are
-    # :data:`SPLITTER_KEY_HORIZONTAL` and
-    # :data:`SPLITTER_KEY_RIGHT_VERTICAL`; values are ``[int, ...]``.
+    # Persisted QSplitter sizes by name for the main window, panels and dialogs.
     "splitter_sizes": {},
     # Author identity for commits (overridden by Git config when
     # ``use_default_git_credentials`` is ``True``).

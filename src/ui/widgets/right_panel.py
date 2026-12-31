@@ -55,6 +55,11 @@ class RightPanel(QWidget):
 
         self._commit_input = CommitPanel(main_view_model, self)
         self._commit_detail = CommitDetailPanel(main_view_model, self)
+        self.splitters = {
+            "changes_files": self._commit_input._files_splitter,
+            "changes_editor": self._commit_input._splitter,
+            "commit_detail": self._commit_detail._splitter,
+        }
         self._worktree_panel = QWidget(self)
         worktree_layout = QVBoxLayout(self._worktree_panel)
         title = QLabel("Uncommitted changes in another worktree", self._worktree_panel)

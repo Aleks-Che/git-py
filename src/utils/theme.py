@@ -685,19 +685,25 @@ QWidget#commitDetail QScrollArea, QWidget#commitSummary {{
     background-color: {bg};
     border: none;
 }}
-QWidget#commitDetail QWidget#changesBar {{ border-bottom: 1px solid {border}; }}
-QWidget#commitDetail QSplitter::handle:vertical {{ background: {border}; height: 2px; }}
-QWidget#commitDetail QWidget#changeHeader {{ border-top: none; }}
+QWidget#changesPanel QSplitter::handle:vertical,
+QWidget#commitDetail QSplitter::handle:vertical {{
+    height: 6px;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0.32 {bg}, stop:0.33 {border}, stop:0.67 {border}, stop:0.68 {bg});
+}}
+QWidget#changesPanel QSplitter::handle:vertical:enabled:hover,
+QWidget#commitDetail QSplitter::handle:vertical:enabled:hover {{
+    background: {link};
+}}
 QToolButton#copyCommitSha {{
     color: {link};
     font-family: Consolas, monospace;
     font-size: 13px;
     font-weight: 400;
 }}
-QWidget#changesBar {{ background-color: {bg_panel}; }}
+QWidget#changesBar {{ background-color: {bg_panel}; border-bottom: 1px solid {border}; }}
 QLabel#changesTitle {{ font-size: 15px; font-weight: 600; }}
 QLabel#changesBranch {{ color: {link}; font-size: 12px; }}
-QWidget#changeHeader {{ border-top: 1px solid {border}; }}
 QWidget#changeHeader QLabel {{ font-size: 12px; }}
 QWidget#changeHeader QLabel#groupSize {{
     background: {bg_hover};
@@ -722,7 +728,6 @@ QToolButton#stageGroup:enabled {{ color: {link}; }}
 QToolButton#commitHooks:enabled {{ color: {text_dim}; }}
 QWidget#commit-block {{
     background-color: {bg_panel};
-    border-top: 1px solid {border};
 }}
 QWidget#commit-block QCheckBox {{ font-size: 12px; }}
 QWidget#commitEditor {{

@@ -38,7 +38,6 @@ from PySide6.QtWidgets import (
     QMenu,
     QScrollArea,
     QSizePolicy,
-    QSplitter,
     QTextEdit,
     QVBoxLayout,
     QWidget,
@@ -49,6 +48,7 @@ from src.ui.icons import toolbar_icon
 from src.ui.widgets.commit_controls import (
     ChangeHeaderWidget,
     CommitBarWidget,
+    PanelSplitterWidget,
     panel_button,
     set_chevron,
 )
@@ -123,7 +123,6 @@ class CommitDetailPanel(QWidget):
         self._main_vm = main_view_model
         self._selected_file: str | None = None
         self._current_sha: str | None = None
-        self._manual_split = False
         self._fit_timer = QTimer(self)
         self._fit_timer.setSingleShot(True)
         self._fit_timer.timeout.connect(self._fit_summary)
@@ -157,11 +156,9 @@ class CommitDetailPanel(QWidget):
         self._bar = CommitBarWidget("Commit", self._copy_sha)
         layout.addWidget(self._bar)
 
-        self._splitter = QSplitter(Qt.Orientation.Vertical)
-        self._splitter.setChildrenCollapsible(False)
+        self._splitter = PanelSplitterWidget()
         self._splitter.addWidget(self._build_summary())
         self._splitter.addWidget(self._build_files())
-        self._splitter.splitterMoved.connect(self._remember_split)
         self._splitter.setStretchFactor(0, 0)
         self._splitter.setStretchFactor(1, 1)
         layout.addWidget(self._splitter, 1)
@@ -207,14 +204,7 @@ class CommitDetailPanel(QWidget):
         return scroll
 
     def _build_files(self) -> QWidget:
-        container = QWidget()
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-        self._files_header = ChangeHeaderWidget("Changed files", None, container)
-        self._files_header.expander.toggled.connect(self._toggle_files)
-        self._expanded_sizes: list[int] = []
-        layout.addWidget(self._files_header)
+        self._files_header = ChangeHeaderWidget("Changed files", None, self)
         self._files = QListWidget()
         self._files.setAccessibleName("Changed files")
         self._files.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
@@ -230,8 +220,9 @@ class CommitDetailPanel(QWidget):
         self._files.itemClicked.connect(
             lambda item: self._on_files_item_clicked(item, QApplication.keyboardModifiers()),
         )
-        layout.addWidget(self._files, 1)
-        return container
+        section = self._files_header.with_list(self._files)
+        self._files_header.expander.toggled.connect(self._toggle_files)
+        return section
 
     def _apply_theme(self, theme: Theme) -> None:
         self._copy_sha.setIcon(toolbar_icon("copy", color=theme.link))
@@ -252,14 +243,9 @@ class CommitDetailPanel(QWidget):
         self._fit_timer.start()
 
     def _toggle_files(self, expanded: bool) -> None:
-        if not expanded:
-            self._expanded_sizes = self._splitter.sizes()
-        self._files.setVisible(expanded)
+        self._splitter.handle(1).setEnabled(expanded)
         if expanded:
-            self._splitter.setSizes(self._expanded_sizes)
             self._fit_timer.start()
-        else:
-            self._splitter.setSizes([self._splitter.height(), self._files_header.height()])
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
@@ -269,13 +255,9 @@ class CommitDetailPanel(QWidget):
         super().resizeEvent(event)
         self._fit_timer.start()
 
-    def _remember_split(self) -> None:
-        if self._files_header.expander.isChecked():
-            self._manual_split = True
-
     def _fit_summary(self) -> None:
         """Fit short messages after layout, leaving room for files until a manual drag."""
-        if self._manual_split or not self._files.isVisible():
+        if self._splitter.manual_sizes or not self._files.isVisible():
             return
         available = self._splitter.height() - self._splitter.handleWidth()
         preferred = self._summary_scroll.widget().layout().sizeHint().height()
